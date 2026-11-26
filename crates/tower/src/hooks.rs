@@ -30,10 +30,12 @@ pub fn report(harness: &str, event: &str) -> Result<()> {
     let mut caller = context()?;
     caller.harness = Some(h.id().into());
     caller.native_session_id = Some(native.clone());
-    let cwd = parsed
-        .cwd
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
+    // Ask the OS only when the event names no directory: a hook can run after
+    // its own working directory was removed.
+    let cwd = match parsed.cwd {
+        Some(cwd) => PathBuf::from(cwd),
+        None => std::env::current_dir()?,
+    };
     let status = parsed.authoritative_status.unwrap_or_else(|| {
         match parsed.kind {
             EventKind::Ready | EventKind::Idle
