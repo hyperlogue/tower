@@ -25,6 +25,8 @@ pub struct TerminalBackend {
         )>,
     >,
     changes: std::sync::OnceLock<tokio::sync::watch::Sender<u64>>,
+    /// Process incarnations whose exit will be reported as a change.
+    exits: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(u32, u64)>>>,
     /// Serializes changes to the record of sessions that an upgrade ended.
     replaced: std::sync::Mutex<()>,
 }
@@ -60,6 +62,7 @@ impl TerminalBackend {
             inventory: Default::default(),
             codex_inventory: Default::default(),
             changes: Default::default(),
+            exits: Default::default(),
             replaced: Default::default(),
         }
     }
@@ -107,6 +110,42 @@ impl TerminalBackend {
                 changed
             })
             .subscribe()
+    }
+    /// Reports a change when a process that keeps a session unsettled exits.
+    /// Nothing else would: its pool is gone, the launcher has written its last
+    /// state, and the registry watches at most the agent.
+    fn watch_exit(&self, pid: u32, start_time: u64) {
+        let (Some(changed), Ok(runtime)) =
+            (self.changes.get(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        // An exit that has already happened would report a change that calls
+        // this again, without end.
+        if !tower_pal::process_identity(pid).is_ok_and(|p| p.start_time == start_time) {
+            return;
+        }
+        let exits = self.exits.clone();
+        if !exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((pid, start_time))
+        {
+            return;
+        }
+        let changed = changed.clone();
+        runtime.spawn(async move {
+            // A process that cannot be watched stays recorded, so it is not retried.
+            let Ok(exit) = tower_pal::ProcessExit::watch(pid, start_time) else {
+                return;
+            };
+            exit.exited().await;
+            exits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(pid, start_time));
+            changed.send_modify(|n| *n = n.wrapping_add(1));
+        });
     }
     fn codex_history(&self, refresh: bool) -> Result<tower_agents::inventory::InventoryResult> {
         let config = tower_agents::codex_service::Config::load(&self.paths)
@@ -337,6 +376,12 @@ impl TerminalBackend {
                     if contract::launcher_alive(&state)? {
                         result.status = "unknown".into();
                         result.recovery_pending = true;
+                        // The session settles only once both processes are gone.
+                        self.watch_exit(state.launcher_pid, state.launcher_start_time);
+                        if let (Some(pid), Some(start)) = (state.agent_pid, state.agent_start_time)
+                        {
+                            self.watch_exit(pid, start);
+                        }
                     } else if tower_agents::config::resume_options(
                         binding.plan.spec.harness,
                         &binding.plan.spec.args,
@@ -1155,5 +1200,64 @@ impl TerminalAccess for TerminalBackend {
         })
         .map_err(|_| error("pool_unavailable", "Cannot restart terminal pool"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn backend(root: &std::path::Path) -> TerminalBackend {
+        let paths = Paths::rooted(root.join("state")).unwrap();
+        paths.prepare().unwrap();
+        TerminalBackend::new(paths)
+    }
+
+    #[tokio::test]
+    async fn a_watched_exit_is_reported_once_as_a_change() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = backend(root.path());
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = tower_pal::process_identity(pid).unwrap().start_time;
+        // Nobody is listening yet, so there is nothing to report to.
+        backend.watch_exit(pid, start);
+        assert!(backend.exits.lock().unwrap().is_empty());
+
+        let mut changes = backend.changes();
+        changes.borrow_and_update();
+        backend.watch_exit(pid, start);
+        backend.watch_exit(pid, start);
+        assert_eq!(backend.exits.lock().unwrap().len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), changes.changed())
+                .await
+                .is_err(),
+            "a live process was reported"
+        );
+        child.kill().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the exit was not reported")
+            .unwrap();
+        tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(backend.exits.lock().unwrap().is_empty());
+        // A process that is already gone must not report again.
+        changes.borrow_and_update();
+        backend.watch_exit(pid, start);
+        assert!(backend.exits.lock().unwrap().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), changes.changed())
+                .await
+                .is_err(),
+            "an ended process was reported again"
+        );
     }
 }
