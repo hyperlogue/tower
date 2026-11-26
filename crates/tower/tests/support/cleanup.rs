@@ -22,7 +22,7 @@ fn active_locks(state: &Path) -> io::Result<Vec<std::path::PathBuf>> {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                active.push(path.canonicalize()?)
+                active.push(path.canonicalize()?);
             }
             Err(error) => return Err(error),
         }
@@ -122,11 +122,15 @@ fn reap(child: &mut std::process::Child, grace: Instant) -> io::Result<bool> {
     Ok(true)
 }
 
-pub fn finish(root: &mut tempfile::TempDir, state: &str, child: Option<&mut std::process::Child>) {
+pub(crate) fn finish(
+    root: &mut tempfile::TempDir,
+    state: &str,
+    child: Option<&mut std::process::Child>,
+) {
     let grace = Instant::now() + Duration::from_secs(1);
     let result = finish_inner(&root.path().join(state).join("tower"), grace);
     // Reap owned foreground children even when service cleanup has failed.
-    let reaped = child.map(|child| reap(child, grace)).unwrap_or(Ok(false));
+    let reaped = child.map_or(Ok(false), |child| reap(child, grace));
     let failure = match result.and_then(|forced| reaped.map(|reaped| forced || reaped)) {
         Ok(false) => return,
         Ok(true) => {

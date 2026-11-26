@@ -16,7 +16,7 @@ const APP: usize = 32;
 const TITLE: (usize, usize) = (256, 192);
 const MESSAGE: (usize, usize) = (2732, 2048);
 
-pub enum Report {
+pub(super) enum Report {
     /// The feature query, answered by the terminal.
     Query,
     /// A record was set or removed.
@@ -25,7 +25,7 @@ pub enum Report {
     Ignored,
 }
 #[derive(Default)]
-pub struct Programs {
+pub(super) struct Programs {
     /// Least recently updated first. The root record's id is empty.
     records: Vec<(String, Program)>,
 }
@@ -51,7 +51,7 @@ fn text(value: &str, (encoded, decoded): (usize, usize)) -> Option<String> {
 }
 impl Programs {
     /// Applies the body of an OSC 7501 sequence, the bytes after `7501;`.
-    pub fn report(&mut self, body: &[u8]) -> Report {
+    pub(super) fn report(&mut self, body: &[u8]) -> Report {
         let Ok(body) = std::str::from_utf8(body) else {
             return Report::Ignored;
         };
@@ -162,7 +162,7 @@ impl Programs {
     }
     /// The program exited or its shell printed a new prompt: work in
     /// progress is over, while results stay until replaced or cleared.
-    pub fn finish(&mut self) -> bool {
+    pub(super) fn finish(&mut self) -> bool {
         let before = self.records.len();
         self.records.retain(|(_, program)| {
             matches!(program.state, ProgramState::Done | ProgramState::Error)
@@ -171,7 +171,7 @@ impl Programs {
     }
     /// The status of the whole terminal: the record that most needs its
     /// user, and of equals the most recently reported.
-    pub fn summary(&self) -> Option<&Program> {
+    pub(super) fn summary(&self) -> Option<&Program> {
         let urgency = |state| match state {
             ProgramState::Blocked => 4,
             ProgramState::Working => 3,

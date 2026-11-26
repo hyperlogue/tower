@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 const MAX_PENDING: usize = 1024 * 1024;
 #[derive(Debug, PartialEq, Eq)]
-pub struct Unit {
+pub(crate) struct Unit {
     pub bytes: Vec<u8>,
     pub paste: bool,
 }
@@ -14,17 +14,17 @@ impl Unit {
     }
 }
 #[derive(Default)]
-pub struct Input {
+pub(crate) struct Input {
     pending: Vec<u8>,
     paste: bool,
     paste_end: usize,
     deadline: Option<Instant>,
 }
 impl Input {
-    pub fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
-    pub fn push(&mut self, bytes: &[u8], now: Instant) -> Result<Vec<Unit>, ()> {
+    pub(crate) fn push(&mut self, bytes: &[u8], now: Instant) -> Result<Vec<Unit>, ()> {
         let mut out = Vec::new();
         let mut plain = Vec::new();
         for &b in bytes {
@@ -83,11 +83,11 @@ impl Input {
             }
         }
         if !plain.is_empty() {
-            out.push(Unit::key(plain))
+            out.push(Unit::key(plain));
         }
         Ok(out)
     }
-    pub fn expire(&mut self, now: Instant) -> Option<Unit> {
+    pub(crate) fn expire(&mut self, now: Instant) -> Option<Unit> {
         if self.deadline.is_some_and(|d| now >= d) {
             self.deadline = None;
             Some(Unit {

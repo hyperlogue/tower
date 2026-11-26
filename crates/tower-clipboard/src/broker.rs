@@ -1070,7 +1070,7 @@ mod tests {
             assert!(validate_image(ImageFormat::Png, &bytes[..n]).is_err());
         }
         validate_image(ImageFormat::Png, &bytes).unwrap();
-        let mut oversized = bytes.clone();
+        let mut oversized = bytes;
         oversized[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(validate_image(ImageFormat::Png, &oversized).is_err());
     }

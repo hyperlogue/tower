@@ -23,13 +23,11 @@ fn location(h: Harness, project: bool, mcp: bool) -> io::Result<PathBuf> {
             (Harness::ClaudeCode, true) => Path::new(home).join(".claude.json"),
             (Harness::ClaudeCode, false) => env
                 .get("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| Path::new(home).join(".claude"))
+                .map_or_else(|| Path::new(home).join(".claude"), PathBuf::from)
                 .join("settings.json"),
             _ => env
                 .get("CODEX_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| Path::new(home).join(".codex"))
+                .map_or_else(|| Path::new(home).join(".codex"), PathBuf::from)
                 .join("config.toml"),
         })
     }

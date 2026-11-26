@@ -24,7 +24,7 @@ impl Service {
         let harnesses = self
             .backends
             .iter()
-            .flat_map(|b| b.harnesses())
+            .flat_map(tower_sessions::ManagedBackend::harnesses)
             .collect::<Vec<_>>();
         for pid in tower_pal::processes()?.into_iter().take(50000) {
             if started.elapsed() > Duration::from_secs(2) {
@@ -222,7 +222,7 @@ impl Service {
             }))
             .map_err(Error::Rpc)?,
         };
-        let peer = tower_pal::Peer {
+        let peer = Peer {
             uid: tower_pal::uid(),
             pid: None,
         };

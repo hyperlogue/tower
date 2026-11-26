@@ -60,10 +60,11 @@ fn available_disk(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut output = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // The call writes a statvfs only on success; path is NUL-terminated.
+    // SAFETY: `path` is NUL-terminated and `output` has room for one statvfs.
     if unsafe { libc::statvfs(path.as_ptr(), output.as_mut_ptr()) } != 0 {
         return None;
     }
+    // SAFETY: statvfs succeeded, and it fills `output` whenever it does.
     let output = unsafe { output.assume_init() };
     #[allow(clippy::unnecessary_cast)]
     disk_bytes(output.f_bavail as u64, output.f_frsize as u64)
@@ -95,9 +96,7 @@ mod platform {
     }
 
     pub(super) fn memory() -> (Option<u64>, Option<u64>) {
-        proc_text("/proc/meminfo")
-            .map(|text| parse_linux_memory(&text))
-            .unwrap_or_default()
+        proc_text("/proc/meminfo").map_or_default(|text| parse_linux_memory(&text))
     }
 }
 
@@ -158,6 +157,7 @@ mod platform {
     fn host() -> libc::mach_port_t {
         // Keep one send right for this process, rather than acquiring one per probe.
         static PORT: OnceLock<libc::mach_port_t> = OnceLock::new();
+        // SAFETY: mach_host_self takes no arguments and only returns a port name.
         *PORT.get_or_init(|| unsafe {
             #[allow(deprecated)]
             libc::mach_host_self()
@@ -167,7 +167,7 @@ mod platform {
     pub(super) fn cpu() -> Option<CpuCounters> {
         let mut output = std::mem::MaybeUninit::<libc::host_cpu_load_info>::zeroed();
         let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-        // The flavor and count describe exactly the supplied host_cpu_load_info.
+        // SAFETY: the flavor and count describe exactly the supplied host_cpu_load_info.
         let result = unsafe {
             libc::host_statistics(
                 host(),
@@ -179,6 +179,7 @@ mod platform {
         if result != 0 || count != libc::HOST_CPU_LOAD_INFO_COUNT {
             return None;
         }
+        // SAFETY: the structure was zeroed, which is a valid value, then filled in whole.
         let output = unsafe { output.assume_init() };
         let total = output.cpu_ticks.iter().map(|n| u64::from(*n)).sum::<u64>();
         Some(CpuCounters {
@@ -191,7 +192,7 @@ mod platform {
         let total = memory_size();
         let mut output = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
-        // The flavor and count describe exactly the supplied vm_statistics64.
+        // SAFETY: the flavor and count describe exactly the supplied vm_statistics64.
         let result = unsafe {
             libc::host_statistics64(
                 host(),
@@ -203,7 +204,9 @@ mod platform {
         if result != 0 || count != libc::HOST_VM_INFO64_COUNT {
             return (None, total);
         }
+        // SAFETY: the structure was zeroed, which is a valid value, then filled in whole.
         let output = unsafe { output.assume_init() };
+        // SAFETY: sysconf reads a system constant and touches no caller memory.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let used = u64::try_from(page_size)
             .ok()
@@ -223,7 +226,8 @@ mod platform {
     fn memory_size() -> Option<u64> {
         let mut value = 0_u64;
         let mut length = size_of::<u64>();
-        // The output buffer holds one u64. No new value is supplied.
+        // SAFETY: the name is NUL-terminated, the output buffer holds the one u64
+        // that `length` announces, and no new value is supplied.
         let result = unsafe {
             libc::sysctlbyname(
                 c"hw.memsize".as_ptr(),

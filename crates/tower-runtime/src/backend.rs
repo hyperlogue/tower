@@ -70,7 +70,7 @@ impl ManagedBackend for Backend {
     fn protocol(&self) -> &str {
         "acp"
     }
-    fn watch(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    fn watch(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         let mut runtimes = tower_store::table_changes("runtimes");
         tokio::spawn(async move {
             while runtimes.changed().await.is_ok() {
@@ -89,9 +89,10 @@ impl ManagedBackend for Backend {
                 "Configure and load sessions through native ACP frames",
             ));
         }
-        let harness = tower_agents::Harness::parse(&p.harness)
-            .map(|h| h.id())
-            .unwrap_or(&p.harness);
+        let harness = match tower_agents::Harness::parse(&p.harness) {
+            Some(harness) => harness.id(),
+            None => &p.harness,
+        };
         if self
             .runtime
             .controls()

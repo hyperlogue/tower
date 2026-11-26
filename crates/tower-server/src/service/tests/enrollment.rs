@@ -344,7 +344,7 @@ fn enrollment_grants_no_local_admin_and_only_its_initiator_can_resume() {
             &s,
             "allgather.login",
             serde_json::json!({"key":"fixture-key","url":"wss://allgather.example/tower"}),
-            context.clone()
+            context
         )
         .unwrap_err()
         .data

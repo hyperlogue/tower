@@ -240,7 +240,7 @@ fn state_keeps_one_line_of_the_last_prompt_and_live_background_commands() {
             s,
             events::parse(h, event, &serde_json::to_vec(&payload).unwrap()).unwrap(),
             42,
-        )
+        );
     };
     let long = format!("fix the\n  parser\t{}", "x".repeat(600));
     apply(
@@ -311,7 +311,7 @@ fn native_events_preserve_root_identity_waits_and_background_work() {
             s,
             events::parse(h, event, &serde_json::to_vec(&payload).unwrap()).unwrap(),
             42,
-        )
+        );
     };
     apply(
         &mut s,
@@ -812,13 +812,12 @@ fn omp_prompts_preserve_underlying_work_and_isolate_child_facts() {
     let mut s = state();
     s.harness = Harness::Omp;
     let mut hooks = Harness::Omp.definition().hook_session(&Default::default());
-    let apply = |hooks: &mut Box<dyn crate::hook::HookSession>,
-                 s: &mut runtime::RuntimeState,
-                 name: &str,
-                 body: Value| {
-        let event = events::parse(Harness::Omp, name, &serde_json::to_vec(&body).unwrap()).unwrap();
-        hooks.apply(s, event, s.updated_at + 1);
-    };
+    let apply =
+        |hooks: &mut Box<dyn hook::HookSession>, s: &mut RuntimeState, name: &str, body: Value| {
+            let event =
+                events::parse(Harness::Omp, name, &serde_json::to_vec(&body).unwrap()).unwrap();
+            hooks.apply(s, event, s.updated_at + 1);
+        };
     apply(
         &mut hooks,
         &mut s,

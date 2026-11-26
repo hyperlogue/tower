@@ -429,7 +429,7 @@ fn edits_never_leave_half_a_wide_character() {
                 });
                 input.push_str("<resize>");
             }
-            assert!(t.screens.iter().all(|s| s.whole()), "{input:?}");
+            assert!(t.screens.iter().all(Screen::whole), "{input:?}");
         }
         // A client that replays the restore sees the same screen, unless a
         // wide character had to be cut at the last column.

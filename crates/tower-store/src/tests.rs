@@ -325,7 +325,7 @@ fn policy_deltas_are_atomic_ordered_and_replay_safe_after_restart() {
     let mut conflict = delta.clone();
     conflict.upserts = vec![rule("a", "deny")];
     assert!(store.apply_policy_delta(&conflict).is_err());
-    let mut wrong = delta.clone();
+    let mut wrong = delta;
     wrong.revision = 9;
     assert!(store.apply_policy_delta(&wrong).is_err());
     wrong.base_revision = 8;
@@ -439,7 +439,7 @@ fn managed_metadata_distinguishes_no_title_observation_from_cleared_title() {
     let session = ManagedSession {
         id: original.id.clone(),
         protocol: "terminal".into(),
-        binding: tower_protocol::Value::Null,
+        binding: Value::Null,
         launch: None,
         auto_resume: false,
     };
@@ -468,7 +468,7 @@ fn managed_metadata_distinguishes_no_title_observation_from_cleared_title() {
         Some("Previous native session")
     );
     observation.metadata.display_name = Patch::Clear;
-    observation.metadata.detail = Some(tower_protocol::Value::Object(Default::default()));
+    observation.metadata.detail = Some(Value::Object(Default::default()));
     store.observe_managed("terminal", observation, 201).unwrap();
     assert_eq!(store.agent("managed").unwrap().record.display_name, None);
 }

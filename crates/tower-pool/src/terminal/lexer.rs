@@ -5,7 +5,7 @@ const SEQUENCE: usize = 512;
 /// clipboard read: a program status report may take 4096 bytes.
 const STRING: usize = 4096;
 #[derive(Default)]
-pub struct Lexer {
+pub(super) struct Lexer {
     state: State,
     pending: Vec<u8>,
     /// An incomplete UTF-8 sequence at the end of the previous chunk.
@@ -37,7 +37,7 @@ enum State {
 /// Tokens borrow the input or the lexer's buffer for the duration of the
 /// callback. Text has no control characters and is whole UTF-8 characters,
 /// except after an ESC that consumed the first byte of one.
-pub enum Token<'a> {
+pub(super) enum Token<'a> {
     Text(&'a [u8]),
     Control(&'a [u8]),
     String(&'a [u8]),
@@ -155,7 +155,7 @@ impl Lexer {
         self.carry.extend_from_slice(&bytes[valid..]);
         Some(valid)
     }
-    pub fn push(&mut self, bytes: &[u8], f: &mut impl FnMut(Token<'_>)) {
+    pub(super) fn push(&mut self, bytes: &[u8], f: &mut impl FnMut(Token<'_>)) {
         if let Some(n) = self.clean(bytes) {
             return self.lex(&bytes[..n], f);
         }
@@ -378,7 +378,7 @@ impl Lexer {
             };
         }
     }
-    pub fn continuation(&self) -> &'static [u8] {
+    pub(super) fn continuation(&self) -> &'static [u8] {
         match self.state {
             State::LongString { osc: true, .. } => b"\x1b]99999;",
             State::LongString { osc: false, .. } => b"\x1bP99999z",

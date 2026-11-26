@@ -40,7 +40,7 @@ impl ManagedBackend for TerminalBackend {
         self.native.harnesses()
     }
     fn watch(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.native.watch(wake)
+        self.native.watch(wake);
     }
     fn prepare(&self, id: &str, p: &SessionOpenParams) -> Result<PreparedSession> {
         self.native.prepare(id, p)
@@ -180,7 +180,7 @@ impl TerminalAccess for TerminalBackend {
                 running: false,
                 proto_version: None,
             },
-            |t| t.pool_info(),
+            TerminalAccess::pool_info,
         )
     }
     fn restart_pool(&self) -> Result<()> {

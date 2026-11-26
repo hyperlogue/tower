@@ -6,20 +6,20 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Color {
+pub(super) enum Color {
     #[default]
     Default,
     Index(u8),
     Rgb(u8, u8, u8),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Style {
+pub(super) struct Style {
     pub fg: Color,
     pub bg: Color,
     pub bits: u8,
 }
 impl Style {
-    pub fn ansi(self, out: &mut String) {
+    pub(super) fn ansi(self, out: &mut String) {
         out.push_str("\x1b[0");
         for (bit, code) in [
             (1, 1),
@@ -57,7 +57,7 @@ const CLUSTERS: usize = 4096;
 /// cluster by index, so every cell has the same small size. Entries are never
 /// removed; the table is bounded and starts empty after a terminal reset.
 #[derive(Default)]
-pub struct Clusters {
+pub(super) struct Clusters {
     list: Vec<Box<str>>,
     index: HashMap<Box<str>, u32>,
 }
@@ -81,12 +81,12 @@ const CLUSTER: u32 = 1 << 23;
 /// One grid position: a code point or cluster index, a display width of 0
 /// (the second half of a wide character), 1 or 2, and the style.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Cell {
+pub(super) struct Cell {
     head: u32,
     fg: Color,
     bg: Color,
 }
-pub const CELL_BYTES: usize = std::mem::size_of::<Cell>();
+pub(super) const CELL_BYTES: usize = size_of::<Cell>();
 impl Cell {
     fn new(text: u32, width: usize, style: Style) -> Self {
         Self {
@@ -95,16 +95,16 @@ impl Cell {
             bg: style.bg,
         }
     }
-    pub fn blank(style: Style) -> Self {
+    pub(super) fn blank(style: Style) -> Self {
         Self::new(0, 1, style)
     }
     fn continuation(style: Style) -> Self {
         Self::new(0, 0, style)
     }
-    pub fn width(self) -> usize {
+    pub(super) fn width(self) -> usize {
         (self.head >> 21 & 3) as usize
     }
-    pub fn style(self) -> Style {
+    pub(super) fn style(self) -> Style {
         Style {
             fg: self.fg,
             bg: self.bg,
@@ -115,16 +115,16 @@ impl Cell {
         self.head & (CHAR | CLUSTER) == 0
     }
     /// Appends the cell's text; an empty cell appends nothing.
-    pub fn text(self, clusters: &Clusters, out: &mut String) {
+    pub(super) fn text(self, clusters: &Clusters, out: &mut String) {
         let value = self.head & CHAR;
         if self.head & CLUSTER != 0 {
-            out.push_str(&clusters.list[value as usize])
+            out.push_str(&clusters.list[value as usize]);
         } else if let Some(ch) = char::from_u32(value).filter(|_| value != 0) {
-            out.push(ch)
+            out.push(ch);
         }
     }
 }
-pub type Line = Vec<Cell>;
+pub(super) type Line = Vec<Cell>;
 
 /// Code points that neither extend a preceding cluster nor start one that
 /// later code points join, unless the preceding cell is not plain: Latin
@@ -134,7 +134,7 @@ fn plain(ch: char) -> bool {
     matches!(ch, '\u{c0}'..='\u{24f}' | '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{4e00}'..='\u{9fff}')
 }
 
-pub struct Screen {
+pub(super) struct Screen {
     pub rows: usize,
     pub cols: usize,
     /// Scrollback first, then the `rows` visible lines.
@@ -159,7 +159,7 @@ pub struct Screen {
 impl Screen {
     /// `scrollback` lines within `budget` bytes of cell storage are kept
     /// when they leave the top of the screen; zero keeps none.
-    pub fn new(rows: usize, cols: usize, scrollback: usize, budget: usize) -> Self {
+    pub(super) fn new(rows: usize, cols: usize, scrollback: usize, budget: usize) -> Self {
         let mut screen = Self {
             rows,
             cols,
@@ -182,12 +182,12 @@ impl Screen {
         screen
     }
     #[cfg(test)]
-    pub fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
     /// Every wide character has its second half and no half stands alone.
     #[cfg(test)]
-    pub fn whole(&self) -> bool {
+    pub(super) fn whole(&self) -> bool {
         self.visible().all(|line| {
             line.len() == self.cols
                 && (0..line.len()).all(|col| match line[col].width() {
@@ -197,16 +197,16 @@ impl Screen {
                 })
         })
     }
-    pub fn history(&self) -> usize {
+    pub(super) fn history(&self) -> usize {
         self.lines.len() - self.rows
     }
-    pub fn scrollback(&self) -> impl Iterator<Item = &Line> {
+    pub(super) fn scrollback(&self) -> impl Iterator<Item = &Line> {
         self.lines.iter().take(self.history())
     }
-    pub fn visible(&self) -> impl Iterator<Item = &Line> {
+    pub(super) fn visible(&self) -> impl Iterator<Item = &Line> {
         self.lines.iter().skip(self.history())
     }
-    pub fn line(&self, row: usize) -> &Line {
+    pub(super) fn line(&self, row: usize) -> &Line {
         &self.lines[self.history() + row]
     }
     fn line_mut(&mut self, row: usize) -> &mut Line {
@@ -233,14 +233,14 @@ impl Screen {
             self.evict();
         }
     }
-    pub fn erase_history(&mut self) {
+    pub(super) fn erase_history(&mut self) {
         for _ in 0..self.history() {
             if let Some(line) = self.lines.pop_front() {
                 self.bytes -= line.capacity() * CELL_BYTES;
             }
         }
     }
-    pub fn resize(&mut self, rows: usize, cols: usize) {
+    pub(super) fn resize(&mut self, rows: usize, cols: usize) {
         let history = self.history();
         self.cols = cols;
         while self.lines.len() > history + rows {
@@ -267,7 +267,7 @@ impl Screen {
         self.bound();
     }
     /// `keep` moves lines that leave a full-height region into scrollback.
-    pub fn scroll_up(&mut self, n: usize, style: Style, keep: bool) {
+    pub(super) fn scroll_up(&mut self, n: usize, style: Style, keep: bool) {
         let n = n.min(self.bottom - self.top + 1);
         if keep && self.scrollback > 0 && self.top == 0 && self.bottom + 1 == self.rows {
             // The top line becomes scrollback by staying where it is. Once
@@ -292,7 +292,7 @@ impl Screen {
             self.lines[base + self.bottom].fill(Cell::blank(style));
         }
     }
-    pub fn scroll_down(&mut self, n: usize, style: Style) {
+    pub(super) fn scroll_down(&mut self, n: usize, style: Style) {
         let base = self.history();
         for _ in 0..n.min(self.bottom - self.top + 1) {
             for row in (base + self.top..base + self.bottom).rev() {
@@ -301,22 +301,22 @@ impl Screen {
             self.lines[base + self.top].fill(Cell::blank(style));
         }
     }
-    pub fn newline(&mut self, style: Style) {
+    pub(super) fn newline(&mut self, style: Style) {
         self.wrap = false;
         if self.row == self.bottom {
-            self.scroll_up(1, style, true)
+            self.scroll_up(1, style, true);
         } else {
             self.row = (self.row + 1).min(self.rows - 1);
         }
     }
     /// Whether the cell before the cursor holds a cluster, the only kind of
     /// cell a following ASCII character can join.
-    pub fn after_cluster(&self) -> bool {
+    pub(super) fn after_cluster(&self) -> bool {
         self.col > 0 && self.line(self.row)[self.col - 1].head & CLUSTER != 0
     }
     /// Writes printable ASCII that does not follow a cluster: each byte takes
     /// one cell and joins nothing.
-    pub fn write_ascii(&mut self, mut run: &[u8], style: Style, autowrap: bool) {
+    pub(super) fn write_ascii(&mut self, mut run: &[u8], style: Style, autowrap: bool) {
         while !run.is_empty() {
             if self.wrap {
                 if autowrap {
@@ -347,7 +347,7 @@ impl Screen {
             }
         }
     }
-    pub fn put(
+    pub(super) fn put(
         &mut self,
         ch: char,
         style: Style,
@@ -447,7 +447,7 @@ impl Screen {
         self.col = (col + width).min(cols - 1);
         self.wrap = col + width >= cols;
     }
-    pub fn erase_line(&mut self, mode: u16, style: Style) {
+    pub(super) fn erase_line(&mut self, mode: u16, style: Style) {
         let (from, to) = match mode {
             1 => (0, self.col + 1),
             2 => (0, self.cols),
@@ -457,7 +457,7 @@ impl Screen {
         line[from..to].fill(Cell::blank(style));
         repair(line);
     }
-    pub fn erase_display(&mut self, mode: u16, style: Style) {
+    pub(super) fn erase_display(&mut self, mode: u16, style: Style) {
         let rows = match mode {
             0 => {
                 self.erase_line(0, style);
@@ -474,7 +474,7 @@ impl Screen {
             self.line_mut(row).fill(Cell::blank(style));
         }
     }
-    pub fn edit_chars(&mut self, kind: u8, n: usize, style: Style) {
+    pub(super) fn edit_chars(&mut self, kind: u8, n: usize, style: Style) {
         let (col, cols) = (self.col, self.cols);
         let n = n.min(cols - col);
         let line = self.line_mut(self.row);
@@ -492,14 +492,14 @@ impl Screen {
         }
         repair(line);
     }
-    pub fn paint(&self, clusters: &Clusters, out: &mut String) {
+    pub(super) fn paint(&self, clusters: &Clusters, out: &mut String) {
         out.push_str("\x1b[H\x1b[2J");
         for (row, line) in self.visible().enumerate() {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             paint_line(line, clusters, out);
         }
     }
-    pub fn cursor(&self, out: &mut String) {
+    pub(super) fn cursor(&self, out: &mut String) {
         let _ = write!(out, "\x1b[{};{}H", self.row + 1, self.col + 1);
     }
 }
@@ -513,14 +513,14 @@ fn repair(line: &mut [Cell]) {
         }
     }
 }
-pub fn paint_cell(cell: Cell, clusters: &Clusters, out: &mut String) {
+pub(super) fn paint_cell(cell: Cell, clusters: &Clusters, out: &mut String) {
     if cell.is_empty() {
-        out.push(' ')
+        out.push(' ');
     } else {
-        cell.text(clusters, out)
+        cell.text(clusters, out);
     }
 }
-pub fn paint_line(line: &Line, clusters: &Clusters, out: &mut String) {
+pub(super) fn paint_line(line: &Line, clusters: &Clusters, out: &mut String) {
     let mut style = None;
     for cell in line {
         if cell.width() == 0 {

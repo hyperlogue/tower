@@ -712,7 +712,7 @@ fn relocated_bundle_preserves_owned_session_and_attach_streams_on_restart() {
         let mut bytes = Vec::new();
         while !bytes.windows(needle.len()).any(|v| v == needle) {
             if let Frame::Data(b) = pool::read_sync(s).unwrap() {
-                bytes.extend(b)
+                bytes.extend(b);
             }
             assert!(bytes.len() < 100_000);
         }
@@ -942,7 +942,7 @@ fn native_messaging_approval_retry_and_persistent_privacy() {
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let (received, rx) = std::sync::mpsc::channel();
-    let read = std::thread::spawn(move || {
+    let read = thread::spawn(move || {
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -1472,7 +1472,7 @@ fn a_hook_updates_its_session_only_from_below_the_session_process() {
             .spawn()
         {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                thread::sleep(Duration::from_millis(10))
+                thread::sleep(Duration::from_millis(10));
             }
             spawned => break spawned.unwrap(),
         }

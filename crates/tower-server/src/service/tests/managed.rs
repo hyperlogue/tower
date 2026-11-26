@@ -148,7 +148,7 @@ fn open(s: &Service, protocol: Option<&str>) -> String {
 fn managed_session_needs_no_process_or_terminal_and_recovers_its_binding() {
     let (_dir, store, mut s) = setup();
     let backend = Arc::new(TestBackend::new("acp", store.clone()));
-    install(&mut s, "acp", vec![backend.clone()]);
+    install(&mut s, "acp", vec![backend]);
     let id = open(&s, None);
     // Reads return what was last observed; the backend's change report,
     // which runs maintenance, is what observes it.
@@ -323,7 +323,7 @@ fn management_does_not_override_a_backends_stop_capability() {
 #[test]
 fn pool_upgrade_can_require_idle_terminal_sessions() {
     let (_dir, store, mut s) = setup();
-    let terminal = Arc::new(TestBackend::new("terminal", store.clone()));
+    let terminal = Arc::new(TestBackend::new("terminal", store));
     install(&mut s, "terminal", vec![terminal.clone()]);
     let id = open(&s, None);
     let set = |state: &str| {

@@ -42,7 +42,7 @@ impl Drop for Session {
     }
 }
 impl Session {
-    pub fn new(env: &tower_pal::Environment) -> Self {
+    pub(super) fn new(env: &tower_pal::Environment) -> Self {
         Self {
             activity: Activity::new(env),
             root: crate::config::home(env, "CLAUDE_CONFIG_DIR", ".claude")
@@ -100,7 +100,7 @@ impl HookSession for Session {
         if !path.starts_with(root) || path.components().any(|c| c.as_os_str() == "subagents") {
             return;
         }
-        let cut = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let cut = std::fs::metadata(&path).map_or(0, |m| m.len());
         let request = Request {
             path,
             id,
@@ -136,7 +136,7 @@ impl HookSession for Session {
                 if rx.changed().await.is_ok() {
                     *pending = rx.borrow_and_update().clone();
                 } else {
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 }
             };
             tokio::select! {

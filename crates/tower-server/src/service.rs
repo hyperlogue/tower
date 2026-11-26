@@ -52,7 +52,7 @@ fn base32(bytes: &[u8]) -> String {
         }
     }
     if count > 0 {
-        out.push(ALPHABET[((bits << (5 - count)) & 31) as usize] as char)
+        out.push(ALPHABET[((bits << (5 - count)) & 31) as usize] as char);
     }
     out
 }
@@ -187,10 +187,10 @@ pub(crate) struct Wake {
     pub run: std::sync::atomic::AtomicBool,
 }
 impl Wake {
-    pub fn replan(&self) {
+    pub(crate) fn replan(&self) {
         self.notify.notify_one();
     }
-    pub fn run(&self) {
+    pub(crate) fn run(&self) {
         self.run.store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_one();
     }
@@ -201,7 +201,7 @@ impl Service {
             backend.watch(wake.clone());
         }
     }
-    pub fn new(
+    pub(crate) fn new(
         paths: Paths,
         store: Arc<Store>,
         startup: &str,
@@ -288,17 +288,17 @@ impl Service {
         let _: Empty = params(&request.params)?;
         require(&self.actor(&request.context, peer)?, "read")
     }
-    pub fn recover_registry(&self) -> Result<()> {
+    pub(crate) fn recover_registry(&self) -> Result<()> {
         self.store.mark_unconfirmed(now_ms())?;
         self.sync_managed()?;
         Ok(())
     }
     #[cfg(test)]
-    pub fn maintain(&self) -> Result<()> {
+    pub(crate) fn maintain(&self) -> Result<()> {
         self.maintain_with(true)
     }
     /// Apply due expiries and liveness checks; `managed` also re-reads managed session state.
-    pub fn maintain_with(&self, managed: bool) -> Result<()> {
+    pub(crate) fn maintain_with(&self, managed: bool) -> Result<()> {
         let result = self.maintain_once(managed);
         self.settled
             .store(true, std::sync::atomic::Ordering::Release);
@@ -349,7 +349,7 @@ impl Service {
         Ok(())
     }
     /// When maintenance next has timed work, and which live processes to watch for exit.
-    pub fn maintenance_plan(&self) -> Result<MaintenancePlan> {
+    pub(crate) fn maintenance_plan(&self) -> Result<MaintenancePlan> {
         let next = self.store.next_deadline(self.retention_ms)?;
         let processes = self
             .store
@@ -826,7 +826,11 @@ impl Service {
         require(&self.actor(&request.context, peer)?, "read")?;
         value(result)
     }
-    pub fn dispatch(&self, request: &Request, peer: Peer) -> std::result::Result<Value, RpcError> {
+    pub(crate) fn dispatch(
+        &self,
+        request: &Request,
+        peer: Peer,
+    ) -> std::result::Result<Value, RpcError> {
         let result = self.dispatch_inner(request, peer);
         let method = request.method.as_str();
         // These read the registry and change nothing.
@@ -864,7 +868,11 @@ impl Service {
         self.settled.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Answers a method for which [`Self::reads`] holds without waiting for a mutation in progress.
-    pub fn read(&self, request: &Request, peer: Peer) -> std::result::Result<Value, RpcError> {
+    pub(crate) fn read(
+        &self,
+        request: &Request,
+        peer: Peer,
+    ) -> std::result::Result<Value, RpcError> {
         debug_assert!(Self::reads(&request.method));
         let actor = self.actor(&request.context, peer)?;
         self.dispatch_actor(request, actor, peer)
@@ -971,7 +979,7 @@ impl Service {
                 value(
                     self.backends
                         .iter()
-                        .flat_map(|b| b.harnesses())
+                        .flat_map(tower_sessions::ManagedBackend::harnesses)
                         .collect::<Vec<_>>(),
                 )
             }
@@ -1140,7 +1148,7 @@ impl Service {
                 capabilities.extend(
                     self.backends
                         .iter()
-                        .flat_map(|b| b.features())
+                        .flat_map(tower_sessions::ManagedBackend::features)
                         .map(|f| (*f).into()),
                 );
                 value(HelloResult {
@@ -1262,10 +1270,7 @@ impl Service {
                     });
                     for (key, v) in detail.iter() {
                         if key == "context_tokens" {
-                            if !matches!(
-                                v,
-                                Value::Number(Number::U64(_)) | Value::Number(Number::I64(0..))
-                            ) {
+                            if !matches!(v, Value::Number(Number::U64(_) | Number::I64(0..))) {
                                 return Err(invalid(
                                     "context_tokens must be a non-negative integer",
                                 ));

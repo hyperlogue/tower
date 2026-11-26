@@ -4,7 +4,7 @@ use serde_json::json;
 use std::{io, path::Path};
 use tower_pal::Environment;
 use tower_pal::{read_config, write_private};
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::Kimi

@@ -316,7 +316,7 @@ impl AgentFixture {
                         let _ = stream.write_all(name.as_bytes());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5))
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     Err(e) => panic!("{e}"),
                 }

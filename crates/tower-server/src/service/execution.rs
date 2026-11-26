@@ -689,7 +689,7 @@ fn validate_terminal_command(c: &ExecutionCommand) -> std::result::Result<(), Rp
         {
             Ok(())
         }
-        "cancel" if p.as_object().is_some_and(|p| p.is_empty()) => Ok(()),
+        "cancel" if p.as_object().is_some_and(serde_json::Map::is_empty) => Ok(()),
         "launch" | "cancel" => Err(invalid("Invalid terminal command payload")),
         _ => Err(app(
             "unsupported_control",

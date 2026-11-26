@@ -64,7 +64,8 @@ pub fn inspect_process(pid: u32) -> io::Result<ProcessInfo> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, raw];
     let mut bytes = vec![0u8; 256 * 1024];
     let mut len = bytes.len();
-    // sysctl writes at most the supplied buffer length. Parse only returned bytes.
+    // SAFETY: sysctl writes at most the `len` bytes of `bytes` it is given,
+    // and reports how many it wrote. Only those are parsed.
     if unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -82,7 +83,8 @@ pub fn inspect_process(pid: u32) -> io::Result<ProcessInfo> {
     let (argv, tower_agent) = mac_arguments(&bytes)?;
     let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>();
-    // proc_pidinfo initializes this fixed-size structure; reject a short result.
+    // SAFETY: the buffer is one proc_vnodepathinfo and `size` is its length.
+    // A short result is rejected below.
     if unsafe {
         libc::proc_pidinfo(
             raw,
@@ -95,6 +97,8 @@ pub fn inspect_process(pid: u32) -> io::Result<ProcessInfo> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the structure was zeroed, which is a valid value, and
+    // proc_pidinfo reported that it filled all of it.
     let info = unsafe { info.assume_init() };
     let bytes = info
         .pvi_cdir
@@ -144,7 +148,8 @@ pub fn open_files(pid: u32) -> io::Result<Vec<PathBuf>> {
         4096
     ];
     let entry = std::mem::size_of::<libc::proc_fdinfo>();
-    // proc_pidinfo fills at most the supplied buffer and returns the bytes written.
+    // SAFETY: proc_pidinfo fills at most the supplied buffer, whose length in
+    // bytes it is given, and returns the bytes written.
     let written = unsafe {
         libc::proc_pidinfo(
             raw,
@@ -165,6 +170,8 @@ pub fn open_files(pid: u32) -> io::Result<Vec<PathBuf>> {
         }
         let mut info = std::mem::MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
         let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        // SAFETY: the buffer is one VnodeFdInfoWithPath, laid out as the kernel's
+        // vnode_fdinfowithpath, and `size` is its length.
         if unsafe {
             libc::proc_pidfdinfo(
                 raw,
@@ -177,6 +184,8 @@ pub fn open_files(pid: u32) -> io::Result<Vec<PathBuf>> {
         {
             continue;
         }
+        // SAFETY: the structure was zeroed, which is a valid value, and
+        // proc_pidfdinfo reported that it filled all of it.
         let info = unsafe { info.assume_init() };
         let bytes = info
             .path
@@ -276,7 +285,7 @@ impl ProcessExit {
 fn register(
     handle: std::os::fd::OwnedFd,
 ) -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
-    // The OwnedFd keeps the descriptor open until AsyncFd deregisters and drops it.
+    // SAFETY: the OwnedFd keeps the descriptor open until AsyncFd deregisters and drops it.
     unsafe {
         tokio::io::unix::AsyncFd::register_with_interest(handle, tokio::io::Interest::READABLE)
     }

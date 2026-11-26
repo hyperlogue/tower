@@ -4,7 +4,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::{io, path::Path};
 use tower_pal::Environment;
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::Reasonix
@@ -26,13 +26,7 @@ impl AgentDefinition for Definition {
             reset_on_session_change: false,
         }
     }
-    fn normalize_hook(
-        &self,
-        _name: &str,
-        _value: &serde_json::Value,
-        _event: &mut crate::events::AgentEvent,
-    ) {
-    }
+    fn normalize_hook(&self, _name: &str, _value: &Value, _event: &mut crate::events::AgentEvent) {}
     fn hook_session(&self, _env: &Environment) -> Box<dyn crate::hook::HookSession> {
         Box::new(crate::hook::Stateless)
     }

@@ -41,7 +41,7 @@ impl Service {
         self.remote_actor(epoch)?;
         let sent: HashSet<_> = ids.iter().collect();
         let mut seen = HashSet::new();
-        if rejected.len() > tower_protocol::MAX_SYNC_RECORDS
+        if rejected.len() > MAX_SYNC_RECORDS
             || rejected
                 .iter()
                 .any(|(id, _)| !sent.contains(id) || !seen.insert(id))
@@ -215,7 +215,7 @@ impl Service {
         self.backends
             .get("terminal")
             .into_iter()
-            .flat_map(|b| b.harnesses())
+            .flat_map(tower_sessions::ManagedBackend::harnesses)
             .filter(|h| h.available)
             .map(|h| (h.harness, HarnessControls::terminal()))
             .collect()
@@ -226,10 +226,7 @@ impl Service {
             return Ok(None);
         }
         let harness_controls = if self.allgather_config.managed {
-            self.backends
-                .execution()
-                .map(|h| h.controls())
-                .unwrap_or_default()
+            self.backends.execution().map_or_default(|h| h.controls())
         } else {
             Default::default()
         };
@@ -404,7 +401,7 @@ impl Service {
     }
     pub(crate) fn sync_state(&self) -> std::result::Result<Vec<AgentRecord>, RpcError> {
         let records = self.all()?;
-        if records.len() > tower_protocol::MAX_SYNC_RECORDS {
+        if records.len() > MAX_SYNC_RECORDS {
             return Err(app(
                 "sync_record_limit",
                 "Full status projection exceeds 5,000 records; no records were sent",

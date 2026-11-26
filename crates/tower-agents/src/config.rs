@@ -36,9 +36,10 @@ pub(crate) fn hook(exe: &Path, h: Harness, event: &str) -> String {
     )
 }
 pub(crate) fn home(env: &Environment, key: &str, fallback: &str) -> io::Result<PathBuf> {
-    let path = env.get(key).map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env.get("HOME").map(String::as_str).unwrap_or("")).join(fallback)
-    });
+    let path = env.get(key).map_or_else(
+        || Path::new(env.get("HOME").map_or("", String::as_str)).join(fallback),
+        PathBuf::from,
+    );
     if !path.is_absolute() {
         return Err(invalid("harness home must be absolute"));
     }
@@ -83,7 +84,7 @@ pub(crate) fn mirror(
         let dest = overlay.join(&name);
         match std::fs::symlink_metadata(&dest) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                tower_pal::symlink(&real.join(name), &dest)?
+                tower_pal::symlink(&real.join(name), &dest)?;
             }
             Ok(m)
                 if m.file_type().is_symlink() && std::fs::read_link(&dest)? == real.join(name) => {}

@@ -7,7 +7,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::{io, path::Path};
 use tower_pal::Environment;
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::Antigravity
@@ -29,12 +29,7 @@ impl AgentDefinition for Definition {
             reset_on_session_change: true,
         }
     }
-    fn normalize_hook(
-        &self,
-        name: &str,
-        value: &serde_json::Value,
-        event: &mut crate::events::AgentEvent,
-    ) {
+    fn normalize_hook(&self, name: &str, value: &Value, event: &mut crate::events::AgentEvent) {
         if name == "status-update" {
             event.coarse_status = true;
             event.authoritative_status = if value
@@ -172,13 +167,15 @@ impl AgentDefinition for Definition {
             .get("command")
             .and_then(Value::as_str)
             .filter(|_| original["enabled"] != false)
-            .map(|c| {
-                format!(
-                    "printf '%s' \"$tower_status\" | /bin/sh -c {}",
-                    shell_quote(c)
-                )
-            })
-            .unwrap_or_else(|| ":".into());
+            .map_or_else(
+                || ":".into(),
+                |c| {
+                    format!(
+                        "printf '%s' \"$tower_status\" | /bin/sh -c {}",
+                        shell_quote(c)
+                    )
+                },
+            );
         let mut line = original.as_object().cloned().unwrap_or_default();
         line.insert("enabled".into(), true.into());
         line.insert("type".into(), "command".into());

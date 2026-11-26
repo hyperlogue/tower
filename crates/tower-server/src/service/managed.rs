@@ -249,7 +249,7 @@ impl Service {
             match self.store.agent_by_native_id(&prepared.harness, native) {
                 Ok(existing) => {
                     let _ = backend.cleanup(&ManagedSession {
-                        id: id.clone(),
+                        id,
                         protocol: backend.protocol().into(),
                         binding: prepared.binding,
                         launch: None,

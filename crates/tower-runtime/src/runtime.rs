@@ -94,7 +94,7 @@ impl Runtime {
         journal.compact()?;
         let (changed, terminal_changes) = tokio::sync::watch::channel(0u64);
         terminal.watch(Arc::new(move || {
-            changed.send_modify(|n| *n = n.wrapping_add(1))
+            changed.send_modify(|n| *n = n.wrapping_add(1));
         }));
         let runtime = Arc::new(Self {
             paths,
@@ -109,7 +109,7 @@ impl Runtime {
         });
         for binding in live {
             let (handle, normal, control) = engine::channels();
-            runtime.owners()?.insert(key(&binding), handle.clone());
+            runtime.owners()?.insert(key(&binding), handle);
             runtime.spawn(binding, normal, control, engine::Start::Continue);
         }
         let weak = Arc::downgrade(&runtime);
@@ -177,9 +177,9 @@ impl Runtime {
         let receipt = self.journal.admit(&b, &c)?;
         handle
             .normal
-            .try_send(c.clone())
+            .try_send(c)
             .map_err(|_| error("runtime_capacity", "Runtime queue is full"))?;
-        owners.insert(key(&b), handle.clone());
+        owners.insert(key(&b), handle);
         drop(owners);
         self.spawn(b, normal, control, engine::Start::Launch);
         Ok(receipt)
@@ -219,8 +219,7 @@ impl ExecutionHost for Runtime {
         let proxies: Vec<_> = self
             .proxies
             .lock()
-            .map(|proxies| proxies.values().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|proxies| proxies.values().cloned().collect());
         Box::pin(async move {
             for proxy in &proxies {
                 proxy.stop();

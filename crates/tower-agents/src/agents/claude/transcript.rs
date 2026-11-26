@@ -20,7 +20,7 @@ pub(super) struct Reader {
     pub more: bool,
 }
 impl Reader {
-    pub fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
             identity: None,
@@ -31,7 +31,7 @@ impl Reader {
             more: false,
         }
     }
-    pub fn read(&mut self, model_after: u64, usage_after: u64) -> io::Result<Facts> {
+    pub(super) fn read(&mut self, model_after: u64, usage_after: u64) -> io::Result<Facts> {
         self.more = false;
         let mut file = tower_pal::open_regular(&self.path)?;
         let identity = tower_pal::file_identity(&self.path)?;
@@ -112,7 +112,7 @@ impl Reader {
             }
         }
     }
-    pub fn invalidate(&mut self, model: bool, usage: bool) {
+    pub(super) fn invalidate(&mut self, model: bool, usage: bool) {
         if model {
             self.facts.model = Patch::Missing;
         }

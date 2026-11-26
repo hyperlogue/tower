@@ -84,7 +84,7 @@ impl Client {
                             break;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            tokio::time::sleep(Duration::from_millis(50)).await
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -116,7 +116,7 @@ impl Client {
                                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                                     ) =>
                                 {
-                                    tokio::time::sleep(Duration::from_millis(50)).await
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
                                 }
                                 Err(e) => return Err(e.into()),
                             }

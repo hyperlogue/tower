@@ -210,7 +210,7 @@ pub(super) fn start(
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok());
                 let hello = worker
-                    .execute(|s| s.sync_hello())
+                    .execute(super::service::Service::sync_hello)
                     .await
                     .ok()
                     .and_then(std::result::Result::ok)
@@ -274,7 +274,7 @@ pub(super) fn start(
 fn encode<T: Serialize>(value: &T) -> Result<String> {
     let text = serde_json::to_string(value)?;
     if text.len() > tower_protocol::MAX_FRAME_BYTES && {
-        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let value: Value = serde_json::from_str(&text)?;
         text.len() > tower_protocol::frame_limit(value["method"].as_str().unwrap_or(""))
     } {
         return Err(tower_protocol::RpcError::application(
@@ -442,9 +442,13 @@ async fn connection(
                 return Ok(());
             }
             worker.execute(move |s| s.check_remote(epoch)).await??;
-            let cursor = worker.execute(|s| s.sync_cursor()).await??;
+            let cursor = worker
+                .execute(super::service::Service::sync_cursor)
+                .await??;
             if !publisher.waiting() && previous_cursor != Some(cursor) {
-                let records = worker.execute(|s| s.sync_state()).await??;
+                let records = worker
+                    .execute(super::service::Service::sync_state)
+                    .await??;
                 if let Some(frame) = publisher.prepare(&records, delta_enabled)? {
                     write(&mut socket, &frame).await?;
                     pending_since = Some(tokio::time::Instant::now());
@@ -541,7 +545,7 @@ async fn connection(
                                     }
                                     Err(error)=>{
                                         reply(&mut socket,request.id,Err(error.clone())).await?;
-                                        let current=worker.execute(|s|s.sync_hello()).await??.and_then(|hello|hello.policy_revision);
+                                        let current=worker.execute(super::service::Service::sync_hello).await??.and_then(|hello|hello.policy_revision);
                                         let ack=tower_protocol::PolicyAck{policy_id:config.policy_id.clone(),previous_revision:current,applied_revision:current,changed_rule_ids:Vec::new(),outcome:"rejected".into(),reason:Some(error.data.code),received_at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64};
                                         write(&mut socket,&json!({"jsonrpc":"2.0","method":"policy.ack","params":ack})).await?;
                                     }
@@ -579,21 +583,21 @@ async fn connection(
 mod tests {
     #[test]
     fn enrollment_respects_explicit_scope_restrictions() {
-        let default: super::Config = toml::from_str("").unwrap();
+        let default: Config = toml::from_str("").unwrap();
         assert_eq!(
             default.enrollment_scopes(false),
             ["read", "send", "acp:control"]
         );
         assert_eq!(default.enrollment_scopes(true), ["read"]);
-        let empty: super::Config = toml::from_str("scopes=[]").unwrap();
+        let empty: Config = toml::from_str("scopes=[]").unwrap();
         assert!(empty.enrollment_scopes(false).is_empty());
-        let admin: super::Config = toml::from_str("scopes=['admin']").unwrap();
+        let admin: Config = toml::from_str("scopes=['admin']").unwrap();
         assert_eq!(admin.enrollment_scopes(false), ["read", "send"]);
-        let read: super::Config = toml::from_str("scopes=['read']").unwrap();
+        let read: Config = toml::from_str("scopes=['read']").unwrap();
         assert_eq!(read.enrollment_scopes(false), ["read"]);
         assert!(!default.permits_scope("terminal:control"));
         assert!(!admin.permits_scope("terminal:control"));
-        let terminal: super::Config = toml::from_str("scopes=['read','terminal:control']").unwrap();
+        let terminal: Config = toml::from_str("scopes=['read','terminal:control']").unwrap();
         assert_eq!(
             terminal.enrollment_scopes(false),
             ["read", "terminal:control"]

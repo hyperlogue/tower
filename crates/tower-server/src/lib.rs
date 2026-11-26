@@ -56,7 +56,7 @@ async fn acquire_singleton(paths: &Paths) -> std::io::Result<SingletonLock> {
 pub async fn run<F, B>(paths: Paths, startup: &str, backends: B) -> Result<()>
 where
     B: FnOnce(Arc<tower_store::Database>) -> F,
-    F: std::future::Future<Output = Result<tower_sessions::Backends>>,
+    F: Future<Output = Result<tower_sessions::Backends>>,
 {
     paths.prepare()?;
     let _lock = acquire_singleton(&paths).await?;
@@ -147,7 +147,7 @@ async fn maintain(service: ServiceWorker) {
     use std::sync::atomic::Ordering;
     let wake = service.wake();
     let pool = wake.clone();
-    service.watch_backends(std::sync::Arc::new(move || pool.run()));
+    service.watch_backends(Arc::new(move || pool.run()));
     let mut exits: BTreeMap<(u32, u64), tokio::task::JoinHandle<()>> = BTreeMap::new();
     let mut managed = true;
     let mut due = true;
@@ -167,7 +167,7 @@ async fn maintain(service: ServiceWorker) {
             continue;
         }
         (managed, due) = (false, false);
-        let (deadline, processes) = match service.execute(|s| s.maintenance_plan()).await {
+        let (deadline, processes) = match service.execute(Service::maintenance_plan).await {
             Ok(Ok(plan)) => plan,
             _ => {
                 eprintln!("tower: maintenance planning failed");

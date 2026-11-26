@@ -313,7 +313,7 @@ fn absolute_backlink(base: &Path, target: &Path) -> Result<PathBuf> {
     }
     Ok(result)
 }
-pub async fn discover(path: &Path) -> Result<Discovery> {
+pub(crate) async fn discover(path: &Path) -> Result<Discovery> {
     let source = binding(path).await?;
     let (_, entries) = worktrees(&source).await?;
     let mut admins = BTreeMap::new();
@@ -426,7 +426,7 @@ pub(crate) fn public_remote(raw: &str) -> Option<String> {
     }
     Some(raw.into())
 }
-pub async fn status(b: &Binding) -> Result<Snapshot> {
+pub(crate) async fn status(b: &Binding) -> Result<Snapshot> {
     if native_storage_identity(b).is_err() {
         return Ok(Snapshot {
             system: "git".into(),

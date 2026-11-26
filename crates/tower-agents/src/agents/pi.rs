@@ -2,7 +2,7 @@ use crate::{Harness, definition::*, runtime::AgentSpec};
 use std::{io, path::Path};
 use tower_pal::Environment;
 use tower_pal::write_private;
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::Pi

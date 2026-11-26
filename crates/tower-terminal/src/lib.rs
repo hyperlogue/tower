@@ -37,7 +37,10 @@ impl TerminalBackend {
         &self,
         change: impl FnOnce(&mut std::collections::BTreeSet<String>) -> T,
     ) -> std::io::Result<T> {
-        let _guard = self.replaced.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .replaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.paths.state.join("pool-replaced.json");
         let old: std::collections::BTreeSet<String> = match tower_pal::read_private(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -154,7 +157,7 @@ impl TerminalBackend {
                             && next.len() <= 4096
                             && cursors.insert(next.clone()) =>
                     {
-                        cursor = serde_json::Value::String(next.clone())
+                        cursor = serde_json::Value::String(next.clone());
                     }
                     _ => return Err(tower_agents::codex_service::Error::Protocol),
                 }
@@ -410,12 +413,12 @@ impl TerminalBackend {
                     result.pid = state
                         .private
                         .get("server_pid")
-                        .and_then(|v| v.as_u64())
+                        .and_then(serde_json::Value::as_u64)
                         .and_then(|v| u32::try_from(v).ok());
                     result.pid_start_time = state
                         .private
                         .get("server_start_time")
-                        .and_then(|v| v.as_u64());
+                        .and_then(serde_json::Value::as_u64);
                 }
                 let mut detail = serde_json::to_value(&state.detail).unwrap_or_default();
                 if let Some(detail) = detail.as_object_mut() {
@@ -461,14 +464,14 @@ fn program_status(program: &tower_pool_proto::Program) -> &'static str {
 }
 /// `[terminal] scrollback_lines` and `scrollback_megabytes`; a missing or
 /// unusable setting keeps the pool's default.
-fn scrollback(paths: &tower_pal::Paths) -> Option<tower_pool_proto::Scrollback> {
+fn scrollback(paths: &Paths) -> Option<tower_pool_proto::Scrollback> {
     let config = tower_pal::read_config(&paths.config_home.join("tower/config.toml")).ok()??;
     let config: toml::Table = config.parse().ok()?;
     let terminal = config.get("terminal")?;
     let value = |key| {
         terminal
             .get(key)
-            .and_then(|v| v.as_integer())
+            .and_then(toml::Value::as_integer)
             .and_then(|v| u64::try_from(v).ok())
     };
     let default = tower_pool_proto::Scrollback::default();
@@ -803,8 +806,7 @@ impl ManagedBackend for TerminalBackend {
             harness,
             cwd: selected
                 .as_ref()
-                .map(|c| c.cwd.clone())
-                .unwrap_or_else(|| request.cwd.clone()),
+                .map_or_else(|| request.cwd.clone(), |c| c.cwd.clone()),
             args: request.args.clone(),
             mode: mode.clone(),
             resume: selected.map(|c| c.native),
@@ -1038,8 +1040,7 @@ impl ManagedBackend for TerminalBackend {
             .as_ref()
             .map(decode::<Plan>)
             .transpose()?
-            .map(|p| p.terminal)
-            .unwrap_or_default();
+            .map_or_default(|p| p.terminal);
         terminal.defer = false;
         let old = binding(session)?;
         let mut spec = old.plan.spec;

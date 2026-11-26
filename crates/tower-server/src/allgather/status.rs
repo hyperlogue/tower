@@ -66,19 +66,23 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
-    pub fn include_checkouts(&mut self, enabled: bool) {
+    pub(super) fn include_checkouts(&mut self, enabled: bool) {
         self.checkouts = enabled;
         self.resync();
     }
-    pub fn waiting(&self) -> bool {
+    pub(super) fn waiting(&self) -> bool {
         self.pending.is_some()
     }
-    pub fn resync(&mut self) {
+    pub(super) fn resync(&mut self) {
         self.acknowledged = None;
         self.pending = None;
         self.deltas_safe = false;
     }
-    pub fn prepare(&mut self, records: &[AgentRecord], delta: bool) -> Result<Option<Value>> {
+    pub(super) fn prepare(
+        &mut self,
+        records: &[AgentRecord],
+        delta: bool,
+    ) -> Result<Option<Value>> {
         if self.waiting() {
             return Ok(None);
         }
@@ -164,7 +168,7 @@ impl Publisher {
         });
         Ok(Some(frame))
     }
-    pub fn acknowledge(&mut self, ack: &SyncAck) -> Result<Option<Vec<String>>> {
+    pub(super) fn acknowledge(&mut self, ack: &SyncAck) -> Result<Option<Vec<String>>> {
         let Some(pending) = self.pending.as_ref().filter(|p| p.seq == ack.cursor) else {
             return Ok(None);
         };

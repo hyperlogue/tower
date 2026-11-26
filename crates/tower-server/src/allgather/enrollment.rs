@@ -131,7 +131,7 @@ pub(crate) struct Confirmation {
     pub access_key_hash: String,
     pub expires_at_ms: u64,
 }
-pub fn origin(input: &str) -> Result<String> {
+pub(crate) fn origin(input: &str) -> Result<String> {
     let mut url = reqwest::Url::parse(input)
         .map_err(|_| Error::Other("Use an absolute Allgather HTTP(S) URL".into()))?;
     match url.scheme() {

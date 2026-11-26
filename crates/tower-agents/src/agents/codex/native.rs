@@ -32,7 +32,7 @@ pub(crate) fn configure(
         match SingletonLock::acquire(&home.join("tower-profile.lock")) {
             Ok(lock) => break lock,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(10))
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e),
         }

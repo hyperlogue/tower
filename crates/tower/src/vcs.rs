@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tower_server::client::Client;
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum Auth {
+pub(crate) enum Auth {
     Host,
     SshAgent,
 }
@@ -34,7 +34,7 @@ async fn authentication(client: &mut Client, auth: Auth) -> Result<Value> {
 }
 
 #[derive(Subcommand)]
-pub enum CheckoutCommand {
+pub(crate) enum CheckoutCommand {
     List {
         #[arg(long)]
         repository: Option<String>,
@@ -64,7 +64,7 @@ pub enum CheckoutCommand {
     },
 }
 #[derive(Subcommand)]
-pub enum VcsCommand {
+pub(crate) enum VcsCommand {
     Status {
         checkout: String,
     },
@@ -92,7 +92,7 @@ pub enum VcsCommand {
         yes: bool,
     },
 }
-pub async fn checkout(client: &mut Client, command: CheckoutCommand) -> Result<()> {
+pub(crate) async fn checkout(client: &mut Client, command: CheckoutCommand) -> Result<()> {
     let (method, params) = match command {
         CheckoutCommand::List { repository } => {
             ("checkout.list", json!({"repository_id":repository}))
@@ -118,7 +118,7 @@ pub async fn checkout(client: &mut Client, command: CheckoutCommand) -> Result<(
     };
     print_json(&client.call(method, &params).await?)
 }
-pub async fn vcs(client: &mut Client, command: VcsCommand) -> Result<()> {
+pub(crate) async fn vcs(client: &mut Client, command: VcsCommand) -> Result<()> {
     let (method, params) = match command {
         VcsCommand::Status { checkout } => ("vcs.status", json!({"checkout_id":checkout})),
         VcsCommand::Prepare {

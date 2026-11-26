@@ -27,7 +27,7 @@ impl ServiceWorker {
             None
         };
         let result = match r.method.as_str() {
-            "catalog.get" => self.execute(|s| s.catalog_view()).await.map_err(failure)?,
+            "catalog.get" => self.execute(Service::catalog_view).await.map_err(failure)?,
             "checkout.list" => {
                 let p: CheckoutFilter = decode(&r.params)?;
                 encode(

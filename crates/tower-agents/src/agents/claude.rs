@@ -6,7 +6,7 @@ use tower_pal::Environment;
 pub(crate) mod activity;
 mod observation;
 mod transcript;
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::ClaudeCode

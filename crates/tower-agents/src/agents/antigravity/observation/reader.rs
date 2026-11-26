@@ -28,7 +28,7 @@ pub(super) struct Reader {
     pub more: bool,
 }
 impl Reader {
-    pub fn new(root: PathBuf, id: String) -> Self {
+    pub(super) fn new(root: PathBuf, id: String) -> Self {
         Self {
             tasks: Tasks::new(root.join("conversations").join(format!("{id}.db"))),
             id,
@@ -46,7 +46,7 @@ impl Reader {
             .join(&self.id)
             .join(".system_generated/logs/transcript.jsonl")
     }
-    pub fn paths(&self) -> Vec<PathBuf> {
+    pub(super) fn paths(&self) -> Vec<PathBuf> {
         vec![
             self.log(),
             self.tasks.path.clone(),
@@ -55,7 +55,7 @@ impl Reader {
             self.root.join("conversation_summaries.db-wal"),
         ]
     }
-    pub fn read(&mut self, idle: bool) -> Facts {
+    pub(super) fn read(&mut self, idle: bool) -> Facts {
         let log = self.log();
         let version = stamp(&log);
         if version.is_some()

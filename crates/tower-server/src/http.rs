@@ -44,7 +44,7 @@ pub(super) struct Runtime {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Runtime {
-    pub async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         let _ = self.stop.send(true);
         for mut task in self.tasks {
             if tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -282,22 +282,20 @@ async fn rpc(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
-    let _permit = match app.permits.try_acquire() {
-        Ok(p) => p,
-        Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+    let Ok(_permit) = app.permits.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let context = match context(&headers, &app.config) {
         Ok(c) => c,
         Err(code) => return code.into_response(),
     };
-    let body = match tokio::time::timeout(
+    let Ok(Ok(body)) = tokio::time::timeout(
         Duration::from_secs(10),
         axum::body::to_bytes(request.into_body(), tower_protocol::MAX_FRAME_BYTES),
     )
     .await
-    {
-        Ok(Ok(body)) => body,
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let mut request: Request = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -354,9 +352,8 @@ async fn events(
     headers: HeaderMap,
     Query(query): Query<Topics>,
 ) -> Response {
-    let permit = match app.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+    let Ok(permit) = app.permits.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let context = match context(&headers, &app.config) {
         Ok(c) => c,

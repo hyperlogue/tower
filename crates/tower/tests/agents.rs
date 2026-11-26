@@ -97,8 +97,7 @@ impl Fixture {
                 "expected {status}: {row}; snapshot {}",
                 self.command(&["--json", "snapshot", id])
                     .output()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             );
             thread::sleep(Duration::from_millis(40));
         }

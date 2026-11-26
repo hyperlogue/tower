@@ -25,7 +25,7 @@ static TABLES: std::sync::LazyLock<
 pub fn table_changes(table: &str) -> tokio::sync::watch::Receiver<u64> {
     TABLES
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(table.to_owned())
         .or_insert_with(|| tokio::sync::watch::channel(0).0)
         .subscribe()
@@ -127,7 +127,11 @@ impl Database {
             false
         }))?;
         conn.update_hook(Some(|_, _: &str, table: &str, _| {
-            if let Some(changes) = TABLES.lock().unwrap_or_else(|e| e.into_inner()).get(table) {
+            if let Some(changes) = TABLES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(table)
+            {
                 changes.send_modify(|n| *n = n.wrapping_add(1));
             }
         }))?;

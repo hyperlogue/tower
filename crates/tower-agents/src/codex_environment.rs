@@ -84,7 +84,7 @@ pub fn prepare(
     reject_broker(&base)?;
     reject_request_policy_nulls(&output)?;
     reject_mixed_filters(&output)?;
-    let mut effective = base.clone();
+    let mut effective = base;
     merge(&mut effective, output.clone());
     reject_broker(&effective)?;
     let policy = Policy::parse(&effective)?;
@@ -1129,24 +1129,21 @@ mod tests {
         let other = json!({"matcher":"Bash","hooks":[{"type":"command","command":"printf user-command # another-marker"}]});
         let managed = json!({"type":"command","command":"tower hook codex SessionStart # tower-managed-hook"});
         let base = json!({"hooks":{
-            "SessionStart":[{"matcher":"*","hooks":[managed.clone(),user.clone()]}, other.clone()],
-            "Stop":[{"hooks":[managed.clone()]}],
-            "PreToolUse":[{"hooks":[user.clone()]}],
+            "SessionStart":[{"matcher":"*","hooks":[managed,user]}, other],
+            "Stop":[{"hooks":[managed]}],
+            "PreToolUse":[{"hooks":[user]}],
             "trusted_hashes":["existing-user-trust"]
         }});
         let config = fixture.prepare(base, json!({})).unwrap();
         assert_eq!(
             config["hooks"]["SessionStart"],
-            json!([{"matcher":"*","hooks":[user.clone()]},other])
+            json!([{"matcher":"*","hooks":[user]},other])
         );
         assert_eq!(config["hooks"]["Stop"], json!([]));
         assert!(config["hooks"].get("PreToolUse").is_none());
         assert!(config["hooks"].get("trusted_hashes").is_none());
-        let launch = Fixture::new().prepare(json!({}), json!({"hooks.SessionStart":[{"hooks":[managed,user.clone()]}], "hooks.PreToolUse":[{"hooks":[user.clone()]}]})).unwrap();
-        assert_eq!(
-            launch["hooks"]["SessionStart"],
-            json!([{"hooks":[user.clone()]}])
-        );
+        let launch = Fixture::new().prepare(json!({}), json!({"hooks.SessionStart":[{"hooks":[managed,user]}], "hooks.PreToolUse":[{"hooks":[user]}]})).unwrap();
+        assert_eq!(launch["hooks"]["SessionStart"], json!([{"hooks":[user]}]));
         assert_eq!(launch["hooks"]["PreToolUse"], json!([{"hooks":[user]}]));
     }
 

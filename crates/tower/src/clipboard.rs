@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tower_protocol::{ClipboardOffer, ImageFormat};
 
 #[derive(Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Keep a provider connection open. The reader writes image bytes to stdout.
     Provide {
         #[arg(long)]
@@ -25,7 +25,7 @@ pub enum Command {
         format: String,
     },
 }
-pub async fn run(
+pub(crate) async fn run(
     command: Command,
     paths: &tower_pal::Paths,
     client: &mut tower_server::client::Client,

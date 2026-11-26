@@ -236,7 +236,7 @@ pub fn read_config(path: &Path) -> io::Result<Option<String>> {
 }
 
 pub fn operating_system() -> &'static str {
-    std::env::consts::OS
+    env::consts::OS
 }
 
 #[cfg(test)]

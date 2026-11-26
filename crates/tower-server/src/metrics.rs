@@ -20,7 +20,7 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    pub fn new(home: PathBuf) -> Self {
+    pub(crate) fn new(home: PathBuf) -> Self {
         let mut sampler = tower_pal::HostSampler::default();
         Self::with_probe(home, Box::new(move |home| sampler.sample(home)))
     }
@@ -35,7 +35,7 @@ impl Metrics {
         }
     }
 
-    pub async fn get(&self) -> Result<HostMetrics, RpcError> {
+    pub(crate) async fn get(&self) -> Result<HostMetrics, RpcError> {
         tokio::time::timeout(Duration::from_secs(2), self.read())
             .await
             .map_err(|_| unavailable())?

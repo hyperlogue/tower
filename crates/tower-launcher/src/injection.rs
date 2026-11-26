@@ -20,7 +20,7 @@ async fn connect(paths: &tower_pal::Paths) -> tower_sessions::Result<tower_pal::
     .map_err(|_| error("delivery_failed", "Pool handshake failed"))?;
     let reply = tower_pool_proto::read(&mut stream)
         .await
-        .and_then(|f| f.json::<Reply>())
+        .and_then(tower_pool_proto::Frame::json::<Reply>)
         .map_err(|_| error("delivery_failed", "Pool handshake failed"))?;
     if !matches!(reply,Reply::Hello{version,capabilities} if version==tower_pool_proto::VERSION && capabilities.iter().any(|c|c=="inject_if_idle.v1"))
     {
@@ -31,13 +31,13 @@ async fn connect(paths: &tower_pal::Paths) -> tower_sessions::Result<tower_pal::
     }
     Ok(stream)
 }
-pub async fn supported(paths: &tower_pal::Paths) -> bool {
+pub(crate) async fn supported(paths: &tower_pal::Paths) -> bool {
     matches!(
         tokio::time::timeout(Duration::from_secs(1), connect(paths)).await,
         Ok(Ok(_))
     )
 }
-pub fn observe_idle(
+pub(crate) fn observe_idle(
     state: &mut RuntimeState,
     kind: tower_agents::events::EventKind,
     was_idle: bool,
@@ -56,14 +56,14 @@ pub fn observe_idle(
             .insert("input_ready_at".into(), tower_pal::monotonic_ms().into());
     }
 }
-pub fn proof(state: &RuntimeState) -> tower_sessions::Result<InputProof> {
+pub(crate) fn proof(state: &RuntimeState) -> tower_sessions::Result<InputProof> {
     if state.status != "idle" || state.stop_requested {
         return Err(busy("target_busy_pty"));
     }
     let idle_since = state
         .private
         .get("input_ready_at")
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| busy("stale_input_evidence"))?;
     Ok(InputProof {
         pid: state.launcher_pid,
@@ -82,7 +82,7 @@ fn busy(reason: &str) -> RpcError {
         .insert("reason".into(), Value::String(reason.into()));
     e
 }
-pub async fn send(
+pub(crate) async fn send(
     paths: tower_pal::Paths,
     name: String,
     proof: InputProof,
@@ -100,7 +100,7 @@ pub async fn send(
             })?;
         match tower_pool_proto::read(&mut stream)
             .await
-            .and_then(|f| f.json::<Reply>())
+            .and_then(tower_pool_proto::Frame::json::<Reply>)
             .map_err(|_| {
                 error(
                     "delivery_unknown",

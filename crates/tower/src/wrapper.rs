@@ -2,7 +2,7 @@ use crate::{Client, Result};
 use tower_agents::{Harness, runtime::AgentSpec};
 use tower_protocol::{AgentCredential, RegisterResult};
 
-pub async fn run(
+pub(crate) async fn run(
     paths: tower_pal::Paths,
     client: &mut Client,
     name: String,

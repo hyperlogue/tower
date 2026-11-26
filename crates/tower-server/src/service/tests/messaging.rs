@@ -136,7 +136,7 @@ fn approval_resend_throttle_and_body_privacy() {
         send(&s, &b, &format!("distinct-{i}"), ctx.clone()).unwrap();
     }
     assert_eq!(
-        send(&s, &b, "seventh", ctx.clone()).unwrap_err().data.code,
+        send(&s, &b, "seventh", ctx).unwrap_err().data.code,
         "rate_limited"
     );
     let approval = store.approvals().unwrap();
@@ -338,7 +338,7 @@ fn concurrent_identical_sends_reserve_one_submission_without_blocking_registry_r
         .recv_timeout(std::time::Duration::from_secs(2))
         .unwrap();
     let (done, result) = std::sync::mpsc::channel();
-    let second = s.clone();
+    let second = s;
     let second = std::thread::spawn(move || {
         let duplicate = send(&second, &b, "same submission", human());
         let registry = call(&second, "agent.list", serde_json::json!({}), human());

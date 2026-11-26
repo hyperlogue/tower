@@ -106,7 +106,7 @@ async fn call(paths: Paths, context: CallerContext, autostart: bool, request: Va
     };
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":body.to_string()}],"isError":is_error}})
 }
-pub async fn serve(paths: Paths, context: CallerContext, autostart: bool) -> Result<()> {
+pub(crate) async fn serve(paths: Paths, context: CallerContext, autostart: bool) -> Result<()> {
     let (send, mut input) = tokio::sync::mpsc::channel(1);
     let reader = tokio::spawn(async move {
         let mut stdin = BufReader::new(tokio::io::stdin());

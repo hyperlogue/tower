@@ -25,10 +25,13 @@ fn operation(program: &str, args: &[String]) -> Operation {
         return Operation::Path;
     }
     let mime = match (program, argv.as_slice()) {
-        ("xclip", ["-selection", "clipboard", "-t", mime, "-o"])
-        | ("xclip", ["-selection", "clipboard", "-o", "-t", mime])
-        | ("xclip", ["-o", "-selection", "clipboard", "-t", mime]) => Some(*mime),
-        ("wl-paste", ["--type", mime]) | ("wl-paste", ["-t", mime]) => Some(*mime),
+        (
+            "xclip",
+            ["-selection", "clipboard", "-t", mime, "-o"]
+            | ["-selection", "clipboard", "-o", "-t", mime]
+            | ["-o", "-selection", "clipboard", "-t", mime],
+        ) => Some(*mime),
+        ("wl-paste", ["--type" | "-t", mime]) => Some(*mime),
         ("wl-paste", ["--list-types"]) => return Operation::Targets,
         _ => None,
     };
@@ -53,7 +56,7 @@ pub fn install(
             Ok(meta)
                 if meta.file_type().is_symlink() && std::fs::read_link(&path)? == executable => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tower_pal::symlink(executable, &path)?
+                tower_pal::symlink(executable, &path)?;
             }
             _ => return Err(std::io::Error::other("Unexpected clipboard shim entry")),
         }
@@ -68,7 +71,7 @@ pub fn install(
         format!(
             "{}:{}",
             directory.display(),
-            env.get("PATH").map(String::as_str).unwrap_or("")
+            env.get("PATH").map_or("", String::as_str)
         ),
     );
     Ok(())
@@ -141,7 +144,7 @@ pub async fn run(program: &str, args: Vec<String>) -> Result<i32> {
             env.insert("TOWER_CLIPBOARD_DELEGATED".into(), "1".into());
             let own = env.get("TOWER_CLIPBOARD_SHIMS").map(PathBuf::from);
             let executable = tower_pal::executable().map_err(internal)?;
-            let path = std::env::split_paths(env.get("PATH").map(String::as_str).unwrap_or(""))
+            let path = std::env::split_paths(env.get("PATH").map_or("", String::as_str))
                 .filter(|dir| {
                     if own.as_ref() == Some(dir) {
                         return false;

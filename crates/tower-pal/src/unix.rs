@@ -236,7 +236,7 @@ pub async fn prepare_socket_path(path: &Path) -> io::Result<()> {
                         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                     ) =>
                 {
-                    fs::remove_file(path)?
+                    fs::remove_file(path)?;
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -440,9 +440,9 @@ fn start_service(paths: &Paths, program: super::Program) -> io::Result<()> {
     start_background(command)
 }
 fn start_background(mut command: Command) -> io::Result<()> {
-    let program = std::path::Path::new(command.get_program())
+    let program = Path::new(command.get_program())
         .file_name()
-        .map(|s| s.to_owned());
+        .map(ToOwned::to_owned);
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -531,12 +531,12 @@ fn process_identity_detail(pid: u32, include_exited: bool) -> io::Result<Process
 
 pub fn make_executable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 pub fn owned_socket(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
-    let metadata = std::fs::metadata(path)?;
+    let metadata = fs::metadata(path)?;
     if !metadata.file_type().is_socket() || metadata.uid() != uid() {
         return Err(denied("socket is not owned by the current user"));
     }
@@ -562,7 +562,7 @@ pub async fn loopback_listeners(port: u16) -> io::Result<Vec<tokio::net::TcpList
 pub fn process_name(pid: u32) -> io::Result<String> {
     #[cfg(target_os = "linux")]
     {
-        Ok(std::fs::read_to_string(format!("/proc/{pid}/comm"))?
+        Ok(fs::read_to_string(format!("/proc/{pid}/comm"))?
             .trim()
             .into())
     }

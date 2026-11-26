@@ -7,7 +7,7 @@ use tower_agents::{
 };
 use tower_protocol::DeliveryEndpoint;
 
-pub fn report(harness: &str, event: &str) -> Result<()> {
+pub(crate) fn report(harness: &str, event: &str) -> Result<()> {
     let h = Harness::parse(harness).ok_or("unknown harness")?;
     let bytes = tower_pal::read_stdin_bounded(1024 * 1024, Duration::from_millis(300))?;
     let parsed = events::parse(h, event, if bytes.is_empty() { b"{}" } else { &bytes })

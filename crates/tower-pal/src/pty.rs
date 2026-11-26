@@ -65,8 +65,8 @@ impl PtyProcess {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
-        // Only async-signal-safe syscalls run between fork and exec. Stdio has
-        // already been installed by Command; no allocator or lock is used here.
+        // SAFETY: only async-signal-safe syscalls run between fork and exec. Stdio
+        // has already been installed by Command; no allocator or lock is used here.
         unsafe {
             command.pre_exec(|| {
                 setsid()?;
@@ -79,12 +79,10 @@ impl PtyProcess {
         let master = File::from(pair.master);
         let flags = OFlag::from_bits_truncate(fcntl(&master, FcntlArg::F_GETFL)?);
         fcntl(&master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        // File owns a stable descriptor until AsyncFd deregisters and drops it.
+        // SAFETY: File owns a stable descriptor until AsyncFd deregisters and drops it.
         let io = Arc::new(unsafe { AsyncFd::register(master)? });
         let child = command.spawn()?;
-        let start_time = super::process_identity(child.id())
-            .map(|p| p.start_time)
-            .unwrap_or(0);
+        let start_time = super::process_identity(child.id()).map_or(0, |p| p.start_time);
         Ok(Self {
             io,
             child,
@@ -127,7 +125,7 @@ impl PtyProcess {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // ioctl reads a live winsize value and does not retain its pointer.
+        // SAFETY: ioctl reads a live winsize value and does not retain its pointer.
         if unsafe { libc::ioctl(self.io.get_ref().as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == -1
         {
             return Err(io::Error::last_os_error());
@@ -161,7 +159,9 @@ impl PtyProcess {
         }
         // WNOWAIT pins the leader's PID until descendants in its group are
         // signalled, so an unrelated reused PID can never be killed here.
+        // SAFETY: siginfo_t is plain data, for which all-zero bytes are a valid value.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live siginfo_t, and waitid does not retain its pointer.
         if unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -173,6 +173,8 @@ impl PtyProcess {
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: waitid succeeded for WEXITED. It then leaves `info` zeroed or
+        // fills in the child fields, either of which si_pid may read.
         if unsafe { info.si_pid() } == 0 {
             return Ok(None);
         }
@@ -228,6 +230,7 @@ fn open_terminal() -> io::Result<File> {
         let mut name = [0; 128];
         // /dev/tty is an indirect device on Darwin and cannot be registered
         // with kqueue. Resolve this process's controlling device instead.
+        // SAFETY: devname_r writes at most the given length into `name`.
         let result = unsafe {
             devname_r(
                 info.e_tdev as libc::dev_t,
@@ -239,6 +242,7 @@ fn open_terminal() -> io::Result<File> {
         if result.is_null() {
             return Err(io::Error::other("Cannot resolve controlling terminal"));
         }
+        // SAFETY: devname_r succeeded, so `name` holds a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name.as_ptr()) };
         Path::new("/dev").join(std::ffi::OsStr::from_bytes(name.to_bytes()))
     };
@@ -260,8 +264,9 @@ impl LocalTerminal {
         let input = open_terminal()?;
         fcntl(&input, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         let output = input.try_clone()?;
-        // These owned files are private and their descriptors are never replaced.
+        // SAFETY: this owned file is private and its descriptor is never replaced.
         let input = unsafe { AsyncFd::register(input)? };
+        // SAFETY: as for `input`, whose open file description this one shares.
         let output = unsafe { AsyncFd::register(output)? };
         termios::tcsetattr(&tty, SetArg::TCSANOW, &raw)?;
         Ok(Self {
@@ -310,6 +315,7 @@ fn terminal_size(file: &File) -> io::Result<(u16, u16)> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: ioctl writes one winsize through a live pointer that it does not retain.
     if unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGWINSZ as _, &mut size) } == -1 {
         return Err(io::Error::last_os_error());
     }
@@ -371,14 +377,18 @@ pub fn prompt_secret(prompt: &str, limit: usize) -> io::Result<String> {
     restore.tty.flush()?;
     let mut bytes = Vec::new();
     loop {
+        // SAFETY: sigset_t is plain data, for which all-zero bytes are a valid value.
         let mut pending: libc::sigset_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `pending` is a live sigset_t that sigpending overwrites.
         if unsafe { libc::sigpending(&mut pending) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        if signals
-            .iter()
-            .any(|signal| unsafe { libc::sigismember(&pending, *signal as i32) } == 1)
-        {
+        let is_pending = |signal: &Signal| {
+            // SAFETY: sigpending initialized `pending`, which sigismember only reads.
+            let member = unsafe { libc::sigismember(&pending, *signal as i32) };
+            member == 1
+        };
+        if signals.iter().any(is_pending) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Input cancelled",

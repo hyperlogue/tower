@@ -325,7 +325,7 @@ impl Local {
                     if e.kind() == io::ErrorKind::WouldBlock
                         && std::time::Instant::now() < until =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(e) => return Err(e),
             }

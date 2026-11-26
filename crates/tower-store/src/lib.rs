@@ -592,14 +592,14 @@ impl Store {
                 [id],
             )?;
             let mut detail = match record.status_detail.take() {
-                Some(tower_protocol::Value::Object(map)) => map,
+                Some(Value::Object(map)) => map,
                 _ => Default::default(),
             };
             detail.insert(
                 "error".into(),
-                tower_protocol::Value::String("native_identity_conflict".into()),
+                Value::String("native_identity_conflict".into()),
             );
-            record.status_detail = Some(tower_protocol::Value::Object(detail));
+            record.status_detail = Some(Value::Object(detail));
         }
         if new_error(&before, record) {
             record.needs_attention = true;

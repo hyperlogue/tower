@@ -10,18 +10,18 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tower_pal::PtyProcess;
 use tower_pool_proto::{Launch, Reply, Session, Size};
 const MAX_INPUT: usize = 1024 * 1024;
-pub enum Out {
+pub(crate) enum Out {
     Data(Arc<[u8]>),
     Control(Reply),
 }
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub size: Size,
     pub truncated: bool,
     pub limited: bool,
     pub buffer: Vec<u8>,
 }
-type ExitWatch = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-pub enum Command {
+type ExitWatch = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(crate) enum Command {
     Clipboard {
         id: u64,
         lease: tower_protocol::ClipboardLease,
@@ -58,7 +58,7 @@ pub enum Command {
     Stop(oneshot::Sender<()>),
 }
 #[derive(Clone)]
-pub struct Handle {
+pub(crate) struct Handle {
     pub tx: mpsc::Sender<Command>,
     pub info: watch::Receiver<Session>,
     pub launch: Launch,
@@ -111,8 +111,12 @@ struct Actor {
     consumed_idle: Option<u64>,
 }
 /// Pool-wide revision, bumped whenever any session's state changes.
-pub type Changes = std::sync::Arc<watch::Sender<u64>>;
-pub fn reserve(launch: Launch, defaults: crate::preferences::Profile, changes: Changes) -> Handle {
+pub(crate) type Changes = Arc<watch::Sender<u64>>;
+pub(crate) fn reserve(
+    launch: Launch,
+    defaults: crate::preferences::Profile,
+    changes: Changes,
+) -> Handle {
     let size = launch.size.unwrap_or(defaults.size);
     let info = Session {
         name: launch.name.clone(),
@@ -335,7 +339,7 @@ impl Actor {
         // Replies can precede untouched user input, but cannot split a control
         // sequence or paste that has already started writing to the child.
         let mut at = usize::from(self.offset > 0);
-        while self.input.get(at).is_some_and(|unit| unit.is_reply()) {
+        while self.input.get(at).is_some_and(InputUnit::is_reply) {
             at += 1;
         }
         self.input.insert(at, unit);

@@ -20,7 +20,7 @@ async fn lock(binding: &Binding) -> Result<tower_pal::SingletonLock> {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     && tokio::time::Instant::now() < until =>
             {
-                tokio::time::sleep(Duration::from_millis(20)).await
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 return Err(fail("repository_busy"));
@@ -459,7 +459,7 @@ fn repair_binding(b: &Binding, path: &Path) -> Result<Binding> {
     value.directory = Some(path.into());
     Ok(value)
 }
-pub async fn prepare(
+pub(crate) async fn prepare(
     binding: &Binding,
     operation: Operation,
     worktree_root: &Path,
@@ -702,9 +702,14 @@ pub(crate) async fn refresh_tracking(p: &Prepared) -> bool {
     let Some(tracking) = &p.expectation.tracking else {
         return true;
     };
-    let (url, target) = match &p.intent {
-        Intent::Push { url, oid, .. } | Intent::Pull { url, oid, .. } => (url, oid),
-        _ => return true,
+    let (Intent::Push {
+        url, oid: target, ..
+    }
+    | Intent::Pull {
+        url, oid: target, ..
+    }) = &p.intent
+    else {
+        return true;
     };
     let refresh = async {
         if url != &tracking.url || native::config(&p.binding).await? != p.expectation.config {
@@ -927,7 +932,7 @@ pub(crate) struct Applied {
     pub outcome: Outcome,
     pub _guard: tower_pal::SingletonLock,
 }
-pub async fn execute(
+pub(crate) async fn execute(
     p: &Prepared,
     auth: &crate::Authentication,
     check: impl Fn(&[PathBuf]) -> Result<()> + Send + Sync,

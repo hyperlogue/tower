@@ -98,7 +98,7 @@ impl Drop for Active {
     }
 }
 impl Vcs {
-    pub fn new(
+    pub(crate) fn new(
         paths: tower_pal::Paths,
         store: Arc<Store>,
         config: Config,
@@ -115,10 +115,10 @@ impl Vcs {
             active: Arc::new(tokio::sync::watch::channel(BTreeSet::new()).0),
         })
     }
-    pub fn binding(c: &StoredCheckout) -> Result<Binding> {
+    pub(crate) fn binding(c: &StoredCheckout) -> Result<Binding> {
         serde_json::from_value(c.binding.clone()).map_err(failure)
     }
-    pub fn prepared(op: &StoredVcsOperation) -> Result<Prepared> {
+    pub(crate) fn prepared(op: &StoredVcsOperation) -> Result<Prepared> {
         let invalid = || RpcError::application("internal_error", "Invalid stored VCS plan");
         let (data, forwarded) = match op.prepared.get("format") {
             None => (&op.prepared, false),
@@ -131,7 +131,7 @@ impl Vcs {
         }
         Ok(prepared)
     }
-    pub fn checkout(&self, id: &str) -> Result<StoredCheckout> {
+    pub(crate) fn checkout(&self, id: &str) -> Result<StoredCheckout> {
         self.store.checkout(id).map_err(|e| match e {
             tower_store::Error::NotFound => {
                 RpcError::application("not_found", "Checkout not found")
@@ -196,7 +196,7 @@ impl Vcs {
         }
         Ok((matches.len() == 1).then(|| matches[0].id.clone()))
     }
-    pub async fn observe(
+    pub(crate) async fn observe(
         &self,
         mut binding: Binding,
         repository: Option<&str>,
@@ -246,8 +246,7 @@ impl Vcs {
         let record = Checkout {
             id: old
                 .as_ref()
-                .map(|c| Ok(c.record.id.clone()))
-                .unwrap_or_else(|| id("checkout_"))?,
+                .map_or_else(|| id("checkout_"), |c| Ok(c.record.id.clone()))?,
             repository_id,
             path: public,
             system: snapshot.system,
@@ -274,7 +273,7 @@ impl Vcs {
             })
             .map_err(failure)
     }
-    pub async fn register(
+    pub(crate) async fn register(
         &self,
         directory: &str,
         repository: Option<&str>,
@@ -284,7 +283,11 @@ impl Vcs {
         self.observe_worktrees(discovery.worktrees, repository)
             .await
     }
-    pub async fn register_request(&self, p: CheckoutRegister, actor: String) -> Result<Value> {
+    pub(crate) async fn register_request(
+        &self,
+        p: CheckoutRegister,
+        actor: String,
+    ) -> Result<Value> {
         let directory = self.paths.absolute_cwd(&p.directory).map_err(failure)?;
         let discovery = tower_vcs::discover(&directory).await.map_err(native)?;
         let rows = self
@@ -336,7 +339,7 @@ impl Vcs {
         }
         Ok(results)
     }
-    pub fn link_session(&self, session: &str) -> Result<()> {
+    pub(crate) fn link_session(&self, session: &str) -> Result<()> {
         let session = self.store.agent(session).map_err(failure)?.record;
         if session.checkout_id.is_none() {
             self.link_from(
@@ -380,7 +383,7 @@ impl Vcs {
         }
         Ok(())
     }
-    pub async fn refresh(&self, checkout: &str) -> Result<Checkout> {
+    pub(crate) async fn refresh(&self, checkout: &str) -> Result<Checkout> {
         let mut c = self.checkout(checkout)?;
         let b = Self::binding(&c)?;
         match self.observe(b, None).await {
@@ -406,7 +409,7 @@ impl Vcs {
     }
     /// Keeps checkout observations current from Git metadata changes, which
     /// refresh at once, and from agent activity, which is rate limited.
-    pub async fn observe_changes(
+    pub(crate) async fn observe_changes(
         self: Arc<Self>,
         mut events: tokio::sync::broadcast::Receiver<Arc<EventNotification>>,
     ) {
@@ -525,7 +528,7 @@ impl Vcs {
             }
         }
     }
-    pub fn begin(&self, plan: &str, permit: tokio::sync::OwnedSemaphorePermit) -> Active {
+    pub(crate) fn begin(&self, plan: &str, permit: tokio::sync::OwnedSemaphorePermit) -> Active {
         self.active.send_modify(|set| {
             set.insert(plan.to_owned());
         });
@@ -536,12 +539,12 @@ impl Vcs {
         }
     }
     /// The operation record once no execution of `plan` is in flight here.
-    pub async fn settled(&self, plan: &str) -> Result<VcsOperation> {
+    pub(crate) async fn settled(&self, plan: &str) -> Result<VcsOperation> {
         let mut active = self.active.subscribe();
         let _ = active.wait_for(|set| !set.contains(plan)).await;
         Ok(self.operation(plan)?.record)
     }
-    pub fn operation(&self, id: &str) -> Result<StoredVcsOperation> {
+    pub(crate) fn operation(&self, id: &str) -> Result<StoredVcsOperation> {
         self.store.vcs_operation(id).map_err(|e| match e {
             tower_store::Error::NotFound => {
                 RpcError::application("not_found", "VCS operation not found")
@@ -549,7 +552,7 @@ impl Vcs {
             _ => failure(e),
         })
     }
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         p: VcsPrepare,
         actor: String,
@@ -612,7 +615,7 @@ impl Vcs {
             .map_err(failure)?;
         Ok(record)
     }
-    pub async fn execute(
+    pub(crate) async fn execute(
         self: Arc<Self>,
         service: Arc<Service>,
         request: Request,
@@ -689,7 +692,7 @@ impl Vcs {
         let record = op.record;
         let _ = tokio::task::spawn_blocking(move || store.complete_vcs_operation(&record)).await;
     }
-    pub fn active_paths(prepared: &Prepared) -> Vec<PathBuf> {
+    pub(crate) fn active_paths(prepared: &Prepared) -> Vec<PathBuf> {
         if prepared.operation_kind() == "push" {
             return vec![];
         }

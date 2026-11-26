@@ -19,7 +19,7 @@ pub(crate) fn validate(b: &Binding, c: &ExecutionCommand) -> Result<()> {
         {
             Ok(())
         }
-        "cancel" if p.as_object().is_some_and(|p| p.is_empty()) => Ok(()),
+        "cancel" if p.as_object().is_some_and(serde_json::Map::is_empty) => Ok(()),
         "launch" | "cancel" => Err(error("invalid_params", "Invalid terminal command payload")),
         _ => Err(error(
             "unsupported_control",
@@ -305,20 +305,17 @@ async fn run_inner(
 ) -> Result<()> {
     let (paths, journal) = (&ctx.paths, &*ctx.journal);
     let native = if recover {
-        let native = match session(journal, b) {
-            Ok(native) => native,
-            Err(_) => {
-                let uncertain = journal
-                    .unsettled(b)?
-                    .iter()
-                    .any(|(_, r)| r.dispatch.state != "not_started");
-                journal.fence(
-                    b,
-                    "terminal_preparation_lost",
-                    if uncertain { "unknown" } else { "confirmed" },
-                )?;
-                return Ok(());
-            }
+        let Ok(native) = session(journal, b) else {
+            let uncertain = journal
+                .unsettled(b)?
+                .iter()
+                .any(|(_, r)| r.dispatch.state != "not_started");
+            journal.fence(
+                b,
+                "terminal_preparation_lost",
+                if uncertain { "unknown" } else { "confirmed" },
+            )?;
+            return Ok(());
         };
         if journal
             .unsettled(b)?
@@ -627,8 +624,7 @@ mod tests {
     #[tokio::test]
     async fn stop_before_launch_never_crosses_the_dispatch_fence() {
         let root = tempfile::tempdir().unwrap();
-        let journal =
-            Journal::open(&root.path().join("tower.db"), crate::Limits::default()).unwrap();
+        let journal = Journal::open(&root.path().join("tower.db"), Limits::default()).unwrap();
         let b = binding();
         let c = crate::command(
             &b,

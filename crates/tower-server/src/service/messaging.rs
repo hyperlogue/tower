@@ -353,7 +353,6 @@ impl Service {
                         target
                             .caps
                             .message_reason
-                            .clone()
                             .unwrap_or_else(|| "harness_unsupported".into()),
                     ),
                 );
@@ -506,8 +505,7 @@ impl Service {
                 Actor::Allgather { .. } => p
                     .from_label
                     .as_ref()
-                    .map(|label| format!("allgather: {label}"))
-                    .unwrap_or_else(|| from.clone()),
+                    .map_or_else(|| from.clone(), |label| format!("allgather: {label}")),
                 _ => from.clone(),
             };
             let reply = if matches!(actor, Actor::Agent { .. }) {
@@ -708,7 +706,7 @@ impl Service {
         let programs = self
             .backends
             .iter()
-            .flat_map(|b| b.harnesses())
+            .flat_map(tower_sessions::ManagedBackend::harnesses)
             .filter(|h| h.harness == harness)
             .map(|h| h.executable)
             .collect::<Vec<_>>();

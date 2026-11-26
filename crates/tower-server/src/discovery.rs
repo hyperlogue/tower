@@ -12,8 +12,7 @@ pub(crate) fn start(service: ServiceWorker, home: &Path) -> Vec<tokio::task::Joi
     let dir = |var: &str, default: &str| {
         std::env::var_os(var)
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(default))
+            .map_or_else(|| home.join(default), PathBuf::from)
     };
     let mut tasks = vec![tokio::spawn(claude_sessions(
         service.clone(),
@@ -61,8 +60,7 @@ pub(crate) fn start(service: ServiceWorker, home: &Path) -> Vec<tokio::task::Joi
     }
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"));
+        .map_or_else(|| home.join(".local/share"), PathBuf::from);
     let database = std::env::var("OPENCODE_DB")
         .ok()
         .filter(|v| !v.is_empty() && v != ":memory:")

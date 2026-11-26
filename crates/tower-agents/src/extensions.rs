@@ -32,7 +32,7 @@ function safely(read) {{ try {{ return read(); }} catch {{ return undefined; }} 
         h = h.id()
     )
 }
-pub fn extension(exe: &Path, h: Harness, events: &[(&str, &str)]) -> String {
+pub(crate) fn extension(exe: &Path, h: Harness, events: &[(&str, &str)]) -> String {
     observed_extension(exe, h, events, None)
 }
 pub(crate) fn observed_extension(
@@ -83,7 +83,7 @@ export default function (api) {{
         observer.unwrap_or("")
     )
 }
-pub fn opencode(exe: &Path) -> String {
+pub(crate) fn opencode(exe: &Path) -> String {
     format!(
         r#"{}
 export const Tower = async ({{directory}}) => {{

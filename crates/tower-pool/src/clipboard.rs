@@ -10,7 +10,7 @@ use tower_pool_proto::{ClipboardConfig, ClipboardMode};
 use tower_protocol::{CallerContext, ClipboardImage, ClipboardLease};
 
 type Result<T> = std::result::Result<T, tower_protocol::RpcError>;
-pub enum Event {
+pub(crate) enum Event {
     Ready {
         id: u64,
         result: Result<ClipboardImage>,
@@ -20,7 +20,7 @@ pub enum Event {
         result: Result<()>,
     },
 }
-pub enum Action {
+pub(crate) enum Action {
     Input {
         id: u64,
         bytes: Vec<u8>,
@@ -47,7 +47,7 @@ struct BoundClient {
     lease: ClipboardLease,
     _connection: tower_pal::IpcStream,
 }
-pub struct Clipboard {
+pub(crate) struct Clipboard {
     config: Option<ClipboardConfig>,
     name: String,
     clients: BTreeMap<u64, BoundClient>,
@@ -59,7 +59,7 @@ pub struct Clipboard {
     pub receive: mpsc::Receiver<Event>,
 }
 impl Clipboard {
-    pub fn new(name: String, config: Option<ClipboardConfig>) -> Self {
+    pub(crate) fn new(name: String, config: Option<ClipboardConfig>) -> Self {
         let (send, receive) = mpsc::channel(32);
         Self {
             config,
@@ -73,7 +73,12 @@ impl Clipboard {
             receive,
         }
     }
-    pub fn bind(&mut self, id: u64, lease: ClipboardLease, connection: tower_pal::IpcStream) {
+    pub(crate) fn bind(
+        &mut self,
+        id: u64,
+        lease: ClipboardLease,
+        connection: tower_pal::IpcStream,
+    ) {
         self.clients.insert(
             id,
             BoundClient {
@@ -82,7 +87,7 @@ impl Clipboard {
             },
         );
     }
-    pub fn detached(&mut self, id: u64) {
+    pub(crate) fn detached(&mut self, id: u64) {
         self.clients.remove(&id);
         self.queue.retain(|(client, _)| *client != id);
         if let Some(q) = self.waiting.remove(&id) {
@@ -93,14 +98,14 @@ impl Clipboard {
         }
         self.start();
     }
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.active = None;
         self.waiting.clear();
         self.queue.clear();
         self.clients.clear();
         self.bytes = 0;
     }
-    pub fn push(
+    pub(crate) fn push(
         &mut self,
         id: u64,
         units: Vec<Unit>,
@@ -155,7 +160,7 @@ impl Clipboard {
             });
         }
     }
-    pub fn event(&mut self, event: Event, budget: usize) -> Action {
+    pub(crate) fn event(&mut self, event: Event, budget: usize) -> Action {
         match event {
             Event::Ready { id, result } => {
                 if !self.active.as_ref().is_some_and(|a| a.id == id) {
@@ -203,7 +208,7 @@ impl Clipboard {
         self.start();
         Action::Finished { id, code, input }
     }
-    pub fn submitted(&mut self, id: u64) {
+    pub(crate) fn submitted(&mut self, id: u64) {
         let Some(active) = self.active.as_mut().filter(|a| a.id == id) else {
             return;
         };
@@ -241,7 +246,7 @@ impl Clipboard {
         active.task = task.abort_handle();
     }
 }
-pub fn paste_key(unit: &[u8]) -> bool {
+pub(crate) fn paste_key(unit: &[u8]) -> bool {
     if unit == b"\x16" || unit == b"\x1b[27;5;118~" {
         return true;
     }

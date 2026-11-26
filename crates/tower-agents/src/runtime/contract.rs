@@ -146,24 +146,15 @@ pub fn send_message(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| {
-            tower_protocol::RpcError::application("internal_error", "Cannot start delivery worker")
-        })?;
+        .map_err(|_| RpcError::application("internal_error", "Cannot start delivery worker"))?;
     runtime.block_on(async {
         let mut stream = tokio::time::timeout(
             Duration::from_secs(2),
             tower_pal::connect(Path::new(&plan.control_socket)),
         )
         .await
-        .map_err(|_| {
-            tower_protocol::RpcError::application(
-                "delivery_failed",
-                "Launcher connection timed out",
-            )
-        })?
-        .map_err(|_| {
-            tower_protocol::RpcError::application("delivery_failed", "Launcher is unavailable")
-        })?;
+        .map_err(|_| RpcError::application("delivery_failed", "Launcher connection timed out"))?
+        .map_err(|_| RpcError::application("delivery_failed", "Launcher is unavailable"))?;
         let result: io::Result<Result<Option<tower_protocol::DeliveryReceipt>>> =
             tokio::time::timeout(Duration::from_secs(14), async {
                 let bytes = serde_json::to_vec(&report)?;
@@ -186,16 +177,13 @@ pub fn send_message(
             });
         result
             .map_err(|_| {
-                tower_protocol::RpcError::application(
+                RpcError::application(
                     "delivery_unknown",
                     "Launcher response was lost; do not automatically retry",
                 )
             })??
             .ok_or_else(|| {
-                tower_protocol::RpcError::application(
-                    "delivery_unknown",
-                    "Launcher returned no receipt",
-                )
+                RpcError::application("delivery_unknown", "Launcher returned no receipt")
             })
     })
 }
@@ -218,7 +206,7 @@ pub fn launcher_alive(state: &RuntimeState) -> Result<bool> {
                 Err(e)
                     if !matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
                     ) =>
                 {
                     return Err(error(
@@ -248,8 +236,9 @@ pub fn injection_allowed(paths: &tower_pal::Paths, harness: Harness) -> bool {
         .get("inject")
         .and_then(|v| v.get(harness.id()))
         .and_then(|v| v.get("pty"))
-        .map(|v| v.as_bool().unwrap_or(false))
-        .unwrap_or(harness == Harness::ClaudeCode)
+        .map_or(harness == Harness::ClaudeCode, |v| {
+            v.as_bool().unwrap_or(false)
+        })
 }
 /// How a harness takes an image that its user pastes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,14 +275,14 @@ pub async fn codex_thread(
 }
 /// Runs a Codex inventory read to completion on the calling thread.
 pub fn codex_block<T>(
-    operation: impl std::future::Future<Output = crate::codex_service::Result<T>>,
+    operation: impl Future<Output = crate::codex_service::Result<T>>,
 ) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| error("backend_unavailable", "Cannot start Codex inventory reader"))?
         .block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(20), operation)
+            tokio::time::timeout(Duration::from_secs(20), operation)
                 .await
                 .map_err(|_| error("conversation_unavailable", "Host Codex inventory timed out"))?
                 .map_err(|_| {
@@ -307,7 +296,7 @@ pub fn codex_block<T>(
 /// The resumable conversation an app-server thread row describes, if it is one.
 pub fn codex_candidate(
     row: &serde_json::Value,
-    endpoint: &std::path::Path,
+    endpoint: &Path,
 ) -> Option<crate::inventory::Candidate> {
     if row["ephemeral"] == true
         || !row["parentThreadId"].is_null()
@@ -322,7 +311,7 @@ pub fn codex_candidate(
         .filter(|id| crate::events::native_id(id))?;
     let cwd = row["cwd"]
         .as_str()
-        .filter(|cwd| cwd.len() <= 4096 && std::path::Path::new(cwd).is_absolute())?;
+        .filter(|cwd| cwd.len() <= 4096 && Path::new(cwd).is_absolute())?;
     let updated_at = row["updatedAt"].as_u64()?.saturating_mul(1000);
     Some(crate::inventory::Candidate {
         harness: Harness::Codex,

@@ -25,7 +25,7 @@ fn params(raw: &[u8]) -> Option<([u16; 32], usize)> {
             b'0'..=b'9' => {
                 values[count] = values[count]
                     .checked_mul(10)?
-                    .checked_add(u16::from(b - b'0'))?
+                    .checked_add(u16::from(b - b'0'))?;
             }
             b';' if count + 1 < values.len() => count += 1,
             _ => return None,
@@ -52,7 +52,7 @@ impl Keyboard {
             }
             b'<' => {
                 for _ in 0..n.clamp(1, 33) {
-                    self.flags = self.saved.pop_back().unwrap_or(0)
+                    self.flags = self.saved.pop_back().unwrap_or(0);
                 }
             }
             b'=' => match p.get(1).copied().unwrap_or(1).max(1) {
@@ -81,11 +81,11 @@ impl Keyboard {
         }
     }
 }
-pub struct Output {
+pub(crate) struct Output {
     pub bytes: Vec<u8>,
     pub replies: Vec<u8>,
 }
-pub struct Terminal {
+pub(crate) struct Terminal {
     lexer: Lexer,
     screens: [Screen; 2],
     active: usize,
@@ -102,7 +102,7 @@ pub struct Terminal {
     pub limited: bool,
 }
 impl Terminal {
-    pub fn new(size: Size, scrollback: Scrollback) -> Self {
+    pub(crate) fn new(size: Size, scrollback: Scrollback) -> Self {
         let (rows, cols) = (size.rows as usize, size.cols as usize);
         Self {
             lexer: Lexer::default(),
@@ -129,27 +129,27 @@ impl Terminal {
             limited: false,
         }
     }
-    pub fn size(&self) -> Size {
+    pub(crate) fn size(&self) -> Size {
         Size {
             rows: self.screens[0].rows as u16,
             cols: self.screens[0].cols as u16,
         }
     }
-    pub fn resize(&mut self, size: Size) {
+    pub(crate) fn resize(&mut self, size: Size) {
         for screen in &mut self.screens {
-            screen.resize(size.rows as usize, size.cols as usize)
+            screen.resize(size.rows as usize, size.cols as usize);
         }
     }
     /// What the program last reported about itself (OSC 7501).
-    pub fn program(&self) -> Option<&Program> {
+    pub(crate) fn program(&self) -> Option<&Program> {
         self.programs.summary()
     }
     /// The program exited: its unfinished work is over.
-    pub fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.programs.finish();
     }
     /// Scrollback was dropped to stay within the limits.
-    pub fn truncated(&self) -> bool {
+    pub(crate) fn truncated(&self) -> bool {
         self.screens[0].truncated
     }
     pub(crate) fn mode(&self, n: u16) -> bool {
@@ -167,7 +167,7 @@ impl Terminal {
     /// Updates the screen from program output. `bytes` is what attached
     /// clients receive: the same output without the queries answered here in
     /// `replies`, clipboard reads, and bytes no terminal would print.
-    pub fn process(&mut self, bytes: &[u8]) -> Output {
+    pub(crate) fn process(&mut self, bytes: &[u8]) -> Output {
         let mut output = Output {
             bytes: Vec::with_capacity(bytes.len()),
             replies: Vec::new(),
@@ -268,9 +268,9 @@ impl Terminal {
                 }
                 b'M' => {
                     if s.row == s.top {
-                        s.scroll_down(1, self.style)
+                        s.scroll_down(1, self.style);
                     } else {
-                        s.row = s.row.saturating_sub(1)
+                        s.row = s.row.saturating_sub(1);
                     }
                     s.wrap = false;
                 }
@@ -357,9 +357,9 @@ impl Terminal {
         }
         if action == b'm' {
             if prefix == Some(b'>') && p[0] == 4 {
-                self.modify = p.get(1).copied().unwrap_or(0).min(2)
+                self.modify = p.get(1).copied().unwrap_or(0).min(2);
             } else if prefix.is_none() {
-                self.sgr(p)
+                self.sgr(p);
             }
             return None;
         }
@@ -408,7 +408,7 @@ impl Terminal {
                         _ => self.limited = true,
                     }
                 } else if mode == 4 {
-                    self.insert = set
+                    self.insert = set;
                 } else {
                     self.limited = true;
                 }
@@ -440,7 +440,7 @@ impl Terminal {
                     s.bottom
                 } else {
                     s.rows - 1
-                })
+                });
             }
             b'H' | b'f' => {
                 s.row = (n - 1 + if origin { s.top } else { 0 }).min(if origin {
@@ -465,9 +465,9 @@ impl Terminal {
                     let top = s.top;
                     s.top = s.row;
                     if action == b'L' {
-                        s.scroll_down(n, self.style)
+                        s.scroll_down(n, self.style);
                     } else {
-                        s.scroll_up(n, self.style, false)
+                        s.scroll_up(n, self.style, false);
                     }
                     s.top = top;
                 }
@@ -542,9 +542,9 @@ impl Terminal {
                         };
                     if let Some(color) = color {
                         if n == 38 {
-                            self.style.fg = color
+                            self.style.fg = color;
                         } else {
-                            self.style.bg = color
+                            self.style.bg = color;
                         }
                     } else {
                         self.limited = true;
@@ -589,7 +589,7 @@ impl Terminal {
         }
         None
     }
-    pub fn snapshot(&self) -> Vec<u8> {
+    pub(crate) fn snapshot(&self) -> Vec<u8> {
         let mut out = String::new();
         for line in self.screens[0].scrollback() {
             screen::paint_line(line, &self.clusters, &mut out);
@@ -605,7 +605,7 @@ impl Terminal {
         out.push_str("\x1b[0m");
         out.into_bytes()
     }
-    pub fn restore(&self) -> Vec<u8> {
+    pub(crate) fn restore(&self) -> Vec<u8> {
         let mut out = String::from(
             "\x18\x1b[?2026l\x1b[?1049h\x1b[<65535u\x1b[=0u\x1b[?1049l\x1b[<65535u\x1b[=0u\x1b[?6l\x1b[?7l\x1b[4l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J",
         );

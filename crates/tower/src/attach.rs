@@ -3,10 +3,10 @@ use std::{path::PathBuf, time::Duration};
 use tower_protocol::{AttachInfo, ClipboardClient, ClipboardTicket, IdParams};
 use tower_server::client::Client;
 
-pub async fn run(client: &mut Client, id: &str) -> Result<()> {
+pub(crate) async fn run(client: &mut Client, id: &str) -> Result<()> {
     with_clipboard(client, id, None, false).await
 }
-pub async fn with_clipboard(
+pub(crate) async fn with_clipboard(
     client: &mut Client,
     id: &str,
     file: Option<PathBuf>,

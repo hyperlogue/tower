@@ -11,10 +11,10 @@ use tower_protocol::{
 };
 use tower_store::Database;
 
-pub use tower_sessions::execution::RuntimeBinding as Binding;
+pub(crate) use tower_sessions::execution::RuntimeBinding as Binding;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Limits {
+pub(crate) struct Limits {
     pub control_reserve_bytes: u64,
     pub receipt_count: u64,
     pub receipt_retention_days: u64,
@@ -28,17 +28,17 @@ impl Default for Limits {
         }
     }
 }
-pub struct Journal {
+pub(crate) struct Journal {
     database: Arc<Database>,
     digest_key: Vec<u8>,
     limits: Limits,
 }
 impl Journal {
     #[cfg(test)]
-    pub fn open(path: &std::path::Path, limits: Limits) -> Result<Self> {
+    pub(crate) fn open(path: &std::path::Path, limits: Limits) -> Result<Self> {
         Self::new(Arc::new(Database::open(path).map_err(internal)?), limits)
     }
-    pub fn new(database: Arc<Database>, limits: Limits) -> Result<Self> {
+    pub(crate) fn new(database: Arc<Database>, limits: Limits) -> Result<Self> {
         let parent = database.runtime_directory();
         tower_pal::private_dir(&parent).map_err(internal)?;
         let conn = database.lock().map_err(internal)?;
@@ -114,7 +114,7 @@ impl Journal {
         mac.update(&serde_json::to_vec(&value).map_err(internal)?);
         Ok(mac.finalize().into_bytes().to_vec())
     }
-    pub fn validate_new(&self, binding: &Binding, command: &ExecutionCommand) -> Result<()> {
+    pub(crate) fn validate_new(&self, binding: &Binding, command: &ExecutionCommand) -> Result<()> {
         validate(binding, command)?;
         let active: bool = self.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM runtimes WHERE namespace=?1 AND logical_session=?2 AND fenced=0 AND runtime_id!=?3)",params![binding.namespace(),binding.session_id,binding.runtime_id],|r|r.get(0)).map_err(internal)?;
         if active {
@@ -125,7 +125,11 @@ impl Journal {
         }
         Ok(())
     }
-    pub fn admit(&self, binding: &Binding, command: &ExecutionCommand) -> Result<ExecutionReceipt> {
+    pub(crate) fn admit(
+        &self,
+        binding: &Binding,
+        command: &ExecutionCommand,
+    ) -> Result<ExecutionReceipt> {
         validate(binding, command)?;
 
         let fingerprint = self.fingerprint(command)?;
@@ -213,7 +217,11 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(receipt)
     }
-    pub fn status(&self, namespace: &str, status: &ExecutionStatus) -> Result<ExecutionReceipt> {
+    pub(crate) fn status(
+        &self,
+        namespace: &str,
+        status: &ExecutionStatus,
+    ) -> Result<ExecutionReceipt> {
         let row: Option<String> = self
             .lock()?
             .query_row(
@@ -302,12 +310,17 @@ fn validate(binding: &Binding, command: &ExecutionCommand) -> Result<()> {
 }
 
 impl Journal {
-    pub fn binding(&self, namespace: &str, runtime_id: &str, generation: &str) -> Result<Binding> {
+    pub(crate) fn binding(
+        &self,
+        namespace: &str,
+        runtime_id: &str,
+        generation: &str,
+    ) -> Result<Binding> {
         let row:Option<String>=self.lock()?.query_row("SELECT binding FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![namespace,runtime_id,generation],|r|r.get(0)).optional().map_err(internal)?;
         serde_json::from_str(&row.ok_or_else(|| error("not_found", "Runtime not found"))?)
             .map_err(internal)
     }
-    pub fn bindings(&self, namespace: Option<&str>) -> Result<Vec<Binding>> {
+    pub(crate) fn bindings(&self, namespace: Option<&str>) -> Result<Vec<Binding>> {
         let conn = self.lock()?;
         let mut query = conn
             .prepare("SELECT binding FROM runtimes WHERE ?1 IS NULL OR namespace=?1 ORDER BY rowid")
@@ -318,7 +331,7 @@ impl Journal {
         rows.map(|r| serde_json::from_str(&r.map_err(internal)?).map_err(internal))
             .collect()
     }
-    pub fn views(
+    pub(crate) fn views(
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<tower_sessions::execution::RuntimeView>> {
@@ -349,7 +362,7 @@ impl Journal {
         })
         .collect()
     }
-    pub fn terminal_observation(
+    pub(crate) fn terminal_observation(
         &self,
         binding: &Binding,
         observation: &serde_json::Value,
@@ -357,7 +370,7 @@ impl Journal {
         self.lock()?.execute("UPDATE runtimes SET metadata=json_set(metadata,'$.observation',json(?1)) WHERE namespace=?2 AND runtime_id=?3 AND generation=?4", params![serde_json::to_string(observation).map_err(internal)?,binding.namespace(),binding.runtime_id,binding.generation]).map_err(internal)?;
         Ok(())
     }
-    pub fn unsettled(&self, binding: &Binding) -> Result<Vec<(String, ExecutionReceipt)>> {
+    pub(crate) fn unsettled(&self, binding: &Binding) -> Result<Vec<(String, ExecutionReceipt)>> {
         let conn = self.lock()?;
         let mut q = conn.prepare("SELECT kind,receipt FROM commands WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND json_extract(receipt,'$.dispatch.state')!='finished'").map_err(internal)?;
         q.query_map(
@@ -371,14 +384,14 @@ impl Journal {
         })
         .collect()
     }
-    pub fn metadata(&self, binding: &Binding) -> Result<serde_json::Value> {
+    pub(crate) fn metadata(&self, binding: &Binding) -> Result<serde_json::Value> {
         let json:String=self.lock()?.query_row("SELECT metadata FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![binding.namespace(),binding.runtime_id,binding.generation],|r|r.get(0)).map_err(internal)?;
         serde_json::from_str(&json).map_err(internal)
     }
-    pub fn state(&self, binding: &Binding) -> Result<(String, bool, String)> {
+    pub(crate) fn state(&self, binding: &Binding) -> Result<(String, bool, String)> {
         self.lock()?.query_row("SELECT state,fenced,termination FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3", params![binding.namespace(),binding.runtime_id,binding.generation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)
     }
-    pub fn losses(&self, namespace: &str) -> Result<Vec<RuntimeLoss>> {
+    pub(crate) fn losses(&self, namespace: &str) -> Result<Vec<RuntimeLoss>> {
         let conn = self.lock()?;
         let mut q=conn.prepare("SELECT loss FROM runtimes WHERE namespace=?1 AND loss IS NOT NULL AND json_extract(loss,'$.report_revision')>loss_ack LIMIT 32").map_err(internal)?;
         q.query_map([namespace], |r| r.get::<_, String>(0))
@@ -386,7 +399,12 @@ impl Journal {
             .map(|r| serde_json::from_str(&r.map_err(internal)?).map_err(internal))
             .collect()
     }
-    pub fn acknowledge_loss(&self, binding: &Binding, id: &str, revision: u64) -> Result<()> {
+    pub(crate) fn acknowledge_loss(
+        &self,
+        binding: &Binding,
+        id: &str,
+        revision: u64,
+    ) -> Result<()> {
         let revision = i64::try_from(revision).map_err(internal)?;
         let changed=self.lock()?.execute("UPDATE runtimes SET loss_ack=max(loss_ack,?1) WHERE namespace=?2 AND runtime_id=?3 AND generation=?4 AND json_extract(loss,'$.loss_id')=?5 AND json_extract(loss,'$.report_revision')>=?1",params![revision,binding.namespace(),binding.runtime_id,binding.generation,id]).map_err(internal)?;
         if changed != 1 {
@@ -397,7 +415,7 @@ impl Journal {
         }
         Ok(())
     }
-    pub fn compact(&self) -> Result<()> {
+    pub(crate) fn compact(&self) -> Result<()> {
         let cutoff = millis().saturating_sub(
             self.limits
                 .receipt_retention_days
@@ -432,7 +450,7 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(())
     }
-    pub fn update_metadata(
+    pub(crate) fn update_metadata(
         &self,
         binding: &Binding,
         state: &str,
@@ -444,7 +462,7 @@ impl Journal {
         }
         Ok(())
     }
-    pub fn begin_dispatch(&self, binding: &Binding, command_id: &str) -> Result<bool> {
+    pub(crate) fn begin_dispatch(&self, binding: &Binding, command_id: &str) -> Result<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(internal)?;
         ensure_live(&tx, binding)?;
@@ -467,7 +485,7 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(true)
     }
-    pub fn finish_dispatch(
+    pub(crate) fn finish_dispatch(
         &self,
         binding: &Binding,
         command_id: &str,
@@ -481,7 +499,7 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(receipt)
     }
-    pub fn receipt_updates(&self, namespace: &str) -> Result<Vec<ExecutionReceipt>> {
+    pub(crate) fn receipt_updates(&self, namespace: &str) -> Result<Vec<ExecutionReceipt>> {
         let conn = self.lock()?;
         let mut query=conn.prepare("SELECT receipt FROM commands WHERE namespace=?1 AND receipt_revision>ack_revision ORDER BY created_at LIMIT 32").map_err(internal)?;
         query
@@ -490,7 +508,7 @@ impl Journal {
             .map(|s| serde_json::from_str(&s.map_err(internal)?).map_err(internal))
             .collect()
     }
-    pub fn acknowledge_receipt(
+    pub(crate) fn acknowledge_receipt(
         &self,
         namespace: &str,
         command_id: &str,
@@ -503,7 +521,7 @@ impl Journal {
         }
         Ok(())
     }
-    pub fn append_state(&self, binding: &Binding, payload: Value) -> Result<RuntimeEvent> {
+    pub(crate) fn append_state(&self, binding: &Binding, payload: Value) -> Result<RuntimeEvent> {
         if binding.protocol != "terminal" {
             return Err(error(
                 "unsupported",
@@ -559,7 +577,7 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(event)
     }
-    pub fn batch(&self, binding: &Binding) -> Result<Option<RuntimeEvents>> {
+    pub(crate) fn batch(&self, binding: &Binding) -> Result<Option<RuntimeEvents>> {
         let conn = self.lock()?;
         let mut query=conn.prepare("SELECT body FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 ORDER BY sequence LIMIT 200").map_err(internal)?;
         let mut events = Vec::new();
@@ -588,7 +606,7 @@ impl Journal {
             events,
         }))
     }
-    pub fn cursor(&self, binding: &Binding) -> Result<RuntimeCursor> {
+    pub(crate) fn cursor(&self, binding: &Binding) -> Result<RuntimeCursor> {
         let (cursor,key,coverage):(i64,Option<String>,String)=self.lock()?.query_row("SELECT ack_sequence,ack_key,coverage FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![binding.namespace(),binding.runtime_id,binding.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)?;
         Ok(RuntimeCursor {
             runtime_id: binding.runtime_id.clone(),
@@ -599,7 +617,11 @@ impl Journal {
             coverage,
         })
     }
-    pub fn acknowledge_events(&self, binding: &Binding, cursor: &RuntimeCursor) -> Result<()> {
+    pub(crate) fn acknowledge_events(
+        &self,
+        binding: &Binding,
+        cursor: &RuntimeCursor,
+    ) -> Result<()> {
         if cursor.runtime_id != binding.runtime_id
             || cursor.generation != binding.generation
             || cursor.source_key != binding.generation
@@ -648,7 +670,12 @@ impl Journal {
         tx.commit().map_err(internal)?;
         Ok(())
     }
-    pub fn fence(&self, binding: &Binding, reason: &str, termination: &str) -> Result<RuntimeLoss> {
+    pub(crate) fn fence(
+        &self,
+        binding: &Binding,
+        reason: &str,
+        termination: &str,
+    ) -> Result<RuntimeLoss> {
         if !matches!(termination, "confirmed" | "unknown") {
             return Err(error("invalid_params", "Invalid termination evidence"));
         }
@@ -906,7 +933,7 @@ mod tests {
                 "unsupported"
             );
         }
-        let mut acp = b.clone();
+        let mut acp = b;
         acp.protocol = "acp".into();
         assert!(
             j.append_state(
@@ -951,7 +978,7 @@ mod tests {
         );
         let mut cursor = j.cursor(&b).unwrap();
         cursor.cursor = first.sequence;
-        cursor.last_event_key = Some(first.key.clone());
+        cursor.last_event_key = Some(first.key);
         j.acknowledge_events(&b, &cursor).unwrap();
         j.acknowledge_events(&b, &cursor).unwrap();
         assert_eq!(
@@ -1136,7 +1163,7 @@ mod tests {
             Some("completed")
         );
         assert!(next.result.unwrap().owner_id.is_none());
-        let mut changed = c.clone();
+        let mut changed = c;
         changed.payload = Value::Null;
         assert!(j.admit(&b, &changed).is_err());
     }

@@ -22,7 +22,7 @@ pub async fn project_environment(
         if code != 0
             || status
                 .pointer("/state/foundRC/allowed")
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 != Some(0)
         {
             return Err(io::Error::new(

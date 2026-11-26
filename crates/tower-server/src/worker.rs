@@ -22,21 +22,21 @@ impl ServiceWorker {
     pub(crate) fn clipboard(&self) -> Arc<tower_clipboard::Broker> {
         self.service.clipboard.clone()
     }
-    pub fn events(
+    pub(crate) fn events(
         &self,
     ) -> tokio::sync::broadcast::Receiver<Arc<tower_protocol::EventNotification>> {
         self.service.events()
     }
-    pub fn authority_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn authority_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.service.authority_changes()
     }
-    pub fn wake(&self) -> Arc<crate::service::Wake> {
+    pub(crate) fn wake(&self) -> Arc<crate::service::Wake> {
         self.service.wake()
     }
-    pub fn watch_backends(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn watch_backends(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.service.watch_backends(wake);
     }
-    pub fn new(service: Service) -> Self {
+    pub(crate) fn new(service: Service) -> Self {
         Self {
             service: Arc::new(service),
             gate: Arc::new(Semaphore::new(1)),
@@ -46,7 +46,7 @@ impl ServiceWorker {
             enrollment_gate: Arc::new(Semaphore::new(4)),
         }
     }
-    pub async fn execute<T: Send + 'static>(
+    pub(crate) async fn execute<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Service) -> T + Send + 'static,
     ) -> Result<T> {
@@ -80,7 +80,7 @@ impl ServiceWorker {
         .await
         .map_err(|_| Error::Other("service worker failed".into()))
     }
-    pub async fn request(
+    pub(crate) async fn request(
         &self,
         request: tower_protocol::Request,
         peer: tower_pal::Peer,
@@ -281,7 +281,7 @@ impl ServiceWorker {
             .try_acquire_owned()
             .map_err(|_| Error::Other("Enrollment workers are busy".into()))?;
         if let Some(confirmation) = self
-            .execute(|s| s.pending_enrollment_confirmation())
+            .execute(Service::pending_enrollment_confirmation)
             .await??
         {
             crate::allgather::enrollment::confirm(&confirmation).await?;
@@ -291,7 +291,7 @@ impl ServiceWorker {
         }
         Ok(false)
     }
-    pub async fn remote(
+    pub(crate) async fn remote(
         &self,
         request: tower_protocol::Request,
         epoch: u64,
@@ -330,7 +330,7 @@ impl ServiceWorker {
             tower_protocol::RpcError::application("internal_error", "Remote request failed")
         })?
     }
-    pub async fn send_message(
+    pub(crate) async fn send_message(
         &self,
         request: tower_protocol::Request,
         peer: tower_pal::Peer,
@@ -353,7 +353,7 @@ impl ServiceWorker {
         .await
         .map_err(|_| Error::Other("delivery worker failed".into()))
     }
-    pub async fn approval_watch(
+    pub(crate) async fn approval_watch(
         &self,
         mut request: tower_protocol::Request,
         peer: tower_pal::Peer,
@@ -402,7 +402,7 @@ impl ServiceWorker {
             }
         }
     }
-    pub async fn conversations(
+    pub(crate) async fn conversations(
         &self,
         request: tower_protocol::Request,
         peer: tower_pal::Peer,
@@ -423,7 +423,7 @@ impl ServiceWorker {
     }
     /// After aborting queued callers, wait for any started mutation to finish
     /// before releasing the socket and singleton lock to a replacement daemon.
-    pub async fn drain(&self) -> Result<()> {
+    pub(crate) async fn drain(&self) -> Result<()> {
         let _vcs = self
             .service
             .vcs

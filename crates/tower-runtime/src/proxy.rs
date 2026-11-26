@@ -30,7 +30,7 @@ impl Default for Configuration {
     }
 }
 impl Configuration {
-    pub fn harnesses(&self) -> Vec<tower_protocol::HarnessInfo> {
+    pub(crate) fn harnesses(&self) -> Vec<tower_protocol::HarnessInfo> {
         let env = tower_pal::environment();
         self.agents
             .iter()
@@ -152,7 +152,7 @@ pub(crate) struct Proxy {
     closed_at: Mutex<Option<tokio::time::Instant>>,
 }
 impl Proxy {
-    pub fn send(&self, sequence: u64, frame: &str) -> Result<()> {
+    pub(crate) fn send(&self, sequence: u64, frame: &str) -> Result<()> {
         if frame.is_empty() || frame.len() > FRAME_LIMIT || frame.contains('\n') {
             return Err(error(
                 "invalid_frame",
@@ -177,14 +177,14 @@ impl Proxy {
         input.last = Some(frame.into());
         Ok(())
     }
-    pub fn peek(&self) -> Result<Option<(u64, String)>> {
+    pub(crate) fn peek(&self) -> Result<Option<(u64, String)>> {
         let mut out = self.output.lock().map_err(internal)?;
         if out.pending.is_none() {
             out.pending = out.receiver.try_recv().ok();
         }
         Ok(out.pending.clone())
     }
-    pub fn acknowledge(&self, sequence: u64) -> Result<()> {
+    pub(crate) fn acknowledge(&self, sequence: u64) -> Result<()> {
         let mut out = self.output.lock().map_err(internal)?;
         if sequence <= out.acknowledged {
             return Ok(());
@@ -200,12 +200,12 @@ impl Proxy {
         tower_store::touch();
         Ok(())
     }
-    pub fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.input
             .lock()
             .is_ok_and(|input| input.sender.is_closed())
     }
-    pub fn retired(&self) -> bool {
+    pub(crate) fn retired(&self) -> bool {
         if !self.closed() {
             return false;
         }
@@ -219,7 +219,7 @@ impl Proxy {
                 .lock()
                 .is_ok_and(|out| out.pending.is_none() && out.receiver.is_empty())
     }
-    pub fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let _ = self.stop.send(true);
     }
 }

@@ -155,7 +155,9 @@ impl PathWatch {
         let sink = pending.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let mut pending = sink.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match event {
                     Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
                     Ok(event) if !event.need_rescan() => {
@@ -199,7 +201,7 @@ impl PathWatch {
         }
         self.pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(BTreeSet::new())
     }
 }

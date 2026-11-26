@@ -48,7 +48,7 @@ pub(super) struct Session {
     idle: bool,
 }
 impl Session {
-    pub fn new(env: &tower_pal::Environment) -> Self {
+    pub(super) fn new(env: &tower_pal::Environment) -> Self {
         let root = crate::config::home(env, "GEMINI_DIR", ".gemini")
             .ok()
             .map(|p| p.join("antigravity-cli"));
@@ -84,10 +84,7 @@ impl Session {
             if let Some(count) = tasks {
                 state.detail.background_jobs = Some(count);
             }
-            if tasks
-                .map(|n| n > 0)
-                .unwrap_or(self.fully_idle == Some(false))
-            {
+            if tasks.map_or(self.fully_idle == Some(false), |n| n > 0) {
                 state.status = "working".into();
                 state.detail.phase = Some("background".into());
             } else if state.detail.phase.as_deref() == Some("background") {
@@ -185,7 +182,7 @@ impl HookSession for Session {
             if worker.updates.changed().await.is_ok() {
                 self.pending = worker.updates.borrow_and_update().clone();
             } else {
-                std::future::pending().await
+                std::future::pending::<()>().await;
             }
         })
     }

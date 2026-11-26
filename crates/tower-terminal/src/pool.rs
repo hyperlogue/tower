@@ -130,7 +130,7 @@ pub(crate) fn snapshot(paths: &Paths, id: &str) -> Result<tower_protocol::Snapsh
                 if buffer.len() + data.len() > bytes {
                     return Err(Error::other("invalid snapshot size"));
                 }
-                buffer.extend(data)
+                buffer.extend(data);
             }
             Frame::Json(data) => {
                 let reply: Reply = serde_json::from_slice(&data)?;

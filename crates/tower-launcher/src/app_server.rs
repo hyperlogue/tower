@@ -20,7 +20,7 @@ use tower_agents::{
     runtime::LauncherPlan,
 };
 
-pub struct Submission {
+pub(crate) struct Submission {
     pub thread: String,
     pub text: String,
     pub result:
@@ -51,7 +51,7 @@ struct Shared {
     /// The pool's clipboard is reachable; a plain terminal has its own.
     clipboard: bool,
 }
-pub struct Server {
+pub(crate) struct Server {
     pub process: Option<tower_pal::ProcessIdentity>,
     relay: tokio::task::JoinHandle<()>,
     shared: Arc<Shared>,
@@ -63,10 +63,10 @@ impl Drop for Server {
     }
 }
 impl Server {
-    pub fn available(&self) -> bool {
+    pub(crate) fn available(&self) -> bool {
         !self.shared.paused.load(Ordering::Acquire) && !self.relay.is_finished()
     }
-    pub async fn shutdown(&mut self) -> io::Result<()> {
+    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
         self.shared.paused.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(30), async {
             // Stop admission before waiting for replies; the reader must keep running.
@@ -142,7 +142,7 @@ fn same_process(
 ) -> bool {
     matches!((a,b),(Some(a),Some(b)) if a.pid==b.pid && a.start_time==b.start_time)
 }
-pub async fn start(
+pub(crate) async fn start(
     plan: &LauncherPlan,
     host: &crate::agent::Host,
     invocation: &mut Invocation,
@@ -397,8 +397,7 @@ async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value>
     let cwd = value["params"]["cwd"]
         .as_str()
         .or_else(|| existing.as_ref().and_then(|v| v["thread"]["cwd"].as_str()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| shared.cwd.clone());
+        .map_or_else(|| shared.cwd.clone(), PathBuf::from);
     let cwd = std::fs::canonicalize(&cwd)?;
     let mut env = tower_agents::environment::project_environment(
         &cwd,
@@ -453,7 +452,7 @@ fn same_options(request: &Value, original: &Value) -> bool {
         params.iter().all(|(key, value)| {
             key == "threadId"
                 || value.is_null()
-                || (key == "config" && value.as_object().is_some_and(|v| v.is_empty()))
+                || (key == "config" && value.as_object().is_some_and(serde_json::Map::is_empty))
                 || original.get(key) == Some(value)
         })
     })
@@ -509,7 +508,7 @@ async fn bridge(
                 send(&mut upstream,&request).await?;
             }
             frame=client.next(),if client_open=> {
-                let frame=match frame {Some(Ok(frame))=>frame,_=>{client_open=false;continue}};
+                let Some(Ok(frame))=frame else {client_open=false;continue};
                 match frame {
                     Message::Text(text)=> {
                         let mut value:Value=serde_json::from_str(&text)?;
@@ -1137,7 +1136,7 @@ mod tests {
             tokio::pin!(relay);
             std::future::poll_fn(|cx| {
                 counted.fetch_add(1, Ordering::Relaxed);
-                std::future::Future::poll(relay.as_mut(), cx)
+                Future::poll(relay.as_mut(), cx)
             })
             .await
         });

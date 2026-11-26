@@ -27,17 +27,17 @@ fn public(v: impl serde::Serialize) -> Result<Value, RpcError> {
         .map_err(unavailable)
 }
 impl Connection {
-    pub fn new(broker: Arc<Broker>) -> Self {
+    pub(crate) fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
             provider: None,
             attachment: None,
         }
     }
-    pub fn context(&self) -> Option<CallerContext> {
+    pub(crate) fn context(&self) -> Option<CallerContext> {
         self.provider.as_ref().map(|p| p.context.clone())
     }
-    pub async fn next(&mut self) -> Option<ProviderRequest> {
+    pub(crate) async fn next(&mut self) -> Option<ProviderRequest> {
         if let Some(p) = &mut self.provider {
             let next = p.receive.recv().await;
             if next.is_none() {
@@ -48,7 +48,7 @@ impl Connection {
             std::future::pending().await
         }
     }
-    pub async fn request(
+    pub(crate) async fn request(
         &mut self,
         request: &Request,
         peer: tower_pal::Peer,
@@ -136,7 +136,11 @@ impl Connection {
             .await,
         )
     }
-    pub async fn check(&self, service: &ServiceWorker, peer: tower_pal::Peer) -> Result<(), Error> {
+    pub(crate) async fn check(
+        &self,
+        service: &ServiceWorker,
+        peer: tower_pal::Peer,
+    ) -> Result<(), Error> {
         if let Some(context) = self.context() {
             let request = Request {
                 jsonrpc: "2.0".into(),

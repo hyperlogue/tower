@@ -78,7 +78,7 @@ impl Service {
                 running: false,
                 proto_version: None,
             },
-            |t| t.pool_info(),
+            TerminalAccess::pool_info,
         )
     }
 }

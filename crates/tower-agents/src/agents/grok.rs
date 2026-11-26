@@ -4,7 +4,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::{io, path::Path};
 use tower_pal::Environment;
-pub struct Definition;
+pub(crate) struct Definition;
 impl AgentDefinition for Definition {
     fn kind(&self) -> Harness {
         Harness::Grok
@@ -26,12 +26,7 @@ impl AgentDefinition for Definition {
             reset_on_session_change: false,
         }
     }
-    fn normalize_hook(
-        &self,
-        _name: &str,
-        value: &serde_json::Value,
-        event: &mut crate::events::AgentEvent,
-    ) {
+    fn normalize_hook(&self, _name: &str, value: &Value, event: &mut crate::events::AgentEvent) {
         let tasks = value.get("backgroundTasks").and_then(Value::as_array);
         let crons = value.get("sessionCrons").and_then(Value::as_array);
         if tasks.is_none() && crons.is_none() {

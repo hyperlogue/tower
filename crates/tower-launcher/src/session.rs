@@ -23,13 +23,13 @@ pub(crate) enum SessionCommand {
 }
 pub(crate) struct SessionCommands(pub mpsc::Receiver<SessionCommand>);
 impl SessionCommands {
-    pub async fn stop(&mut self) {
+    pub(crate) async fn stop(&mut self) {
         match self.0.recv().await {
             Some(SessionCommand::Stop) => (),
             None => std::future::pending().await,
         }
     }
-    pub fn requested(&mut self) -> bool {
+    pub(crate) fn requested(&mut self) -> bool {
         self.0.try_recv().is_ok()
     }
 }
@@ -40,11 +40,11 @@ pub(crate) struct SessionUpdate {
 #[derive(Clone)]
 pub(crate) struct SessionPublisher(mpsc::Sender<SessionUpdate>);
 impl SessionPublisher {
-    pub fn channel() -> (Self, mpsc::Receiver<SessionUpdate>) {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<SessionUpdate>) {
         let (tx, rx) = mpsc::channel(64);
         (Self(tx), rx)
     }
-    pub async fn publish(&self, state: &RuntimeState) -> io::Result<()> {
+    pub(crate) async fn publish(&self, state: &RuntimeState) -> io::Result<()> {
         self.0
             .send(SessionUpdate {
                 state: state.clone(),
@@ -53,7 +53,7 @@ impl SessionPublisher {
             .await
             .map_err(|_| io::Error::other("session writer disconnected"))
     }
-    pub async fn write(&self, state: &RuntimeState) -> io::Result<()> {
+    pub(crate) async fn write(&self, state: &RuntimeState) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.0
             .send(SessionUpdate {
@@ -76,14 +76,14 @@ pub(crate) struct Attention {
     since: Option<u64>,
 }
 impl Attention {
-    pub fn new(state: &RuntimeState) -> Self {
+    pub(crate) fn new(state: &RuntimeState) -> Self {
         Self {
             status: state.status.clone(),
             error: state.detail.error.clone(),
             since: state.attention,
         }
     }
-    pub fn note(&mut self, state: &mut RuntimeState) {
+    pub(crate) fn note(&mut self, state: &mut RuntimeState) {
         use tower_sessions::attention;
         let status = state.status.as_str();
         match attention::on_status(&self.status, status, state.stop_requested) {

@@ -219,7 +219,7 @@ pub fn cache_home(env: &Environment) -> io::Result<std::path::PathBuf> {
 pub fn read_stdin_bounded(limit: usize, deadline: Duration) -> io::Result<Vec<u8>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::{io::Read, os::fd::AsFd, time::Instant};
-    let stdin = std::io::stdin();
+    let stdin = io::stdin();
     let mut input = std::fs::File::from(nix::unistd::dup(stdin.as_fd())?);
     let until = Instant::now() + deadline;
     let mut bytes = Vec::new();

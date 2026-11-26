@@ -16,7 +16,7 @@ pub(super) struct Sync {
     pending_since: Option<tokio::time::Instant>,
 }
 impl Sync {
-    pub fn new(local: &[String], remote: &[String]) -> Self {
+    pub(super) fn new(local: &[String], remote: &[String]) -> Self {
         let supports =
             |name: &str| local.iter().any(|c| c == name) && remote.iter().any(|c| c == name);
         let enabled = supports("repository-catalog.v1");
@@ -30,13 +30,13 @@ impl Sync {
             pending_since: None,
         }
     }
-    pub fn enabled(&self) -> bool {
+    pub(super) fn enabled(&self) -> bool {
         self.enabled
     }
-    pub fn checkouts_enabled(&self) -> bool {
+    pub(super) fn checkouts_enabled(&self) -> bool {
         self.checkouts
     }
-    pub async fn apply(
+    pub(super) async fn apply(
         &mut self,
         method: &str,
         params: Value,
@@ -80,7 +80,11 @@ impl Sync {
         self.ready = result.is_ok();
         Ok(result)
     }
-    pub async fn prepare(&mut self, worker: &ServiceWorker, epoch: u64) -> Result<Option<Value>> {
+    pub(super) async fn prepare(
+        &mut self,
+        worker: &ServiceWorker,
+        epoch: u64,
+    ) -> Result<Option<Value>> {
         if !self.checkouts || !self.ready {
             return Ok(None);
         }
@@ -107,12 +111,12 @@ impl Sync {
         }
         Ok(frame)
     }
-    pub fn acknowledge(&mut self, cursor: u64) {
+    pub(super) fn acknowledge(&mut self, cursor: u64) {
         if self.publisher.acknowledge(cursor) {
             self.pending_since = None;
         }
     }
-    pub fn resync(&mut self) {
+    pub(super) fn resync(&mut self) {
         self.publisher.resync();
         self.pending_since = None;
         self.cursor = None;
@@ -127,14 +131,14 @@ struct Publisher {
     pending: Option<(u64, BTreeMap<String, Checkout>)>,
 }
 impl Publisher {
-    pub fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         self.pending.is_some()
     }
-    pub fn resync(&mut self) {
+    pub(crate) fn resync(&mut self) {
         self.acknowledged = None;
         self.pending = None;
     }
-    pub fn prepare(&mut self, records: Vec<Checkout>) -> Result<Option<Value>> {
+    pub(crate) fn prepare(&mut self, records: Vec<Checkout>) -> Result<Option<Value>> {
         if self.waiting() {
             return Ok(None);
         }
@@ -177,7 +181,7 @@ impl Publisher {
         self.pending = Some((seq, next));
         Ok(Some(frame))
     }
-    pub fn acknowledge(&mut self, cursor: u64) -> bool {
+    pub(crate) fn acknowledge(&mut self, cursor: u64) -> bool {
         if self.pending.as_ref().is_none_or(|(seq, _)| *seq != cursor) {
             return false;
         }

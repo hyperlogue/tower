@@ -68,7 +68,7 @@ impl Publisher {
         frames.push(frame);
         Ok(())
     }
-    pub async fn prepare(
+    pub(super) async fn prepare(
         &mut self,
         worker: &ServiceWorker,
         epoch: u64,
@@ -175,7 +175,12 @@ impl Publisher {
         }
         Ok(frames)
     }
-    pub async fn response(&mut self, v: Value, worker: &ServiceWorker, epoch: u64) -> Result<bool> {
+    pub(super) async fn response(
+        &mut self,
+        v: Value,
+        worker: &ServiceWorker,
+        epoch: u64,
+    ) -> Result<bool> {
         let Some(id) = v["id"].as_str() else {
             return Ok(false);
         };

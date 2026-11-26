@@ -477,7 +477,7 @@ fn main() -> ExitCode {
     {
         let Ok(args) = std::env::args_os()
             .skip(1)
-            .map(|arg| arg.into_string())
+            .map(std::ffi::OsString::into_string)
             .collect::<std::result::Result<Vec<_>, _>>()
         else {
             return ExitCode::FAILURE;
@@ -725,10 +725,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         )?,
         Command::Approval { command } => match command {
             ApprovalCommand::Ls => {
-                print_json(&client.call("approval.list", &serde_json::json!({})).await?)?
+                print_json(&client.call("approval.list", &serde_json::json!({})).await?)?;
             }
             ApprovalCommand::Status { id } => {
-                print_json(&client.call("approval.status", &IdParams { id }).await?)?
+                print_json(&client.call("approval.status", &IdParams { id }).await?)?;
             }
             ApprovalCommand::Watch { id, timeout_s } => print_json(
                 &client
@@ -976,11 +976,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     "ID\tNAME\tHARNESS\tPROTOCOL\tMODE\tSTATUS\tATTENTION\tTAGS\tMESSAGE\tTRUST\tCWD\tATTACH"
                 );
                 for r in records {
-                    if let Some(tower_protocol::Value::Object(detail)) = &r.status_detail
-                        && detail.get("launcher_mismatch")
-                            == Some(&tower_protocol::Value::Bool(true))
-                        && let Some(tower_protocol::Value::String(version)) =
-                            detail.get("launcher_version")
+                    if let Some(Value::Object(detail)) = &r.status_detail
+                        && detail.get("launcher_mismatch") == Some(&Value::Bool(true))
+                        && let Some(Value::String(version)) = detail.get("launcher_version")
                     {
                         eprintln!(
                             "warning: session {} runs launcher version {}, which differs from the daemon's. Restart the session to update it.",
@@ -1100,7 +1098,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         )?,
         Command::Rules { command } => match command {
             RulesCommand::Ls => {
-                print_json(&client.call("rules.list", &serde_json::json!({})).await?)?
+                print_json(&client.call("rules.list", &serde_json::json!({})).await?)?;
             }
             RulesCommand::Add {
                 from,
@@ -1131,7 +1129,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     .await?,
             )?,
             RulesCommand::Rm { id } => {
-                print_json(&client.call("rules.remove", &IdParams { id }).await?)?
+                print_json(&client.call("rules.remove", &IdParams { id }).await?)?;
             }
         },
         Command::Token { command } => match command {
@@ -1159,10 +1157,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
             }
             TokenCommand::Revoke { name } => {
-                print_json(&client.call("token.revoke", &NameParams { name }).await?)?
+                print_json(&client.call("token.revoke", &NameParams { name }).await?)?;
             }
             TokenCommand::Ls => {
-                print_json(&client.call("token.list", &serde_json::json!({})).await?)?
+                print_json(&client.call("token.list", &serde_json::json!({})).await?)?;
             }
         },
         Command::Agents {

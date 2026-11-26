@@ -17,7 +17,7 @@ struct ClaudeState {
     #[serde(rename = "nameSource")]
     name_source: Option<String>,
 }
-pub struct Activity {
+pub(crate) struct Activity {
     directory: Option<PathBuf>,
     /// The watched PID, its watch, and whether the sessions directory existed when armed.
     watched: Option<(u32, tower_pal::FileWatch, bool)>,
@@ -40,7 +40,7 @@ impl Activity {
             cached: None,
         }
     }
-    pub fn refresh(&mut self, state: &mut RuntimeState, now: u64) -> bool {
+    pub(crate) fn refresh(&mut self, state: &mut RuntimeState, now: u64) -> bool {
         if state.stop_requested {
             return false;
         }
@@ -157,7 +157,7 @@ impl Activity {
         changed
     }
     /// Resolves when Claude rewrites the session file of the PID last refreshed.
-    pub async fn changed(&mut self) {
+    pub(crate) async fn changed(&mut self) {
         match &mut self.watched {
             Some((_, watch, _)) => watch.changed().await,
             None => std::future::pending().await,

@@ -396,7 +396,7 @@ pub fn apply(state: &mut RuntimeState, mut event: AgentEvent, now: u64) {
     };
     match event.kind {
         EventKind::Ready if matches!(state.status.as_str(), "starting" | "unknown") => {
-            state.status = "idle".into()
+            state.status = "idle".into();
         }
         EventKind::Compacting => {
             if !waiting(state) {

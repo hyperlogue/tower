@@ -409,7 +409,7 @@ fn bad_credentials_never_fall_back_to_human_and_agents_cannot_manage_rules() {
     let (id, token) = register(&s, "thread");
     let agent = CallerContext {
         agent_id: Some(id.clone()),
-        agent_token: Some(token.clone()),
+        agent_token: Some(token),
         ..Default::default()
     };
     let p = serde_json::json!({"name":"admin","scope":["admin"]});
