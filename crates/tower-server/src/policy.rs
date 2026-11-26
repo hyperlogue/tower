@@ -35,13 +35,15 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     let t: Vec<_> = text.chars().collect();
     let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
     while j < t.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        // Test for the wildcard first: a `*` in the text is ordinary text, and
+        // must not consume the pattern's `*` as a literal match.
+        if i < p.len() && p[i] == '*' {
             star = Some(i);
             i += 1;
             retry = j;
+        } else if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
         } else if let Some(s) = star {
             retry += 1;
             j = retry;
@@ -103,5 +105,23 @@ mod tests {
         assert!(matches("harness:codex", s));
         assert!(matches("*", s));
         assert!(matches("opaque-*", s));
+    }
+    #[test]
+    fn wildcards_in_the_subject_are_ordinary_text() {
+        let at = |cwd| Subject {
+            id: "id",
+            harness: None,
+            cwd: Some(cwd),
+        };
+        // A directory may be named with the characters a selector treats as wildcards.
+        assert!(matches("cwd:~/work/*", at("~/work/*scratch")));
+        assert!(matches("cwd:~/work/*/src", at("~/work/a*b/src")));
+        assert!(matches("cwd:~/w?rk/*", at("~/w?rk/x")));
+        assert!(matches("cwd:*x", at("**x")));
+        assert!(!matches("cwd:~/work/*/src", at("~/work/*/lib")));
+        assert!(!matches("cwd:~/work/?", at("~/work/ab")));
+        assert!(matches("cwd:~/work/a*", at("~/work/a")));
+        assert!(matches("cwd:*a*b*", at("xaybz")));
+        assert!(!matches("cwd:*a*b*", at("xbya")));
     }
 }
