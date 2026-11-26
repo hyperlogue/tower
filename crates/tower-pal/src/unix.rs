@@ -1,5 +1,4 @@
 use super::{Paths, ProcessIdentity};
-use fs2::FileExt;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
@@ -176,20 +175,21 @@ pub fn remove_private_tree(path: &Path) -> io::Result<()> {
 
 /// The lock file is never unlinked: replacing its inode would permit two owners.
 pub struct SingletonLock {
-    _file: File,
+    file: File,
 }
 impl SingletonLock {
+    /// Fails with [`io::ErrorKind::WouldBlock`] while another owner holds the lock.
     pub fn acquire(path: &Path) -> io::Result<Self> {
         let file = private_file(path, true)?;
-        file.try_lock_exclusive()?;
-        Ok(Self { _file: file })
+        file.try_lock()?;
+        Ok(Self { file })
     }
 }
 impl Drop for SingletonLock {
     fn drop(&mut self) {
         // Children can inherit this descriptor between fork and exec. Release
         // the owner's lease now instead of waiting for every copy to close.
-        let _ = FileExt::unlock(&self._file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -583,11 +583,15 @@ mod tests {
         let owner = SingletonLock::acquire(&path).unwrap();
         // dup and fork share an open file description. CLOEXEC only closes the
         // child's copy after exec, which may overlap another thread's shutdown.
-        let inherited = owner._file.try_clone().unwrap();
+        let inherited = owner.file.try_clone().unwrap();
         drop(owner);
         let next = SingletonLock::acquire(&path).unwrap();
         drop(inherited);
-        assert!(SingletonLock::acquire(&path).is_err());
+        // A starting server tells a held lock from a failure by this kind.
+        assert_eq!(
+            SingletonLock::acquire(&path).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
         drop(next);
         assert!(SingletonLock::acquire(&path).is_ok());
     }

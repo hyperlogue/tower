@@ -18,7 +18,6 @@ terminal = ["nix/term"]
 notify = "8"
 tokio.workspace = true
 tempfile.workspace = true
-fs2 = "0.4"
 signal-hook = "0.4"
 rustix = { version = "1", features = ["process", "time"] }
 nix = { version = "0.32", features = ["process", "signal", "fs", "socket", "user", "poll", "event"] }
