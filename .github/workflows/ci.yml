@@ -77,6 +77,11 @@ jobs:
       - name: Check daemon without terminal support
         run: nix develop --command cargo check -p tower-server --locked
 
+      - name: Check documentation
+        run: nix develop --command cargo doc --workspace --no-deps --locked --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       - name: Check Nix flake
         run: nix flake check --print-build-logs
 
