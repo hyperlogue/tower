@@ -232,6 +232,14 @@ topics = ["approvals", "sessions"]
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
+```
+
+To run one of the `tower` package's test binaries, name the package by version,
+because the dependency tree also contains the unrelated `tower` crate:
+
+```sh
+cargo test -p tower@0.1.0 --test agents
 ```
 
 ## Workspace Crates
