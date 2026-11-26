@@ -161,7 +161,7 @@ impl Service {
             })
             .map_err(storage)?
         {
-            if a.status == "exited" || a.status == "lost" && a.ownership != "owned" {
+            if a.status == "exited" || (a.status == "lost" && a.ownership != "owned") {
                 continue;
             }
             let cwd = self

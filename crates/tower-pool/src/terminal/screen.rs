@@ -90,7 +90,7 @@ pub(super) const CELL_BYTES: usize = size_of::<Cell>();
 impl Cell {
     fn new(text: u32, width: usize, style: Style) -> Self {
         Self {
-            head: text | (width as u32) << 21 | u32::from(style.bits) << 24,
+            head: text | ((width as u32) << 21) | (u32::from(style.bits) << 24),
             fg: style.fg,
             bg: style.bg,
         }
@@ -102,7 +102,7 @@ impl Cell {
         Self::new(0, 0, style)
     }
     pub(super) fn width(self) -> usize {
-        (self.head >> 21 & 3) as usize
+        ((self.head >> 21) & 3) as usize
     }
     pub(super) fn style(self) -> Style {
         Style {
