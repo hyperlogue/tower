@@ -19,13 +19,13 @@ notify = "8"
 tokio.workspace = true
 tempfile.workspace = true
 fs2 = "0.4"
-signal-hook = "0.3"
+signal-hook = "0.4"
 rustix = { version = "1", features = ["process", "time"] }
-nix = { version = "0.31", features = ["process", "signal", "fs", "socket", "user", "poll", "event"] }
+nix = { version = "0.32", features = ["process", "signal", "fs", "socket", "user", "poll", "event"] }
 libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libproc = "0.14"
+libproc = "0.15"

@@ -69,8 +69,7 @@ fn force_owners(locks: &[std::path::PathBuf], killed: &mut BTreeSet<(u32, u64)>)
     Ok(())
 }
 
-fn finish_inner(state: &Path) -> io::Result<bool> {
-    let grace = Instant::now() + Duration::from_secs(1);
+fn finish_inner(state: &Path, grace: Instant) -> io::Result<bool> {
     let deadline = grace + Duration::from_secs(3);
     let mut killed = BTreeSet::new();
     loop {
@@ -94,9 +93,16 @@ fn finish_inner(state: &Path) -> io::Result<bool> {
     }
 }
 
-fn reap(child: &mut std::process::Child) -> io::Result<bool> {
-    if child.try_wait()?.is_some() {
-        return Ok(false);
+fn reap(child: &mut std::process::Child, grace: Instant) -> io::Result<bool> {
+    // A foreground daemon releases its singleton lock before its process exits.
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        if Instant::now() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     eprintln!(
         "Tower test child did not exit; force-killing and reaping PID {}",
@@ -117,9 +123,10 @@ fn reap(child: &mut std::process::Child) -> io::Result<bool> {
 }
 
 pub fn finish(root: &mut tempfile::TempDir, state: &str, child: Option<&mut std::process::Child>) {
-    let result = finish_inner(&root.path().join(state).join("tower"));
+    let grace = Instant::now() + Duration::from_secs(1);
+    let result = finish_inner(&root.path().join(state).join("tower"), grace);
     // Reap owned foreground children even when service cleanup has failed.
-    let reaped = child.map(reap).unwrap_or(Ok(false));
+    let reaped = child.map(|child| reap(child, grace)).unwrap_or(Ok(false));
     let failure = match result.and_then(|forced| reaped.map(|reaped| forced || reaped)) {
         Ok(false) => return,
         Ok(true) => {

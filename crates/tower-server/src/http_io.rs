@@ -12,6 +12,16 @@ use tokio::{
     time::Sleep,
 };
 
+pub(super) fn client_builder() -> reqwest::ClientBuilder {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 pub(super) struct Limited<L> {
     pub listener: L,
     pub permits: Arc<Semaphore>,

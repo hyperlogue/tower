@@ -22,7 +22,7 @@ tower-sessions.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
 futures-util = "0.3"
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.30"
 getrandom.workspace = true
 
 [dev-dependencies]

@@ -28,8 +28,7 @@ pub(super) fn start(
     if config.event_sinks.len() > 16 {
         return Err(Error::Other("At most 16 event sinks are allowed".into()));
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    let client = crate::http_io::client_builder()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| Error::Other("Cannot create event sink client".into()))?;

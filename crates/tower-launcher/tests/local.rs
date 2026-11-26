@@ -26,16 +26,13 @@ done
 "#;
 
 fn embedder() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.pop();
-    let path = path.join("examples/embedder");
-    // Build the executable with cargo build --workspace --all-targets first.
-    assert!(
-        path.exists(),
-        "build the fixture first: cargo build -p tower-launcher --example embedder"
-    );
-    path
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples/embedder"))
+        .find(|path| path.is_file())
+        .expect("build the fixture first: cargo build -p tower-launcher --example embedder")
 }
 fn fixture_root() -> tempfile::TempDir {
     // Canonical macOS TMPDIR paths exceed sockaddr_un once the control

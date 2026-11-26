@@ -55,7 +55,7 @@ Tower operates via three companion binaries installed on `PATH`:
 
 ### Build & Install
 
-Requirements: **Rust 1.98.1+** (edition 2024) and a C compiler, or the pinned Nix shell:
+Requirements: **Rust 1.100.0+** (edition 2024) and a C compiler, or the pinned Nix shell:
 
 ```sh
 # Enter development shell (or: direnv allow)
@@ -64,6 +64,8 @@ nix develop
 # Build workspace binaries
 cargo build --workspace --all-targets --locked
 ```
+
+After updating dependencies, run `python3 scripts/check-dependency-age.py` to verify the seven-day cooldown for Cargo packages, Nix flake inputs, and CI actions.
 
 ### Persistent Service Setup
 

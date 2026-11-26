@@ -126,8 +126,7 @@ impl Config {
     }
 }
 fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    crate::http_io::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| Error::Other("Cannot create authorization client".into()))
