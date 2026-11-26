@@ -3,7 +3,7 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
 };
 use tower_agents::runtime::Report;
 use tower_agents::{
@@ -258,12 +258,7 @@ async fn serve(
     state.status = "unknown".into();
     state.updated_at = now();
     publisher.publish(state).await?;
-    let (tx, mut rx) = mpsc::channel::<(
-        Report,
-        tokio::sync::oneshot::Sender<
-            tower_sessions::Result<Option<tower_protocol::DeliveryReceipt>>,
-        >,
-    )>(64);
+    let (tx, mut rx) = mpsc::channel::<PendingReport>(64);
     let permits = Arc::new(Semaphore::new(32));
     if server.is_none() && activity.refresh(state, now()) {
         publisher.publish(state).await?;
@@ -298,25 +293,14 @@ async fn serve(
                     let tx=tx.clone();
                     tokio::spawn(async move {
                         let _permit=permit;
-                        let _=tokio::time::timeout(Duration::from_secs(40),async {
-                            let n=stream.read_u32().await? as usize;
-                            if n>65536 {return Err(io::Error::other("report too large"));}
-                            let mut bytes=vec![0;n];stream.read_exact(&mut bytes).await?;
-                            let report:Report=serde_json::from_slice(&bytes)?;
-                            let (ack,rx)=tokio::sync::oneshot::channel();
-                            let message=report.message.is_some();
-                            tx.try_send((report,ack)).map_err(io::Error::other)?;
-                            let result=rx.await.unwrap_or_else(|_|Err(tower_protocol::RpcError::application("delivery_unknown","Launcher stopped during submission")));
-                            if message {
-                                let bytes=serde_json::to_vec(&result)?;
-                                stream.write_u32(bytes.len() as u32).await?;
-                                stream.write_all(&bytes).await
-                            }else{stream.write_u8(u8::from(result.is_ok())).await}
-                        }).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(40),
+                            handle_report(&mut stream, tx),
+                        ).await;
                     });
                 }
             }
-            Some((report,ack))=rx.recv()=>{
+            Some(PendingReport { report, ack, stop_reply_written })=rx.recv()=>{
                 if report.harness!=plan.spec.harness || !bool::from(report.token.as_bytes().ct_eq(token.as_bytes())) {let _=ack.send(Err(tower_protocol::RpcError::application("unauthorized","Invalid launcher credential")));continue;}
                 if let Some(text)=report.message {
                     if text.len()>40*1024 || state.stop_requested {
@@ -372,6 +356,9 @@ async fn serve(
                     }
                     stop_confirmed = true;
                     let _=ack.send(Ok(None));
+                    // The embedding runtime can exit as soon as the child does.
+                    // Let the socket task finish the stop reply before that happens.
+                    if let Some(written) = stop_reply_written { let _ = written.await; }
                     if let Some(code)=child_exit {return Ok(code);}
                     tower_pal::terminate_own_group()?;
                     continue;
@@ -434,6 +421,51 @@ async fn serve(
             publisher.publish(state).await?;
         }
     }
+}
+
+struct PendingReport {
+    report: Report,
+    ack: oneshot::Sender<tower_sessions::Result<Option<tower_protocol::DeliveryReceipt>>>,
+    stop_reply_written: Option<oneshot::Receiver<()>>,
+}
+
+async fn handle_report(
+    stream: &mut tower_pal::IpcStream,
+    tx: mpsc::Sender<PendingReport>,
+) -> io::Result<()> {
+    let len = stream.read_u32().await? as usize;
+    if len > 65536 {
+        return Err(io::Error::other("report too large"));
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes).await?;
+    let report: Report = serde_json::from_slice(&bytes)?;
+    let message = report.message.is_some();
+    let (written, stop_reply_written) = (report.stop && !message).then(oneshot::channel).unzip();
+    let (ack, result) = oneshot::channel();
+    tx.try_send(PendingReport {
+        report,
+        ack,
+        stop_reply_written,
+    })
+    .map_err(io::Error::other)?;
+    let result = result.await.unwrap_or_else(|_| {
+        Err(tower_protocol::RpcError::application(
+            "delivery_unknown",
+            "Launcher stopped during submission",
+        ))
+    });
+    if message {
+        let bytes = serde_json::to_vec(&result)?;
+        stream.write_u32(bytes.len() as u32).await?;
+        stream.write_all(&bytes).await?;
+    } else {
+        stream.write_u8(u8::from(result.is_ok())).await?;
+    }
+    if let Some(written) = written {
+        let _ = written.send(());
+    }
+    Ok(())
 }
 
 fn drain_observations(observed: &mut mpsc::Receiver<AgentEvent>, state: &mut RuntimeState) {
