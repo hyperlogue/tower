@@ -198,9 +198,28 @@ impl Vcs {
     }
     pub(crate) async fn observe(
         &self,
-        mut binding: Binding,
+        binding: Binding,
         repository: Option<&str>,
     ) -> Result<Checkout> {
+        // An operation's own refresh overlaps the one its Git writes trigger.
+        // The one that saves second was made from a replaced record, and may
+        // be the more recent of the two, so it looks again.
+        for _ in 0..2 {
+            if let Some(row) = self.observe_once(binding.clone(), repository).await? {
+                return Ok(row);
+            }
+        }
+        self.observe_once(binding, repository)
+            .await?
+            .ok_or_else(|| failure(tower_store::CHECKOUT_OBSERVATION_CHANGED))
+    }
+    /// Saves what the checkout looks like now, or returns `None` when another
+    /// observer saved first.
+    async fn observe_once(
+        &self,
+        mut binding: Binding,
+        repository: Option<&str>,
+    ) -> Result<Option<Checkout>> {
         let snapshot = tower_vcs::status(&binding).await.map_err(native)?;
         let old = self
             .store
@@ -263,15 +282,19 @@ impl Vcs {
             observed_at: now_ms(),
             revision: old.as_ref().map_or(0, |c| c.record.revision),
         };
-        self.store
-            .save_checkout(StoredCheckout {
-                identity: binding.identity_key(),
-                association_manual: repository.is_some()
-                    || old.as_ref().is_some_and(|c| c.association_manual),
-                binding: serde_json::to_value(binding).map_err(failure)?,
-                record,
-            })
-            .map_err(failure)
+        match self.store.save_checkout(StoredCheckout {
+            identity: binding.identity_key(),
+            association_manual: repository.is_some()
+                || old.as_ref().is_some_and(|c| c.association_manual),
+            binding: serde_json::to_value(binding).map_err(failure)?,
+            record,
+        }) {
+            Ok(row) => Ok(Some(row)),
+            Err(tower_store::Error::Conflict(tower_store::CHECKOUT_OBSERVATION_CHANGED)) => {
+                Ok(None)
+            }
+            Err(e) => Err(failure(e)),
+        }
     }
     pub(crate) async fn register(
         &self,
@@ -384,8 +407,7 @@ impl Vcs {
         Ok(())
     }
     pub(crate) async fn refresh(&self, checkout: &str) -> Result<Checkout> {
-        let mut c = self.checkout(checkout)?;
-        let b = Self::binding(&c)?;
+        let b = Self::binding(&self.checkout(checkout)?)?;
         match self.observe(b, None).await {
             Ok(row) => Ok(row),
             Err(e)
@@ -400,6 +422,9 @@ impl Vcs {
                         | "not_directory"
                 ) =>
             {
+                // Read the record only now. Another observer may have saved
+                // it while Git ran, and the store refuses a stale revision.
+                let mut c = self.checkout(checkout)?;
                 c.record.available = false;
                 c.record.observed_at = now_ms();
                 self.store.save_checkout(c).map_err(failure)

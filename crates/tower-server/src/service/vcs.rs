@@ -495,33 +495,70 @@ mod tests {
         service.vcs_unused(&[dir.path().join("unrelated")]).unwrap();
     }
 
+    async fn init(checkout: &Path) {
+        std::fs::create_dir(checkout).unwrap();
+        let mut env = tower_pal::environment();
+        env.retain(|key, _| !key.starts_with("GIT_"));
+        env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+        env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+        let (code, _) = tower_pal::capture(
+            &[
+                "git".into(),
+                "-c".into(),
+                "core.hooksPath=/dev/null".into(),
+                "init".into(),
+                "-b".into(),
+                "main".into(),
+            ],
+            &env,
+            checkout,
+            std::time::Duration::from_secs(10),
+            65536,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observers_that_race_across_a_change_all_succeed() {
+        let (dir, _store, service) = setup();
+        let checkout = dir.path().join("checkout");
+        init(&checkout).await;
+        let rows = service
+            .vcs
+            .register(checkout.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let id = rows[0].id.clone();
+        let marker = checkout.join("untracked");
+        let mut lost = 0;
+        for round in 0..40 {
+            // Each round changes what an observer sees, as an operation does.
+            if round % 2 == 0 {
+                std::fs::write(&marker, "").unwrap();
+            } else {
+                std::fs::remove_file(&marker).unwrap();
+            }
+            let observers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (vcs, id) = (service.vcs.clone(), id.clone());
+                    tokio::spawn(async move { vcs.refresh(&id).await })
+                })
+                .collect();
+            for observer in observers {
+                lost += usize::from(observer.await.unwrap().is_err());
+            }
+        }
+        assert_eq!(lost, 0, "observations lost to a concurrent observer");
+    }
+
     #[tokio::test]
     async fn checkout_link_blocks_mutation_when_session_cwd_is_stale_or_missing() {
         for exists in [false, true] {
             let (dir, store, service) = setup();
             let checkout = dir.path().join("checkout");
-            std::fs::create_dir(&checkout).unwrap();
-            let mut env = tower_pal::environment();
-            env.retain(|key, _| !key.starts_with("GIT_"));
-            env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
-            env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
-            let (code, _) = tower_pal::capture(
-                &[
-                    "git".into(),
-                    "-c".into(),
-                    "core.hooksPath=/dev/null".into(),
-                    "init".into(),
-                    "-b".into(),
-                    "main".into(),
-                ],
-                &env,
-                &checkout,
-                std::time::Duration::from_secs(10),
-                65536,
-            )
-            .await
-            .unwrap();
-            assert_eq!(code, 0);
+            init(&checkout).await;
             let rows = service
                 .vcs
                 .register(checkout.to_str().unwrap(), None)

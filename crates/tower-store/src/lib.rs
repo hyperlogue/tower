@@ -5,7 +5,7 @@ pub use database::{Database, changes, table_changes, touch};
 mod messaging;
 mod vcs;
 pub use messaging::{DeliveryState, StoredApproval};
-pub use vcs::{StoredCheckout, StoredVcsOperation};
+pub use vcs::{CHECKOUT_OBSERVATION_CHANGED, StoredCheckout, StoredVcsOperation};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};

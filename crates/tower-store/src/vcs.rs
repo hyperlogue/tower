@@ -2,6 +2,9 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use tower_protocol::{CatalogDelta, Checkout, CheckoutFilter, RepositoryCatalog, VcsOperation};
 
+/// Why [`Store::save_checkout`] refuses an observation that was made from a
+/// record another observer has since replaced. Observing again resolves it.
+pub const CHECKOUT_OBSERVATION_CHANGED: &str = "checkout observation changed";
 #[derive(Clone, Debug)]
 pub struct StoredCheckout {
     pub identity: String,
@@ -347,7 +350,7 @@ impl Store {
             .transpose()?;
         if let Some(old) = old {
             if c.record.id != old.record.id || c.record.revision != old.record.revision {
-                return Err(Error::Conflict("checkout observation changed"));
+                return Err(Error::Conflict(CHECKOUT_OBSERVATION_CHANGED));
             }
             let mut compare = c.record.clone();
             compare.observed_at = old.record.observed_at;
@@ -367,7 +370,7 @@ impl Store {
                     |r| r.get::<_, bool>(0),
                 )?
             {
-                return Err(Error::Conflict("checkout observation changed"));
+                return Err(Error::Conflict(CHECKOUT_OBSERVATION_CHANGED));
             }
             let n: i64 = tx.query_row("SELECT count(*) FROM checkouts", [], |r| r.get(0))?;
             if n >= 5000 {
