@@ -22,7 +22,20 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  dependency-age:
+    name: Seven-day dependency cooldown
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-dependency-age.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
   lint:
+    needs: dependency-age
     name: Format and lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -40,7 +53,7 @@ jobs:
           rustc_path=$(nix develop --command bash -c 'command -v rustc')
           dirname "$rustc_path" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify toolchain pin
         run: nix develop --command bash scripts/check-toolchain.sh
@@ -68,6 +81,7 @@ jobs:
         run: nix flake check --print-build-logs
 
   test:
+    needs: dependency-age
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -92,7 +106,7 @@ jobs:
           rustc_path=$(nix develop --command bash -c 'command -v rustc')
           dirname "$rustc_path" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}
 
