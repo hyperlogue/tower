@@ -419,8 +419,7 @@ async fn events(
                 event=events.recv()=>{
                     let Ok(event)=event else{break};
                     if event.params.seq<=state.cursor || query.approval_id.as_ref().is_some_and(|id|id!=&event.params.id){continue;}
-                    let topic=event.method.split('.').next().unwrap_or("");
-                    let topic=match topic{"agent"=>"agents","session"=>"sessions","message"=>"messages","approval"=>"approvals","allgather"|"rules"|"sync"=>"sync",_=>continue};
+                    let topic=crate::service::topic(&event.method);
                     if !topics.iter().any(|t|t==topic){continue;}
                     let ctx=context.clone();let check=event.clone();
                     match app.worker.execute(move |s|s.event_visible(&ctx,peer(),&check)).await {Ok(Ok(true))=>{},Ok(Ok(false))=>continue,_=>break}

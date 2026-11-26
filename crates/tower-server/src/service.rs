@@ -3,6 +3,7 @@ mod enrollment;
 pub(crate) use enrollment::EnrollmentStep;
 pub(crate) use scan::{ClaudeSession, NativeSession};
 mod events;
+pub(crate) use events::{TOPICS, topic};
 mod execution;
 mod managed;
 mod messaging;
@@ -927,14 +928,7 @@ impl Service {
             "subscribe" => {
                 require(&actor, "subscribe")?;
                 let p: SubscribeParams = params(&request.params)?;
-                if p.topics.is_empty()
-                    || p.topics.iter().any(|t| {
-                        !matches!(
-                            t.as_str(),
-                            "agents" | "sessions" | "messages" | "approvals" | "sync"
-                        )
-                    })
-                {
+                if p.topics.is_empty() || p.topics.iter().any(|t| !TOPICS.contains(&t.as_str())) {
                     return Err(app(
                         "unsupported",
                         "Supported subscription topics: agents, sessions, messages, approvals, sync",

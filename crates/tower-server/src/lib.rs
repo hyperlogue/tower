@@ -286,7 +286,7 @@ async fn serve_connection(
                 let event=event.map_err(|_|Error::Other("event stream lost data; reconnect and load current state".into()))?;
                 let (context,state,topics,approval_id)=subscription.as_ref().expect("guarded");
                 if event.params.seq<=state.cursor {continue;}
-                let topic=match event.method.split('.').next().unwrap_or(""){"agent"=>"agents","message"=>"messages","approval"=>"approvals","session"=>"sessions",_=>"sync"};
+                let topic=service::topic(&event.method);
                 if approval_id.as_ref().is_some_and(|id|&event.params.id!=id){continue;}
                 if !topics.iter().any(|t|t==topic) {continue;}
                 let context=context.clone();

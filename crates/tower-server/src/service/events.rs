@@ -26,6 +26,18 @@ fn alters_authority(before: &AgentRecord, after: &AgentRecord) -> bool {
     };
     ended(before) || ended(after) || identity(before) != identity(after)
 }
+/// Every topic a subscription or an event sink can name.
+pub(crate) const TOPICS: [&str; 5] = ["agents", "sessions", "messages", "approvals", "sync"];
+/// The subscription topic an event method belongs to.
+pub(crate) fn topic(method: &str) -> &'static str {
+    match method.split('.').next().unwrap_or("") {
+        "agent" => "agents",
+        "session" => "sessions",
+        "message" => "messages",
+        "approval" => "approvals",
+        _ => "sync",
+    }
+}
 impl Service {
     pub(super) fn emit(
         &self,

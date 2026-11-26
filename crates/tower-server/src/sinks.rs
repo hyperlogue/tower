@@ -40,12 +40,10 @@ pub(super) fn start(
             || sink.args.len() > 64
             || sink.args.iter().any(|s| s.len() > 4096 || s.contains('\0'))
             || sink.topics.is_empty()
-            || sink.topics.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "agents" | "sessions" | "messages" | "approvals" | "sync"
-                )
-            })
+            || sink
+                .topics
+                .iter()
+                .any(|s| !crate::service::TOPICS.contains(&s.as_str()))
         {
             return Err(Error::Other("Invalid event sink".into()));
         }
@@ -64,13 +62,7 @@ pub(super) fn start(
                     }
                     Err(_) => break,
                 };
-                let topic = match event.method.split('.').next().unwrap_or("") {
-                    "agent" => "agents",
-                    "session" => "sessions",
-                    "message" => "messages",
-                    "approval" => "approvals",
-                    _ => "sync",
-                };
+                let topic = crate::service::topic(&event.method);
                 if !sink.topics.iter().any(|s| s == topic) {
                     continue;
                 }
