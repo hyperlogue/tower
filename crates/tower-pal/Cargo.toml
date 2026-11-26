@@ -23,8 +23,5 @@ rustix = { version = "1", features = ["process", "time"] }
 nix = { version = "0.32", features = ["process", "signal", "fs", "socket", "user", "poll", "event"] }
 libc = "0.2"
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.15"

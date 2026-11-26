@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Terminal session backend and the client that attaches to a pool session."
 
 [lints]
 workspace = true

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Image clipboard transfer between a session's agent and its attached clients."
 
 [lints]
 workspace = true
@@ -18,7 +19,7 @@ tokio.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-base64 = "0.23"
+base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

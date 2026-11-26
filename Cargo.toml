@@ -37,6 +37,12 @@ sha2 = "0.11"
 subtle = "2"
 getrandom = "0.4"
 tempfile = "3"
+base64 = "0.23"
+futures-util = "0.3"
+md-5 = "0.11"
+time = "0.3"
+tokio-tungstenite = "0.30"
+url = "2"
 tower-protocol = { path = "crates/tower-protocol" }
 tower-pal = { path = "crates/tower-pal" }
 tower-store = { path = "crates/tower-store" }

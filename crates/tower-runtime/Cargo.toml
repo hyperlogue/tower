@@ -24,7 +24,7 @@ rusqlite.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 hmac = "0.13"
-time = { version = "0.3", features = ["formatting", "parsing"] }
+time = { workspace = true, features = ["formatting", "parsing"] }
 
 [dev-dependencies]
 tempfile.workspace = true
