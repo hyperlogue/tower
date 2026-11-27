@@ -310,13 +310,44 @@ impl IpcListener {
             inode: fs::symlink_metadata(path)?.ino(),
         })
     }
+    /// Waits for the next connection from this user. Failures that concern
+    /// one connection or pass with time are retried here, so an error means
+    /// the peer was refused or the listener itself is unusable.
     pub async fn accept(&self) -> io::Result<(IpcStream, Peer)> {
-        let (stream, _) = self.listener.accept().await?;
-        let p = peer(&stream)?;
-        if p.uid != uid() {
-            return Err(denied("tower only accepts the current system user"));
+        loop {
+            let stream = match self.listener.accept().await {
+                Ok((stream, _)) => stream,
+                // The connection ended before it was accepted.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                // Out of descriptors or memory: the connection stays queued
+                // until some are released.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // A peer that has already gone cannot be identified.
+            let Ok(p) = peer(&stream) else { continue };
+            if p.uid != uid() {
+                return Err(denied("tower only accepts the current system user"));
+            }
+            return Ok((stream, p));
         }
-        Ok((stream, p))
     }
 }
 impl Drop for IpcListener {
