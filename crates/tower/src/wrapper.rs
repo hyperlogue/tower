@@ -86,7 +86,9 @@ pub(crate) async fn run(
                 let _ = tower_pal::terminate_process(pid, identity.start_time);
                 kill_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
             }
-            () = tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)), if kill_at.is_some() => {
+            () = tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)),
+                if kill_at.is_some() =>
+            {
                 kill_at = None;
                 let _ = child.start_kill();
             }
