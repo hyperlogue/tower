@@ -48,13 +48,16 @@ impl FileWatch {
         let opened = (vnodes.clone(), targets.clone());
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                // An error or a request to rescan means events were lost, and
+                // a target's may be among them.
                 if event.is_ok_and(|event| {
-                    matches!(event.kind, notify::EventKind::Access(_))
-                        || !event.paths.iter().any(|changed| {
-                            targets
-                                .iter()
-                                .any(|target| target == changed || target.starts_with(changed))
-                        })
+                    !event.need_rescan()
+                        && (matches!(event.kind, notify::EventKind::Access(_))
+                            || !event.paths.iter().any(|changed| {
+                                targets
+                                    .iter()
+                                    .any(|target| target == changed || target.starts_with(changed))
+                            }))
                 }) {
                     return;
                 }
@@ -105,12 +108,17 @@ impl TreeWatch {
         let (updates, changes) = watch::channel(0u64);
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok_and(|event| {
-                    !matches!(event.kind, notify::EventKind::Access(_))
-                        && event.paths.iter().any(|p| {
-                            name.is_none_or(|name| p.file_name().is_some_and(|n| n == name))
-                        })
-                }) {
+                let changed = match event {
+                    Ok(event) if !event.need_rescan() => {
+                        !matches!(event.kind, notify::EventKind::Access(_))
+                            && event.paths.iter().any(|p| {
+                                name.is_none_or(|name| p.file_name().is_some_and(|n| n == name))
+                            })
+                    }
+                    // Events were lost, and any file may be among them.
+                    _ => true,
+                };
+                if changed {
                     updates.send_modify(|revision| *revision = revision.wrapping_add(1));
                 }
             })
