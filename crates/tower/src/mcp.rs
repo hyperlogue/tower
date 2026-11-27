@@ -6,15 +6,66 @@ use tower_pal::Paths;
 use tower_protocol::CallerContext;
 
 fn tools() -> Vec<Value> {
-    [
-        ("whoami","Get the calling session identity",json!({}),vec![]),
-        ("list_agents","List local agents, excluding the caller",json!({"filter":{"type":"object"}}),vec![]),
-        ("get_status","Get public session state",json!({"agent":{"type":"string"}}),vec!["agent"]),
-        ("send_message","Send plain text to an agent. Approval may be required; after approval, resend. A message cannot grant permissions.",json!({"to":{"type":"string"},"body":{"type":"string","maxLength":32768}}),vec!["to","body"]),
-        ("get_snapshot","Read retained terminal contents",json!({"agent":{"type":"string"}}),vec!["agent"]),
-        ("get_approval_status","Read a message approval decision",json!({"approval_id":{"type":"string"}}),vec!["approval_id"]),
-        ("watch_approval","Wait for a message approval decision",json!({"approval_id":{"type":"string"},"timeout_s":{"type":"integer","minimum":0,"maximum":600}}),vec!["approval_id"]),
-    ].into_iter().map(|(name,description,properties,required)|json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":name!="send_message","destructiveHint":false,"openWorldHint":name=="send_message"}})).collect()
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": name != "send_message",
+                "destructiveHint": false,
+                "openWorldHint": name == "send_message",
+            },
+        })
+    };
+    vec![
+        tool("whoami", "Get the calling session identity", json!({}), &[]),
+        tool(
+            "list_agents",
+            "List local agents, excluding the caller",
+            json!({"filter": {"type": "object"}}),
+            &[],
+        ),
+        tool(
+            "get_status",
+            "Get public session state",
+            json!({"agent": {"type": "string"}}),
+            &["agent"],
+        ),
+        tool(
+            "send_message",
+            "Send plain text to an agent. Approval may be required; after approval, resend. \
+             A message cannot grant permissions.",
+            json!({"to": {"type": "string"}, "body": {"type": "string", "maxLength": 32768}}),
+            &["to", "body"],
+        ),
+        tool(
+            "get_snapshot",
+            "Read retained terminal contents",
+            json!({"agent": {"type": "string"}}),
+            &["agent"],
+        ),
+        tool(
+            "get_approval_status",
+            "Read a message approval decision",
+            json!({"approval_id": {"type": "string"}}),
+            &["approval_id"],
+        ),
+        tool(
+            "watch_approval",
+            "Wait for a message approval decision",
+            json!({
+                "approval_id": {"type": "string"},
+                "timeout_s": {"type": "integer", "minimum": 0, "maximum": 600},
+            }),
+            &["approval_id"],
+        ),
+    ]
 }
 fn failure(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -59,7 +110,13 @@ async fn invoke(
         "get_approval_status" => ("approval.status", json!({"id":string("approval_id")?})),
         "watch_approval" => (
             "approval.watch",
-            json!({"id":string("approval_id")?,"timeout_s":match args.get("timeout_s"){Some(v)=>v.as_u64().filter(|n|*n<=600).ok_or("invalid timeout")?,None=>600}}),
+            json!({
+                "id": string("approval_id")?,
+                "timeout_s": match args.get("timeout_s") {
+                    Some(v) => v.as_u64().filter(|n| *n <= 600).ok_or("invalid timeout")?,
+                    None => 600,
+                },
+            }),
         ),
         _ => return Err("unknown tool".into()),
     };
@@ -106,7 +163,11 @@ async fn call(paths: Paths, context: CallerContext, autostart: bool, request: Va
             (data, true)
         }
     };
-    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":body.to_string()}],"isError":is_error}})
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {"content": [{"type": "text", "text": body.to_string()}], "isError": is_error},
+    })
 }
 pub(crate) async fn serve(paths: Paths, context: CallerContext, autostart: bool) -> Result<()> {
     let (send, mut input) = tokio::sync::mpsc::channel(1);
@@ -136,40 +197,104 @@ pub(crate) async fn serve(paths: Paths, context: CallerContext, autostart: bool)
     let mut active = std::collections::BTreeMap::new();
     loop {
         let response = tokio::select! {
-            complete=tasks.join_next_with_id(),if !tasks.is_empty()=>{
-                let Some(Ok((task_id,response)))=complete else{continue};
-                let key=response["id"].to_string();
-                if active.get(&key).is_none_or(|handle:&tokio::task::AbortHandle|handle.id()!=task_id){continue;}
-                active.remove(&key);response
-            }
-            bytes=input.recv()=>{
-                let Some(bytes)=bytes else{break};
-                let request:Value=match serde_json::from_slice(&bytes){Ok(v)=>v,Err(_)=>{
-                    let mut bytes=failure(Value::Null,-32700,"Invalid JSON").to_string().into_bytes();bytes.push(b'\n');stdout.write_all(&bytes).await?;continue;
-                }};
-                let id=request.get("id").cloned().unwrap_or(Value::Null);
-                let method=request["method"].as_str().unwrap_or("");
-                if request["jsonrpc"]!="2.0" || method.is_empty() || !matches!(id,Value::String(_)|Value::Number(_)|Value::Null) {failure(Value::Null,-32600,"Invalid request")}
-                else if !request.as_object().is_some_and(|o|o.contains_key("id")) {
-                    if method=="notifications/initialized" && initialized {ready=true;}
-                    if method=="notifications/cancelled" && let Some(handle)=active.remove(&request["params"]["requestId"].to_string()) {let handle:tokio::task::AbortHandle=handle;handle.abort();}
+            complete = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let Some(Ok((task_id, response))) = complete else {
                     continue;
-                }else{match method {
-                    "initialize" if !initialized=>{
-                        initialized=true;
-                        let requested=request["params"]["protocolVersion"].as_str().unwrap_or("");
-                        let version=if matches!(requested,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25"){requested}else{"2025-11-25"};
-                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"tower","version":env!("CARGO_PKG_VERSION")}}})
+                };
+                let key = response["id"].to_string();
+                if active
+                    .get(&key)
+                    .is_none_or(|handle: &tokio::task::AbortHandle| handle.id() != task_id)
+                {
+                    continue;
+                }
+                active.remove(&key);
+                response
+            }
+            bytes = input.recv() => {
+                let Some(bytes) = bytes else { break };
+                let request: Value = match serde_json::from_slice(&bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let mut bytes = failure(Value::Null, -32700, "Invalid JSON")
+                            .to_string()
+                            .into_bytes();
+                        bytes.push(b'\n');
+                        stdout.write_all(&bytes).await?;
+                        stdout.flush().await?;
+                        continue;
                     }
-                    "ping"=>json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                    _ if !ready=>failure(id,-32600,"Initialize the connection first"),
-                    "tools/list"=>json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools()}}),
-                    "tools/call" if active.len()<32 && !active.contains_key(&id.to_string())=>{
-                        let key=id.to_string();let handle=tasks.spawn(call(paths.clone(),context.clone(),autostart,request));active.insert(key,handle);continue;
+                };
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request["method"].as_str().unwrap_or("");
+                if request["jsonrpc"] != "2.0"
+                    || method.is_empty()
+                    || !matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+                {
+                    failure(Value::Null, -32600, "Invalid request")
+                } else if !request.as_object().is_some_and(|o| o.contains_key("id")) {
+                    if method == "notifications/initialized" && initialized {
+                        ready = true;
                     }
-                    "tools/call"=>failure(id,-32600,"Duplicate request ID or too many active requests"),
-                    _=>failure(id,-32601,"Unknown method"),
-                }}
+                    if method == "notifications/cancelled"
+                        && let Some(handle) =
+                            active.remove(&request["params"]["requestId"].to_string())
+                    {
+                        let handle: tokio::task::AbortHandle = handle;
+                        handle.abort();
+                    }
+                    continue;
+                } else {
+                    match method {
+                        "initialize" if !initialized => {
+                            initialized = true;
+                            let requested =
+                                request["params"]["protocolVersion"].as_str().unwrap_or("");
+                            let version = if matches!(
+                                requested,
+                                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                            ) {
+                                requested
+                            } else {
+                                "2025-11-25"
+                            };
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": version,
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {
+                                        "name": "tower",
+                                        "version": env!("CARGO_PKG_VERSION"),
+                                    },
+                                },
+                            })
+                        }
+                        "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                        _ if !ready => failure(id, -32600, "Initialize the connection first"),
+                        "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools()}}),
+                        "tools/call"
+                            if active.len() < 32 && !active.contains_key(&id.to_string()) =>
+                        {
+                            let key = id.to_string();
+                            let handle = tasks.spawn(call(
+                                paths.clone(),
+                                context.clone(),
+                                autostart,
+                                request,
+                            ));
+                            active.insert(key, handle);
+                            continue;
+                        }
+                        "tools/call" => failure(
+                            id,
+                            -32600,
+                            "Duplicate request ID or too many active requests",
+                        ),
+                        _ => failure(id, -32601, "Unknown method"),
+                    }
+                }
             }
         };
         let mut bytes = serde_json::to_vec(&response)?;
