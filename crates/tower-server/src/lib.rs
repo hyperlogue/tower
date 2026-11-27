@@ -1,7 +1,6 @@
 //! Local daemon and client. OS-specific operations are delegated to tower-pal.
 
 pub mod allgather;
-pub mod client;
 mod clipboard;
 mod discovery;
 mod http;
@@ -11,12 +10,12 @@ pub mod policy;
 mod service;
 mod sinks;
 mod vcs;
-mod wire;
 mod worker;
 use service::Service;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinSet};
 use tower_pal::{IpcListener, Paths, SingletonLock};
+use tower_protocol::framing as wire;
 use tower_protocol::{Request, RequestId, Response, ResponseBody, RpcError};
 use worker::ServiceWorker;
 

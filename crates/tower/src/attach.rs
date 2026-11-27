@@ -1,7 +1,7 @@
 use crate::Result;
 use std::{path::PathBuf, time::Duration};
+use tower_client::Client;
 use tower_protocol::{AttachInfo, ClipboardClient, ClipboardTicket, IdParams};
-use tower_server::client::Client;
 
 pub(crate) async fn run(client: &mut Client, id: &str) -> Result<()> {
     with_clipboard(client, id, None, false).await

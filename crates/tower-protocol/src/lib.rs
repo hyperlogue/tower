@@ -1,4 +1,8 @@
-//! Extensible public wire types. This crate deliberately depends only on serde.
+//! Extensible public wire types. This crate deliberately depends only on serde;
+//! the optional `framing` feature adds the local socket's framing.
+
+#[cfg(feature = "framing")]
+pub mod framing;
 
 pub mod acp;
 pub use acp::AcpFrame;
@@ -189,6 +193,10 @@ pub struct DaemonInfo {
     pub pool: PoolInfo,
     pub allgather: AllgatherInfo,
     pub startup: String,
+    /// The path of the socket the daemon listens on. Absent from daemons
+    /// that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolInfo {

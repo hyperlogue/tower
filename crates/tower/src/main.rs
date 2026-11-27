@@ -1,9 +1,9 @@
 //! CLI, MCP, hook, and per-session launcher entry points.
 use clap::{Args, Parser, Subcommand};
 use std::process::ExitCode;
+use tower_client::Client;
 use tower_pal::Paths;
 use tower_protocol::*;
-use tower_server::client::Client;
 mod acp;
 mod attach;
 mod clipboard;
@@ -498,7 +498,7 @@ fn main() -> ExitCode {
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            if let Some(tower_server::Error::Rpc(error)) = e.downcast_ref::<tower_server::Error>() {
+            if let Some(tower_client::Error::Rpc(error)) = e.downcast_ref::<tower_client::Error>() {
                 if json {
                     println!("{}", serde_json::json!({"error":error}));
                 } else {
@@ -618,7 +618,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
     );
     let mut client = match Client::connect(&paths, context()?, !cli.no_start && !stopping).await {
         Ok(c) => c,
-        Err(tower_server::Error::Io(e))
+        Err(tower_client::Error::Io(e))
             if stopping
                 && matches!(
                     e.kind(),
@@ -864,7 +864,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             let mut waiting = false;
             let r = loop {
                 match client.call("pool.upgrade", &params).await {
-                    Err(tower_server::Error::Rpc(e))
+                    Err(tower_client::Error::Rpc(e))
                         if wait_idle && e.data.code == "sessions_busy" =>
                     {
                         if !std::mem::replace(&mut waiting, true) {

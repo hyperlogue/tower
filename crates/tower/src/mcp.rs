@@ -94,8 +94,8 @@ async fn call(paths: Paths, context: CallerContext, autostart: bool, request: Va
     let (body, is_error) = match result {
         Ok(v) => (v, false),
         Err(e) => {
-            let data = if let Some(tower_server::Error::Rpc(error)) =
-                e.downcast_ref::<tower_server::Error>()
+            let data = if let Some(tower_client::Error::Rpc(error)) =
+                e.downcast_ref::<tower_client::Error>()
             {
                 json!({"error":error})
             } else {

@@ -335,7 +335,7 @@ async fn socket_disconnect_closes_an_uninitialized_connection_after_policy_chang
     let f = Fixture::new();
     f.rpc("daemon.info", json!({}));
     let paths = tower_pal::Paths::rooted(f.root.path().join("state/tower")).unwrap();
-    let mut owner = tower_server::client::Client::connect(&paths, Default::default(), false)
+    let mut owner = tower_client::Client::connect(&paths, Default::default(), false)
         .await
         .unwrap();
     let params = json!({"harness":"fixture","cwd":f.root.path()});

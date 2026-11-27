@@ -1,18 +1,20 @@
+//! Newline-delimited JSON frames on Tower's local socket, with the size
+//! limits both ends enforce.
+
+use crate::{MAX_FRAME_BYTES, MAX_RESPONSE_BYTES};
 use serde::Serialize;
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tower_protocol::{MAX_FRAME_BYTES, MAX_RESPONSE_BYTES};
 
-/// Bound allocation before reading an entire newline-free request into memory.
-pub(crate) async fn read_frame<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<Option<Vec<u8>>> {
-    let frame = read_bounded(reader, tower_protocol::MAX_ACP_ENVELOPE_BYTES).await?;
+/// Read one request frame, as the daemon does, bounding allocation before
+/// an entire newline-free request is in memory. `None` at a clean end.
+pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let frame = read_bounded(reader, crate::MAX_ACP_ENVELOPE_BYTES).await?;
     if let Some(bytes) = &frame
         && bytes.len() > MAX_FRAME_BYTES
     {
         let value: serde_json::Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
-        if bytes.len() > tower_protocol::frame_limit(value["method"].as_str().unwrap_or("")) {
+        if bytes.len() > crate::frame_limit(value["method"].as_str().unwrap_or("")) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "RPC frame exceeds limit",
@@ -21,9 +23,8 @@ pub(crate) async fn read_frame<R: AsyncBufRead + Unpin>(
     }
     Ok(frame)
 }
-pub(crate) async fn read_response<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<Option<Vec<u8>>> {
+/// Read one response or event frame, as a client does. `None` at a clean end.
+pub async fn read_response<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     read_bounded(reader, MAX_RESPONSE_BYTES).await
 }
 async fn read_bounded<R: AsyncBufRead + Unpin>(
@@ -58,7 +59,8 @@ async fn read_bounded<R: AsyncBufRead + Unpin>(
         }
     }
 }
-pub(crate) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
+/// Write `value` as one frame.
+pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> io::Result<()> {

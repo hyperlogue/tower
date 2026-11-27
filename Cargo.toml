@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/tower-protocol",
+    "crates/tower-client",
     "crates/tower-pal",
     "crates/tower-pool-proto",
     "crates/tower-pool",
@@ -47,6 +48,7 @@ tower-protocol = { path = "crates/tower-protocol" }
 tower-pal = { path = "crates/tower-pal" }
 tower-store = { path = "crates/tower-store" }
 tower-server = { path = "crates/tower-server" }
+tower-client = { path = "crates/tower-client" }
 tower-pool-proto = { path = "crates/tower-pool-proto" }
 tower-pool = { path = "crates/tower-pool" }
 tower-agents = { path = "crates/tower-agents" }

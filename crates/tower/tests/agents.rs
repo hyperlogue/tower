@@ -1559,3 +1559,35 @@ fn a_session_reports_its_launcher_version_and_a_mismatch_is_warned_about() {
     );
     f.call(&["kill", id]);
 }
+
+#[test]
+fn daemon_status_names_its_socket_for_a_client_that_connects_there() {
+    let f = Fixture::new();
+    let status = f.call(&["daemon", "status"]);
+    let socket = f.root.path().join("s/tower/run/towerd.sock");
+    assert_eq!(status["socket"], socket.to_string_lossy().as_ref());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client = tower_client::Client::connect_at(&socket, Default::default())
+                .await
+                .unwrap();
+            let info: tower_protocol::DaemonInfo = serde_json::from_value(
+                serde_json::to_value(client.call("daemon.info", &json!({})).await.unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(Some(info.pid.into()), status["pid"].as_u64());
+            let missing = f.root.path().join("absent.sock");
+            assert!(matches!(
+                tower_client::Client::connect_at(&missing, Default::default()).await,
+                Err(tower_client::Error::Io(_))
+            ));
+        });
+    assert!(
+        !f.root.path().join("absent.sock").exists(),
+        "connect_at never starts a daemon"
+    );
+}

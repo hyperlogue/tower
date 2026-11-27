@@ -34,6 +34,7 @@ tower-launcher.workspace = true
 tower-protocol.workspace = true
 tower-pal.workspace = true
 tower-server.workspace = true
+tower-client.workspace = true
 tower-pool-proto.workspace = true
 tower-pool.workspace = true
 clap.workspace = true

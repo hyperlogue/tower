@@ -906,7 +906,7 @@ async fn a_cancelled_partial_response_requires_a_fresh_client_connection() {
             .unwrap();
         std::future::pending::<()>().await;
     });
-    let mut client = tower_server::client::Client::connect(&paths, Default::default(), false)
+    let mut client = tower_client::Client::connect(&paths, Default::default(), false)
         .await
         .unwrap();
     assert!(
@@ -924,7 +924,7 @@ async fn a_cancelled_partial_response_requires_a_fresh_client_connection() {
     .await
     .unwrap();
     assert!(
-        matches!(retry,Err(tower_server::Error::Other(message)) if message.contains("reconnect"))
+        matches!(retry,Err(tower_client::Error::Other(message)) if message.contains("reconnect"))
     );
     peer.abort();
 }
@@ -1419,7 +1419,7 @@ async fn startup_retries_only_the_handshake_not_an_uncertain_mutation() {
             "An application mutation must never be automatically retried"
         );
     });
-    let result = tower_server::client::Client::connect(&paths, Default::default(), true).await;
+    let result = tower_client::Client::connect(&paths, Default::default(), true).await;
     if result.is_err() {
         peer.abort();
     }

@@ -255,7 +255,8 @@ cargo test -p tower@0.1.0 --test agents
 - **`tower-store`**: SQLite state persistence, policy snapshots, and sync state.
 - **`tower-pal`**: Platform abstractions for terminal, IPC, and processes.
 - **`tower-clipboard`**: Image clipboard transfer broker.
-- **`tower-protocol`**: Public local JSON-RPC contract and types.
+- **`tower-protocol`**: Public local JSON-RPC contract and types; its `framing` feature adds the socket framing.
+- **`tower-client`**: Client for the daemon's local socket, used by `tower-cli` and other programs.
 
 ## License
 

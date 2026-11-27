@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tower_client::{Client, Error};
 use tower_pal::Paths;
 use tower_protocol::CallerContext;
-use tower_server::{Error, client::Client};
 
 pub(crate) async fn run(
     paths: &Paths,

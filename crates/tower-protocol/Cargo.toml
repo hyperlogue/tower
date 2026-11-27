@@ -5,10 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Public wire types for tower's local API and Allgather connection."
+description = "Public wire types for tower's local API and Allgather connection, and optionally its framing."
 
 [lints]
 workspace = true
 
+[features]
+## Newline-delimited JSON framing for the local socket, for clients and the daemon.
+framing = ["dep:serde_json", "dep:tokio"]
+
 [dependencies]
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
+tokio = { version = "1", default-features = false, features = ["io-util", "time"], optional = true }

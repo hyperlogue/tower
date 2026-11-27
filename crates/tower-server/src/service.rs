@@ -1173,6 +1173,7 @@ impl Service {
                         policy_revision: host.policy_revision,
                     },
                     startup: self.startup.clone(),
+                    socket: Some(self.paths.socket.to_string_lossy().into_owned()),
                 })
             }
             "daemon.shutdown" => {

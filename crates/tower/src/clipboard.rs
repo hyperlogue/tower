@@ -28,7 +28,7 @@ pub(crate) enum Command {
 pub(crate) async fn run(
     command: Command,
     paths: &tower_pal::Paths,
-    client: &mut tower_server::client::Client,
+    client: &mut tower_client::Client,
 ) -> Result<()> {
     match command {
         Command::Provide {

@@ -1,11 +1,38 @@
-use crate::{Error, Result, wire};
-use std::{io, time::Duration};
+//! A client for the Tower daemon's local JSON-RPC socket.
+//!
+//! [`Client::connect`] finds the daemon through [`Paths`] and may start it;
+//! [`Client::connect_at`] reaches a socket at an explicit path, such as one
+//! forwarded from another host, and never starts anything.
+
+use std::{io, path::Path, time::Duration};
 use tokio::io::BufReader;
 use tower_pal::{Paths, SingletonLock};
+use tower_protocol::framing as wire;
 use tower_protocol::{
     CallerContext, HelloParams, PROTOCOL_VERSION, Request, RequestId, Response, ResponseBody, Value,
 };
 
+/// Why a call or connection failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The socket failed, or the daemon was absent or disconnected.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    /// A frame was not the JSON it should have been.
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    /// The daemon answered with an error.
+    #[error("{0}")]
+    Rpc(#[from] tower_protocol::RpcError),
+    /// The connection is unusable for another reason, such as a timeout.
+    #[error("{0}")]
+    Other(String),
+}
+/// The result of a client operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// One connection to the daemon. Calls are sequential; event notifications
+/// that arrive during a call are buffered for [`Client::next_event`].
 pub struct Client {
     reader: BufReader<tower_pal::IpcStream>,
     context: CallerContext,
@@ -14,6 +41,8 @@ pub struct Client {
     failed: bool,
 }
 impl Client {
+    /// Connect to the daemon at `paths`, starting it first when `autostart`
+    /// is set and none is running, and make the version handshake.
     pub async fn connect(paths: &Paths, context: CallerContext, autostart: bool) -> Result<Self> {
         let hello = HelloParams {
             protocol_version: PROTOCOL_VERSION,
@@ -23,6 +52,25 @@ impl Client {
                 .await?
                 .0,
         )
+    }
+    /// Connect to the daemon socket at `socket` and make the version
+    /// handshake. Never starts a daemon.
+    pub async fn connect_at(socket: &Path, context: CallerContext) -> Result<Self> {
+        let hello = HelloParams {
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let mut client = Self::over(connect(socket).await?, context);
+        client.call("hello", &hello).await?;
+        Ok(client)
+    }
+    fn over(stream: tower_pal::IpcStream, context: CallerContext) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            context,
+            next: 0,
+            events: Default::default(),
+            failed: false,
+        }
     }
     /// Connects and makes `method` the first request in place of the version
     /// handshake, for a caller that cannot afford both. The request may be
@@ -133,16 +181,12 @@ impl Client {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut client = Self {
-            reader: BufReader::new(stream),
-            context,
-            next: 0,
-            events: Default::default(),
-            failed: false,
-        };
+        let mut client = Self::over(stream, context);
         let first = client.call(method, params).await?;
         Ok((client, first))
     }
+    /// Call `method` and wait for its result. After any failure other than
+    /// an [`Error::Rpc`] reply the connection is unusable.
     pub async fn call<T: serde::Serialize>(&mut self, method: &str, params: &T) -> Result<Value> {
         if self.failed {
             return Err(Error::Other(
@@ -216,6 +260,8 @@ impl Client {
             ResponseBody::Failure { error } => Err(error.into()),
         }
     }
+    /// The next event notification. Not cancel-safe: a cancelled wait
+    /// leaves the connection unusable.
     pub async fn next_event(&mut self) -> Result<tower_protocol::EventNotification> {
         if self.failed {
             return Err(Error::Other(
@@ -236,7 +282,7 @@ impl Client {
         Ok(event)
     }
 }
-async fn connect(path: &std::path::Path) -> io::Result<tower_pal::IpcStream> {
+async fn connect(path: &Path) -> io::Result<tower_pal::IpcStream> {
     tokio::time::timeout(Duration::from_millis(500), tower_pal::connect(path))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socket connection timed out"))?
