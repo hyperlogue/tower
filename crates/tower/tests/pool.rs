@@ -296,6 +296,31 @@ fn final_output_and_exit_are_delivered_and_snapshots_exclude_clipboard() {
     assert!(!text.contains("SECRET"));
 }
 #[test]
+fn an_exited_session_keeps_its_exit_code_until_it_is_removed() {
+    let p = Pool::new();
+    p.launch("done", "exit 7", true);
+    wait(|| p.list()[0].state == "exited");
+    assert_eq!(p.list()[0].exit_code, Some(7));
+    p.call(Request::Kill {
+        name: "done".into(),
+    });
+    assert_eq!(p.list()[0].exit_code, Some(7));
+    let remove = || {
+        let mut s = p.connect();
+        wire::write_sync(
+            &mut s,
+            &Request::Remove {
+                name: "done".into(),
+            },
+        )
+        .unwrap();
+        wire::read_sync(&mut s).unwrap().json::<Reply>().unwrap()
+    };
+    assert!(matches!(remove(), Reply::Ok));
+    assert!(p.list().is_empty());
+    assert!(matches!(remove(), Reply::Error { code, .. } if code == "not_found"));
+}
+#[test]
 fn kill_reaps_child_and_terminates_its_process_group() {
     let p = Pool::new();
     p.launch(

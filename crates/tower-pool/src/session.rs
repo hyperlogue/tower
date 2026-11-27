@@ -297,17 +297,21 @@ impl Actor {
                     .unwrap_or(1),
             }
         };
-        if size != self.info.size {
-            if let Some(pty) = &self.pty
-                && pty.resize(size.rows, size.cols).is_err()
-            {
-                return;
-            }
+        let attached = self.clients.len() as u32;
+        let resized = size != self.info.size
+            && self
+                .pty
+                .as_ref()
+                .is_none_or(|pty| pty.resize(size.rows, size.cols).is_ok());
+        if resized {
             self.info.size = size;
             self.terminal.resize(size);
         }
-        self.info.attach_count = self.clients.len() as u32;
-        self.publish();
+        // Watchers list every session again on each change.
+        if resized || attached != self.info.attach_count {
+            self.info.attach_count = attached;
+            self.publish();
+        }
     }
     fn broadcast(&mut self, bytes: Vec<u8>) {
         if bytes.is_empty() {
@@ -451,8 +455,16 @@ impl Actor {
                 }
                 continue;
             }
-            if self.offset==0 && self.input.front().is_some_and(|u|matches!(u.origin,InputOrigin::Clipboard(id) if !self.clients.contains_key(&id))) {
-                if let Some(unit)=self.input.pop_front(){self.input_bytes-=unit.bytes.len();}continue;
+            // A paste whose client left before it was written is dropped.
+            if self.offset == 0
+                && self.input.front().is_some_and(|unit| {
+                    matches!(unit.origin, InputOrigin::Clipboard(id) if !self.clients.contains_key(&id))
+                })
+            {
+                if let Some(unit) = self.input.pop_front() {
+                    self.input_bytes -= unit.bytes.len();
+                }
+                continue;
             }
             let pty = self.pty.as_ref();
             let pending = self.input.front().map(|v| &v.bytes[self.offset..]);
@@ -468,13 +480,19 @@ impl Actor {
                     match read {
                         Ok(0) | Err(_) => {
                             self.read_closed = true;
-                            if let Some(code) = self.pending_exit.take() { self.exited(code); }
-                            else { self.reap(); }
+                            if let Some(code) = self.pending_exit.take() {
+                                self.exited(code);
+                            } else {
+                                self.reap();
+                            }
                         }
                         Ok(n) => {
                             let out = self.terminal.process(&bytes[..n]);
                             self.reported();
-                            if !out.replies.is_empty() && self.killing.is_none() && self.pending_exit.is_none() {
+                            if !out.replies.is_empty()
+                                && self.killing.is_none()
+                                && self.pending_exit.is_none()
+                            {
                                 self.enqueue_reply(out.replies);
                             }
                             self.broadcast(out.bytes);
@@ -489,60 +507,103 @@ impl Actor {
                     match written {
                         Ok(n) if n > 0 => {
                             self.offset += n;
-                            if self.input.front().unwrap().is_reply() { self.reply_bytes -= n; }
-                            else { self.input_bytes -= n; }
+                            if self.input.front().unwrap().is_reply() {
+                                self.reply_bytes -= n;
+                            } else {
+                                self.input_bytes -= n;
+                            }
                             if self.offset == self.input.front().unwrap().bytes.len() {
-                                if let Some(unit)=self.input.pop_front() {match unit.origin {InputOrigin::Message(message)=>{let _=message.reply.send(Ok(()));},InputOrigin::Clipboard(id)=>self.clipboard.submitted(id),_=>{}}}
+                                match self.input.pop_front().map(|unit| unit.origin) {
+                                    Some(InputOrigin::Message(message)) => {
+                                        let _ = message.reply.send(Ok(()));
+                                    }
+                                    Some(InputOrigin::Clipboard(id)) => self.clipboard.submitted(id),
+                                    _ => {}
+                                }
                                 self.offset = 0;
                             }
                         }
                         _ => self.clear_input(),
                     }
                 }
-                () = async { exit.as_mut().unwrap().1.as_mut().await }, if pty.is_some() && exit.is_some() && self.pending_exit.is_none() => {
-                    // A finished future must not be polled again; keep the PID so it is not re-armed.
-                    if let Some((_, fired)) = &mut exit { *fired = Box::pin(std::future::pending()); }
+                () = async { exit.as_mut().unwrap().1.as_mut().await },
+                    if pty.is_some() && exit.is_some() && self.pending_exit.is_none() => {
+                    // A finished future must not be polled again; keep the PID
+                    // so it is not re-armed.
+                    if let Some((_, fired)) = &mut exit {
+                        *fired = Box::pin(std::future::pending());
+                    }
                     self.reap();
                 }
                 _ = async { children.as_mut().unwrap().recv().await },
                     if children.is_some() && pty.is_some() && self.pending_exit.is_none() => {
                     self.reap();
                 }
-                _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now).into()), if pty.is_some() && wake.is_some() => {
-                    let now = Instant::now();
-                    let closed=self.clients.iter().filter(|(_,c)|c.out.is_closed()).map(|(id,_)|*id).collect::<Vec<_>>();
-                    if !closed.is_empty(){for id in closed{self.remove_client(id);}self.resize();}
-                    let mut expired = Vec::new();
-                    let mut overflow = Vec::new();
-                    for (&id, client) in &mut self.clients {
-                        if let Some(unit) = client.input.expire(now)
-                            && self.killing.is_none() && self.pending_exit.is_none() { expired.push((id, unit)); }
-                    }
-                    for (id, unit) in expired {
-                        match self.clipboard.push(id, vec![unit], MAX_INPUT - self.input_bytes) {
-                            Ok(units) => { if !self.enqueue(units) { overflow.push(id); } },
-                            _ => overflow.push(id),
-                        }
-                    }
-                    if !overflow.is_empty() {
-                        for id in overflow { self.remove_client(id); }
-                        self.resize();
-                    }
-                    if self.killing.is_some_and(|deadline| now >= deadline)
-                        && let Some(p) = &self.pty {
-                        let _ = p.signal(true);
-                        self.killing = Some(now + Duration::from_secs(1));
-                        // A kill must be answered even if no exit event arrives.
-                        if self.pending_exit.is_none() { self.reap(); }
-                    }
+                _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now).into()),
+                    if pty.is_some() && wake.is_some() => {
+                    self.tick(Instant::now());
                 }
                 event = self.clipboard.receive.recv() => {
-                    if let Some(event)=event {let action=self.clipboard.event(event,MAX_INPUT-self.input_bytes);self.clipboard_action(action);}
+                    if let Some(event) = event {
+                        let action = self.clipboard.event(event, MAX_INPUT - self.input_bytes);
+                        self.clipboard_action(action);
+                    }
                 }
                 command = self.rx.recv() => {
                     let Some(command) = command else { break };
                     if !self.command(command).await { break; }
                 }
+            }
+        }
+    }
+    /// Handles the deadlines that have passed: input sequences left
+    /// incomplete are written as they are, and a kill that was not obeyed is
+    /// forced.
+    fn tick(&mut self, now: Instant) {
+        let closed = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.out.is_closed())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let mut detached = !closed.is_empty();
+        for id in closed {
+            self.remove_client(id);
+        }
+        let ending = self.killing.is_some() || self.pending_exit.is_some();
+        let mut expired = Vec::new();
+        for (&id, client) in &mut self.clients {
+            if let Some(unit) = client.input.expire(now)
+                && !ending
+            {
+                expired.push((id, unit));
+            }
+        }
+        let mut overflow = Vec::new();
+        for (id, unit) in expired {
+            let accepted = self
+                .clipboard
+                .push(id, vec![unit], MAX_INPUT - self.input_bytes)
+                .is_ok_and(|units| self.enqueue(units));
+            if !accepted {
+                overflow.push(id);
+            }
+        }
+        detached |= !overflow.is_empty();
+        for id in overflow {
+            self.remove_client(id);
+        }
+        if detached {
+            self.resize();
+        }
+        if self.killing.is_some_and(|deadline| now >= deadline)
+            && let Some(p) = &self.pty
+        {
+            let _ = p.signal(true);
+            self.killing = Some(now + Duration::from_secs(1));
+            // A kill must be answered even if no exit event arrives.
+            if self.pending_exit.is_none() {
+                self.reap();
             }
         }
     }
@@ -733,12 +794,18 @@ impl Actor {
                         .get_or_insert(Instant::now() + Duration::from_secs(1));
                     self.kill_replies.push(reply);
                 } else {
-                    self.exited(0);
+                    // Never started: there is no process to end. A session
+                    // that has exited keeps the code it exited with.
+                    if self.info.state != "exited" {
+                        self.exited(0);
+                    }
                     let _ = reply.send(());
                 }
             }
             Command::Stop(reply) => {
-                self.exited(137);
+                if self.info.state != "exited" {
+                    self.exited(137);
+                }
                 let _ = reply.send(());
                 return false;
             }
