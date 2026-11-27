@@ -229,15 +229,18 @@ pub fn read_stdin_bounded(limit: usize, deadline: Duration) -> io::Result<Vec<u8
             return Err(io::Error::new(io::ErrorKind::TimedOut, "stdin timed out"));
         }
         let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
-        if poll(
-            &mut fds,
-            PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX),
-        )? == 0
-        {
-            continue;
+        let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
+        // A signal that interrupts the wait does not end the input.
+        match poll(&mut fds, timeout) {
+            Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
         }
         let mut chunk = [0; 8192];
-        let n = input.read(&mut chunk)?;
+        let n = match input.read(&mut chunk) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
         if n == 0 {
             return Ok(bytes);
         }
