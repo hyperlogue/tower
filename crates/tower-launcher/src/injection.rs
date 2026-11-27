@@ -22,8 +22,13 @@ async fn connect(paths: &tower_pal::Paths) -> tower_sessions::Result<tower_pal::
         .await
         .and_then(tower_pool_proto::Frame::json::<Reply>)
         .map_err(|_| error("delivery_failed", "Pool handshake failed"))?;
-    if !matches!(reply,Reply::Hello{version,capabilities} if version==tower_pool_proto::VERSION && capabilities.iter().any(|c|c=="inject_if_idle.v1"))
-    {
+    let supported = matches!(
+        reply,
+        Reply::Hello { version, capabilities }
+            if version == tower_pool_proto::VERSION
+                && capabilities.iter().any(|c| c == "inject_if_idle.v1")
+    );
+    if !supported {
         return Err(error(
             "unsupported",
             "Pool does not support guarded input injection",
