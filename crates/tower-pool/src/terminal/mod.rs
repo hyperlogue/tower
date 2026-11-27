@@ -99,6 +99,8 @@ pub(crate) struct Terminal {
     clusters: Clusters,
     scrollback: Scrollback,
     programs: program::Programs,
+    /// The last character printed, which a repeat request prints again.
+    printed: Option<char>,
     pub limited: bool,
 }
 impl Terminal {
@@ -126,6 +128,7 @@ impl Terminal {
             clusters: Clusters::default(),
             scrollback,
             programs: program::Programs::default(),
+            printed: None,
             limited: false,
         }
     }
@@ -198,6 +201,12 @@ impl Terminal {
     fn print(&mut self, text: &[u8]) {
         let wrap = self.modes & AUTOWRAP != 0;
         let screen = &mut self.screens[self.active];
+        if let Some(last) = String::from_utf8_lossy(&text[text.len().saturating_sub(4)..])
+            .chars()
+            .next_back()
+        {
+            self.printed = Some(last);
+        }
         // Text is whole characters, except that an ESC may have consumed
         // the first byte of one; what is left of it is not printable.
         for chunk in text.utf8_chunks() {
@@ -439,6 +448,14 @@ impl Terminal {
             self.limited = true;
             return None;
         }
+        if action == b'b' {
+            if let Some(ch) = self.printed {
+                let s = &self.screens[self.active];
+                let text = String::from(ch).repeat(n.min(s.rows * s.cols));
+                self.print(text.as_bytes());
+            }
+            return None;
+        }
         let origin = self.modes & ORIGIN != 0;
         let s = &mut self.screens[self.active];
         // A relative move that starts inside the scroll region stops at its
@@ -467,6 +484,9 @@ impl Terminal {
                 s.col = 0;
             }
             b'G' | b'`' => s.col = (n - 1).min(s.cols - 1),
+            // Tab stops are every eight columns.
+            b'I' => s.col = ((s.col / 8 + n) * 8).min(s.cols - 1),
+            b'Z' => s.col = s.col.div_ceil(8).saturating_sub(n) * 8,
             b'd' => {
                 s.row = (n - 1 + if origin { s.top } else { 0 }).min(if origin {
                     s.bottom

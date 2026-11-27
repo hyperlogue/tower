@@ -204,6 +204,32 @@ fn relative_moves_stop_at_the_margin_of_the_region_they_start_in() {
     assert_eq!(t.screens[0].row, 0);
 }
 #[test]
+fn repeats_and_tab_moves_are_modelled() {
+    let mut t = terminal();
+    t.process("a\x1b[3b\r\n\u{4e2d}\x1b[2b\r\n\x1b[5b".as_bytes());
+    assert_eq!(text(&t).lines().next(), Some("aaaa        "));
+    assert_eq!(
+        text(&t).lines().nth(1),
+        Some("\u{4e2d}\u{4e2d}\u{4e2d}      ")
+    );
+    // The character to repeat survives the controls between.
+    assert_eq!(
+        text(&t).lines().nth(2),
+        Some("\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}  ")
+    );
+    t.process(b"\r\x1b[I");
+    assert_eq!(t.screens[0].col, 8);
+    t.process(b"\x1b[9I");
+    assert_eq!(t.screens[0].col, 11);
+    t.process(b"\x1b[Z");
+    assert_eq!(t.screens[0].col, 8);
+    t.process(b"\x1b[C\x1b[Z");
+    assert_eq!(t.screens[0].col, 8);
+    t.process(b"\x1b[9Z");
+    assert_eq!(t.screens[0].col, 0);
+    assert!(!t.limited && t.screens[0].whole());
+}
+#[test]
 fn painted_lines_end_at_their_last_visible_cell() {
     let mut t = terminal();
     t.process(b"a  b   \r\n\x1b[41m \x1b[0m\r\n\x1b[4m \x1b[0m  ");
