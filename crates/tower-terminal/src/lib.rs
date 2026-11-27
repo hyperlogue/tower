@@ -352,11 +352,12 @@ impl TerminalBackend {
     fn state(&self, session: &ManagedSession, record: Option<&Session>) -> Result<Observation> {
         let name = name(session)?;
         let mut result = observation(&session.id, &name, record);
-        if let Ok(binding) = binding(session) {
+        let binding = binding(session).ok();
+        if let Some(binding) = &binding {
             result.caps.resume = binding.plan.spec.resume.is_some() && !binding.plan.spec.fork;
         }
 
-        if let Ok(binding) = binding(session)
+        if let Some(binding) = &binding
             && let Ok(mut state) = contract::read_state(
                 &std::path::Path::new(&binding.plan.state_dir).join("state.json"),
             )
