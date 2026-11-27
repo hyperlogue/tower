@@ -170,7 +170,19 @@ impl TerminalBackend {
             let mut cursors = std::collections::BTreeSet::new();
             let mut ids = std::collections::BTreeSet::new();
             for _ in 0..50 {
-                let page=client.request("thread/list",serde_json::json!({"cursor":cursor,"limit":100,"modelProviders":[],"sortKey":"updated_at","sortDirection":"desc","archived":false})).await?;
+                let page = client
+                    .request(
+                        "thread/list",
+                        serde_json::json!({
+                            "cursor": cursor,
+                            "limit": 100,
+                            "modelProviders": [],
+                            "sortKey": "updated_at",
+                            "sortDirection": "desc",
+                            "archived": false,
+                        }),
+                    )
+                    .await?;
                 let rows = page["data"]
                     .as_array()
                     .ok_or(tower_agents::codex_service::Error::Protocol)?;
@@ -1140,9 +1152,17 @@ impl ManagedBackend for TerminalBackend {
             let target = if spec.uses_app_server() {
                 self.codex_conversation(native)?
             } else {
-                self.inventory.lock().map_err(|_| error("internal_error", "Inventory unavailable"))?
+                self.inventory
+                    .lock()
+                    .map_err(|_| error("internal_error", "Inventory unavailable"))?
                     .resolve(&tower_pal::environment(), spec.harness, native)
-                    .map_err(|_| error("conversation_unavailable", "The target Codex mode cannot find this conversation in its native store"))?
+                    .map_err(|_| {
+                        error(
+                            "conversation_unavailable",
+                            "The target Codex mode cannot find this conversation in its native \
+                             store",
+                        )
+                    })?
             };
             spec.native_home = target.namespace;
         }

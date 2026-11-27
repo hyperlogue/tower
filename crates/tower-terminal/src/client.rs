@@ -55,7 +55,11 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
                                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                                 .take(80)
                                 .collect();
-                            terminal.write(format!("\r\n[tower: image paste failed: {code}; pending input discarded]\r\n").as_bytes()).await?;
+                            let notice = format!(
+                                "\r\n[tower: image paste failed: {code}; pending input \
+                                 discarded]\r\n"
+                            );
+                            terminal.write(notice.as_bytes()).await?;
                         }
                         _ => {}
                     }
