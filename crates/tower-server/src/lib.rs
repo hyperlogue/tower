@@ -97,21 +97,24 @@ where
     tokio::pin!(signals);
     let result = loop {
         tokio::select! {
-            _=shutdown.notified()=>break Ok(()),
-            result=&mut signals=>break result.map_err(Error::from),
-            Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
-                if result.is_err() { eprintln!("tower: client task failed"); }
-            },
-            connection=listener.accept(),if tasks.len()<128=>{
-                match connection {
-                    Ok((stream,peer))=>{
-                        let service=service.clone();let shutdown=Arc::clone(&shutdown);
-                        tasks.spawn(async move { let _=serve_connection(stream,peer,service,shutdown).await; });
-                    },
-                    Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied=>{},
-                    Err(e)=>break Err(e.into()),
+            _ = shutdown.notified() => break Ok(()),
+            result = &mut signals => break result.map_err(Error::from),
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if result.is_err() {
+                    eprintln!("tower: client task failed");
                 }
             }
+            connection = listener.accept(), if tasks.len()<128 => match connection {
+                Ok((stream, peer)) => {
+                    let service = service.clone();
+                    let shutdown = Arc::clone(&shutdown);
+                    tasks.spawn(async move {
+                        let _ = serve_connection(stream, peer, service, shutdown).await;
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => break Err(e.into()),
+            },
         }
     };
     // Finish an in-flight shutdown reply; idle clients cannot delay termination.
@@ -192,13 +195,9 @@ async fn maintain(service: ServiceWorker) {
                 })
             });
         }
-        let sleep = deadline.map(|at| {
-            let wait = at.saturating_add(1).saturating_sub(service::now_ms());
-            tokio::time::Instant::now() + Duration::from_millis(wait)
-        });
         tokio::select! {
             _ = wake.notify.notified() => {}
-            _ = async { match sleep { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => due = true,
+            _ = sleep_until(deadline.map(instant_after)) => due = true,
         }
     }
 }
@@ -216,10 +215,21 @@ async fn credential_deadline(
     let at = service
         .execute(move |s| contexts.iter().filter_map(|c| s.credential_expiry(c)).min())
         .await?;
-    Ok(at.map(|at| {
-        tokio::time::Instant::now()
-            + Duration::from_millis(at.saturating_sub(service::now_ms()).saturating_add(1))
-    }))
+    Ok(at.map(instant_after))
+}
+
+/// The moment just after the wall clock passes `epoch_ms`.
+fn instant_after(epoch_ms: u64) -> tokio::time::Instant {
+    let wait = epoch_ms.saturating_sub(service::now_ms()).saturating_add(1);
+    tokio::time::Instant::now() + Duration::from_millis(wait)
+}
+
+/// Completes at `at`; without a deadline it never completes.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// These methods inspect or change state owned by this socket, or end the daemon.
@@ -311,39 +321,79 @@ async fn serve_connection(
     loop {
         let line = tokio::select! {
             Some(done) = inflight.join_next(), if !inflight.is_empty() => {
-                let (id, result) = done.map_err(|e| Error::Other(format!("request task failed: {e}")))?;
+                let (id, result) =
+                    done.map_err(|e| Error::Other(format!("request task failed: {e}")))?;
                 reply(&mut write, id, result).await?;
                 continue;
             }
-            line=incoming.recv()=>match line {Some(Ok(Some(line)))=>line,Some(Err(e))=>return Err(e.into()),_=>return Ok(())},
-            event=clipboard.next()=>{
-                clipboard.check(&service,peer).await?;
-                expiry=credential_deadline(&service,subscription.as_ref().map(|s|&s.0),clipboard.context()).await?;
-                if let Some(event)=event {let mut v=serde_json::to_value(event)?;v["jsonrpc"]="2.0".into();wire::write_frame(&mut write,&v).await?;}
-                continue;
-            }
-            event=events.recv(),if subscription.is_some()=>{
-                let event=event.map_err(|_|Error::Other("event stream lost data; reconnect and load current state".into()))?;
-                let (context,state,topics,approval_id)=subscription.as_ref().expect("guarded");
-                if event.params.seq<=state.cursor {continue;}
-                let topic=service::topic(&event.method);
-                if approval_id.as_ref().is_some_and(|id|&event.params.id!=id){continue;}
-                if !topics.iter().any(|t|t==topic) {continue;}
-                let context=context.clone();
-                let copy=event.clone();
-                if !service.execute(move |s|s.event_visible(&context,peer,&copy)).await?? {continue;}
-                wire::write_frame(&mut write,&*event).await?;
-                continue;
-            }
-            _=async {
-                tokio::select! {
-                    _=authority.changed()=>{},
-                    _=async { match expiry { Some(at)=>tokio::time::sleep_until(at).await, None=>std::future::pending().await } }=>{},
+            line = incoming.recv() => match line {
+                Some(Ok(Some(line))) => line,
+                Some(Err(e)) => return Err(e.into()),
+                _ => return Ok(()),
+            },
+            event = clipboard.next() => {
+                clipboard.check(&service, peer).await?;
+                expiry = credential_deadline(
+                    &service,
+                    subscription.as_ref().map(|s| &s.0),
+                    clipboard.context(),
+                )
+                .await?;
+                if let Some(event) = event {
+                    let mut v = serde_json::to_value(event)?;
+                    v["jsonrpc"] = "2.0".into();
+                    wire::write_frame(&mut write, &v).await?;
                 }
-            },if subscription.is_some()||clipboard.context().is_some()=>{
-                if let Some(subscription)=&subscription {let context=subscription.0.clone();service.execute(move |s|s.check_subscription(&context,peer)).await??;}
-                clipboard.check(&service,peer).await?;
-                expiry=credential_deadline(&service,subscription.as_ref().map(|s|&s.0),clipboard.context()).await?;
+                continue;
+            }
+            event = events.recv(), if subscription.is_some() => {
+                let event = event.map_err(|_| {
+                    Error::Other("event stream lost data; reconnect and load current state".into())
+                })?;
+                let (context, state, topics, approval_id) = subscription.as_ref().expect("guarded");
+                if event.params.seq <= state.cursor {
+                    continue;
+                }
+                let topic = service::topic(&event.method);
+                if approval_id
+                    .as_ref()
+                    .is_some_and(|id| &event.params.id != id)
+                {
+                    continue;
+                }
+                if !topics.iter().any(|t| t == topic) {
+                    continue;
+                }
+                let context = context.clone();
+                let copy = event.clone();
+                if !service
+                    .execute(move |s| s.event_visible(&context, peer, &copy))
+                    .await??
+                {
+                    continue;
+                }
+                wire::write_frame(&mut write, &*event).await?;
+                continue;
+            }
+            _ = async {
+                tokio::select! {
+                    _ = authority.changed() => {}
+                    () = sleep_until(expiry) => {}
+                }
+            }, if subscription.is_some() || clipboard.context().is_some() => {
+                if let Some(subscription) = &subscription {
+                    let context = subscription.0.clone();
+                    service
+                        .execute(move |s| s.check_subscription(&context, peer))
+                        .await??;
+                }
+                clipboard.check(&service, peer).await?;
+                expiry = credential_deadline(
+                    &service,
+                    subscription.as_ref().map(|s| &s.0),
+                    clipboard.context(),
+                )
+                .await?;
                 continue;
             }
         };
@@ -418,7 +468,14 @@ async fn serve_connection(
             events = service.events();
         }
         let unsubscribe_valid = if unsubscribing {
-            matches!(&request.params,tower_protocol::Value::Object(p) if p.get("subscription_id").and_then(|v|if let tower_protocol::Value::String(s)=v{Some(s)}else{None})==subscription.as_ref().map(|s|&s.1.subscription_id))
+            let requested = match &request.params {
+                tower_protocol::Value::Object(p) => Some(match p.get("subscription_id") {
+                    Some(tower_protocol::Value::String(s)) => Some(s),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            requested == Some(subscription.as_ref().map(|s| &s.1.subscription_id))
         } else {
             true
         };

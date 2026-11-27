@@ -65,7 +65,10 @@ async fn cancel_on_shutdown(
     if *stop.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    tokio::select! {response=next.run(request)=>response,_=stop.changed()=>StatusCode::SERVICE_UNAVAILABLE.into_response()}
+    tokio::select! {
+        response = next.run(request) => response,
+        _ = stop.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 fn valid_origin(origin: &str) -> bool {
     reqwest::Url::parse(origin).is_ok_and(|url| {
@@ -404,33 +407,79 @@ async fn events(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     let stream = async_stream::stream! {
-        let _permit=permit;
-        let mut stop=app.stop.clone();
-        yield Ok::<_,Infallible>(Event::default().event("snapshot").data(serde_json::to_string(&snapshot).unwrap_or_default()));
-        let expiring=context.clone();
-        let mut expiry=app.worker.execute(move |s|s.credential_expiry(&expiring)).await.ok().flatten()
-            .map(|at|tokio::time::Instant::now()+Duration::from_millis(at.saturating_sub(crate::service::now_ms()).saturating_add(1)));
+        let _permit = permit;
+        let mut stop = app.stop.clone();
+        yield Ok::<_, Infallible>(
+            Event::default()
+                .event("snapshot")
+                .data(serde_json::to_string(&snapshot).unwrap_or_default()),
+        );
+        let expiring = context.clone();
+        let mut expiry = app
+            .worker
+            .execute(move |s| s.credential_expiry(&expiring))
+            .await
+            .ok()
+            .flatten()
+            .map(crate::instant_after);
         loop {
             tokio::select! {
-                _=stop.changed()=>break,
-                event=events.recv()=>{
-                    let Ok(event)=event else{break};
-                    if event.params.seq<=state.cursor || query.approval_id.as_ref().is_some_and(|id|id!=&event.params.id){continue;}
-                    let topic=crate::service::topic(&event.method);
-                    if !topics.iter().any(|t|t==topic){continue;}
-                    let ctx=context.clone();let check=event.clone();
-                    match app.worker.execute(move |s|s.event_visible(&ctx,peer(),&check)).await {Ok(Ok(true))=>{},Ok(Ok(false))=>continue,_=>break}
-                    yield Ok(Event::default().event(event.method.clone()).id(event.params.seq.to_string()).data(serde_json::to_string(&*event).unwrap_or_default()));
+                _ = stop.changed() => break,
+                event = events.recv() => {
+                    let Ok(event) = event else { break };
+                    if event.params.seq <= state.cursor
+                        || query
+                            .approval_id
+                            .as_ref()
+                            .is_some_and(|id| id != &event.params.id)
+                    {
+                        continue;
+                    }
+                    let topic = crate::service::topic(&event.method);
+                    if !topics.iter().any(|t| t == topic) {
+                        continue;
+                    }
+                    let ctx = context.clone();
+                    let check = event.clone();
+                    match app
+                        .worker
+                        .execute(move |s| s.event_visible(&ctx, peer(), &check))
+                        .await
+                    {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => continue,
+                        _ => break,
+                    }
+                    yield Ok(Event::default()
+                        .event(event.method.clone())
+                        .id(event.params.seq.to_string())
+                        .data(serde_json::to_string(&*event).unwrap_or_default()));
                 }
-                _=async { match expiry { Some(at)=>tokio::time::sleep_until(at).await, None=>std::future::pending().await } }=>{
-                    expiry=None;
-                    let ctx=context.clone();
-                    if !matches!(app.worker.execute(move |s|s.check_subscription(&ctx,peer())).await,Ok(Ok(()))){break;}
+                () = crate::sleep_until(expiry) => {
+                    expiry = None;
+                    let ctx = context.clone();
+                    if !matches!(
+                        app.worker
+                            .execute(move |s| s.check_subscription(&ctx, peer()))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
                 }
-                changed=authority.changed()=>{
-                    if changed.is_err(){break;}
-                    let ctx=context.clone();
-                    if !matches!(app.worker.execute(move |s|s.check_subscription(&ctx,peer())).await,Ok(Ok(()))){break;}
+                changed = authority.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let ctx = context.clone();
+                    if !matches!(
+                        app.worker
+                            .execute(move |s| s.check_subscription(&ctx, peer()))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
                 }
             }
         }
