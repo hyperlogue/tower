@@ -513,9 +513,7 @@ impl Vcs {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     _ => {}
                 },
-                _ = async { tokio::time::sleep_until(next_hint.unwrap_or_else(tokio::time::Instant::now)).await },
-                    if next_hint.is_some() =>
-                {
+                () = crate::sleep_until(next_hint) => {
                     let now = tokio::time::Instant::now();
                     hinted.retain(|checkout, at| {
                         if *at <= now {
@@ -536,7 +534,9 @@ impl Vcs {
                     for id in ids {
                         hinted.remove(&id);
                         refreshed.insert(id.clone(), tokio::time::Instant::now());
-                        let Ok(_permit) = self.gate.clone().acquire_owned().await else { return };
+                        let Ok(_permit) = self.gate.clone().acquire_owned().await else {
+                            return;
+                        };
                         if let Ok(c) = self.checkout(&id)
                             && let Ok(binding) = Self::binding(&c)
                             && groups.insert(binding.repository_key())
@@ -547,7 +547,8 @@ impl Vcs {
                             )
                             .await;
                         }
-                        let _ = tokio::time::timeout(Duration::from_secs(5), self.refresh(&id)).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), self.refresh(&id)).await;
                     }
                 }
             }
