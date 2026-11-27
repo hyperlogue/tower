@@ -63,8 +63,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 impl Error {
     fn rpc_is(&self, method: &str, code: i64, message: &str) -> bool {
-        matches!(self, Self::Rpc { method: actual, code: Some(actual_code), message: actual_message }
-            if actual == method && *actual_code == code && actual_message == message)
+        matches!(
+            self,
+            Self::Rpc { method: actual, code: Some(actual_code), message: actual_message }
+                if actual == method && *actual_code == code && actual_message == message
+        )
     }
 }
 

@@ -137,7 +137,15 @@ fn build(path: &Path, exe: &Path, previous: Option<&str>, mcp: bool) -> io::Resu
             .or_insert_with(|| toml::Value::Table(Default::default()))
             .as_table_mut()
             .ok_or_else(|| invalid("Invalid native profile MCP table"))?;
-        servers.insert("tower".into(), toml::Value::try_from(json!({"command":exe,"args":["mcp"],"env_vars":["TOWER_AGENT_ID","TOWER_AGENT_TOKEN","TOWER_SOCKET"]})).map_err(io::Error::other)?);
+        servers.insert(
+            "tower".into(),
+            toml::Value::try_from(json!({
+                "command": exe,
+                "args": ["mcp"],
+                "env_vars": ["TOWER_AGENT_ID", "TOWER_AGENT_TOKEN", "TOWER_SOCKET"],
+            }))
+            .map_err(io::Error::other)?,
+        );
     }
     Ok(format!(
         "{MARKER}\n# Other profile settings and foreign hook trust are preserved.\n{}",

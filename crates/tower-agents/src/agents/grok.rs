@@ -101,8 +101,16 @@ impl AgentDefinition for Definition {
         names.extend(["StopCancelled", "PostCompact"]);
         let mut hooks = nested(exe, h, &names);
         hooks["Notification"] = json!([
-            {"matcher":"permission_prompt","hooks":[{"type":"command","command":hook(exe,h,"PermissionRequest"),"timeout":5}]},
-            {"matcher":"idle_prompt","hooks":[{"type":"command","command":hook(exe,h,"Stop"),"timeout":5}]}
+            {
+                "matcher": "permission_prompt",
+                "hooks": [
+                    {"type": "command", "command": hook(exe, h, "PermissionRequest"), "timeout": 5},
+                ],
+            },
+            {
+                "matcher": "idle_prompt",
+                "hooks": [{"type": "command", "command": hook(exe, h, "Stop"), "timeout": 5}],
+            },
         ]);
         let path = hooks_dir.join("tower.json");
         if path.exists() && json_file(&path)?.get("_tower_generated") != Some(&Value::Bool(true)) {

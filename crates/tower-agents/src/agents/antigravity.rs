@@ -146,7 +146,11 @@ impl AgentDefinition for Definition {
         let mut hooks = json_file(&real.join("config/hooks.json"))?;
         let mut events = serde_json::Map::new();
         for name in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
-            let handler = json!({"type":"command","command":format!("{} >/dev/null; printf '{{}}'",hook(exe,h,name)),"timeout":5});
+            let handler = json!({
+                "type": "command",
+                "command": format!("{} >/dev/null; printf '{{}}'", hook(exe, h, name)),
+                "timeout": 5,
+            });
             events.insert(
                 name.into(),
                 if name == "PostToolUse" {
