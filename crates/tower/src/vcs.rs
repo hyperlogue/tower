@@ -1,14 +1,14 @@
 use crate::{Result, print_json};
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use tower_client::Client;
+use tower_client::Handle;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Auth {
     Host,
     SshAgent,
 }
-async fn authentication(client: &mut Client, auth: Auth) -> Result<Value> {
+async fn authentication(client: &Handle, auth: Auth) -> Result<Value> {
     if matches!(auth, Auth::Host) {
         return Ok(json!({"kind":"host"}));
     }
@@ -92,7 +92,7 @@ pub(crate) enum VcsCommand {
         yes: bool,
     },
 }
-pub(crate) async fn checkout(client: &mut Client, command: CheckoutCommand) -> Result<()> {
+pub(crate) async fn checkout(client: &Handle, command: CheckoutCommand) -> Result<()> {
     let (method, params) = match command {
         CheckoutCommand::List { repository } => {
             ("checkout.list", json!({"repository_id":repository}))
@@ -118,7 +118,7 @@ pub(crate) async fn checkout(client: &mut Client, command: CheckoutCommand) -> R
     };
     print_json(&client.call(method, &params).await?)
 }
-pub(crate) async fn vcs(client: &mut Client, command: VcsCommand) -> Result<()> {
+pub(crate) async fn vcs(client: &Handle, command: VcsCommand) -> Result<()> {
     let (method, params) = match command {
         VcsCommand::Status { checkout } => ("vcs.status", json!({"checkout_id":checkout})),
         VcsCommand::Prepare {

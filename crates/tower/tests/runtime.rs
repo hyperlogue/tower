@@ -869,7 +869,7 @@ fn service_file_installation_and_removal_leave_running_agents_intact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_partial_response_requires_a_fresh_client_connection() {
+async fn a_cancelled_call_leaves_a_partial_response_with_the_reader() {
     let f = Fixture::new();
     let state = f.dir.path().join("state/tower");
     let paths = tower_pal::Paths {
@@ -885,6 +885,7 @@ async fn a_cancelled_partial_response_requires_a_fresh_client_connection() {
     paths.prepare().unwrap();
     let _lock = tower_pal::SingletonLock::acquire(&paths.run.join("test.lock")).unwrap();
     let listener = tower_pal::IpcListener::bind(&paths.socket).await.unwrap();
+    let (partial, written) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(stream);
@@ -904,29 +905,32 @@ async fn a_cancelled_partial_response_requires_a_fresh_client_connection() {
             .write_all(b"{\"jsonrpc\":\"2.0\",")
             .await
             .unwrap();
-        std::future::pending::<()>().await;
-    });
-    let mut client = tower_client::Client::connect(&paths, Default::default(), false)
-        .await
-        .unwrap();
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            client.call("agent.list", &json!({}))
+        let first: Value = serde_json::from_str(&line).unwrap();
+        partial.send(()).unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let second: Value = serde_json::from_str(&line).unwrap();
+        let tail = format!("\"id\":{},\"result\":null}}\n", first["id"]);
+        reader.get_mut().write_all(tail.as_bytes()).await.unwrap();
+        tower_protocol::framing::write_frame(
+            reader.get_mut(),
+            &json!({"jsonrpc":"2.0","id":second["id"],"result":"second"}),
         )
         .await
-        .is_err()
-    );
-    let retry = tokio::time::timeout(
-        Duration::from_secs(1),
-        client.call("agent.list", &json!({})),
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(retry,Err(tower_client::Error::Other(message)) if message.contains("reconnect"))
-    );
-    peer.abort();
+        .unwrap();
+    });
+    let connection = tower_client::Connection::connect(&paths, Default::default(), false)
+        .await
+        .unwrap();
+    let client = connection.handle();
+    let params = json!({});
+    {
+        let first = client.call("agent.list", &params);
+        tokio::select! { r = first => panic!("unexpected reply {r:?}"), _ = written => {} }
+    }
+    let retry = client.call("agent.list", &params).await.unwrap();
+    assert_eq!(serde_json::to_value(retry).unwrap(), "second");
+    peer.await.unwrap();
 }
 
 #[test]
@@ -1399,7 +1403,7 @@ async fn startup_retries_only_the_handshake_not_an_uncertain_mutation() {
             .write_all(
                 format!(
                     "{}\n",
-                    json!({"jsonrpc":"2.0","id":hello["id"],"result":{}})
+                    json!({"jsonrpc":"2.0","id":hello["id"],"result":{"protocol_version":tower_protocol::PROTOCOL_VERSION,"capabilities":[]}})
                 )
                 .as_bytes(),
             )
@@ -1419,11 +1423,12 @@ async fn startup_retries_only_the_handshake_not_an_uncertain_mutation() {
             "An application mutation must never be automatically retried"
         );
     });
-    let result = tower_client::Client::connect(&paths, Default::default(), true).await;
+    let result = tower_client::Connection::connect(&paths, Default::default(), true).await;
     if result.is_err() {
         peer.abort();
     }
-    let mut client = result.unwrap();
+    let connection = result.unwrap();
+    let client = connection.handle();
     assert!(
         tokio::time::timeout(
             Duration::from_secs(2),

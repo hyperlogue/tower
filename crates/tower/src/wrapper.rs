@@ -1,10 +1,12 @@
-use crate::{Client, Result};
+use crate::Result;
 use tower_agents::{Harness, runtime::AgentSpec};
+use tower_client::Connection;
+use tower_client::Handle;
 use tower_protocol::{AgentCredential, RegisterResult};
 
 pub(crate) async fn run(
     paths: tower_pal::Paths,
-    client: &mut Client,
+    client: &Handle,
     name: String,
     args: Vec<String>,
 ) -> Result<()> {
@@ -95,9 +97,9 @@ pub(crate) async fn run(
         token: registered.token,
     };
     if client.call("agent.unregister", &credential).await.is_err()
-        && let Ok(mut next) = Client::connect(&paths, crate::context()?, true).await
+        && let Ok(next) = Connection::connect(&paths, crate::context()?, true).await
     {
-        let _ = next.call("agent.unregister", &credential).await;
+        let _ = next.handle().call("agent.unregister", &credential).await;
     }
     if !status.success() {
         return Err(format!("Agent exited with status {}", status.code().unwrap_or(128)).into());

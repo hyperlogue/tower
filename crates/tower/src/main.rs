@@ -1,7 +1,7 @@
 //! CLI, MCP, hook, and per-session launcher entry points.
 use clap::{Args, Parser, Subcommand};
 use std::process::ExitCode;
-use tower_client::Client;
+use tower_client::Connection;
 use tower_pal::Paths;
 use tower_protocol::*;
 mod acp;
@@ -616,9 +616,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             command: DaemonCommand::Stop
         }
     );
-    let mut client = match Client::connect(&paths, context()?, !cli.no_start && !stopping).await {
+    let connection = match Connection::connect(&paths, context()?, !cli.no_start && !stopping).await
+    {
         Ok(c) => c,
-        Err(tower_client::Error::Io(e))
+        Err(tower_client::Error::NotSent(e))
             if stopping
                 && matches!(
                     e.kind(),
@@ -630,6 +631,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    let client = connection.handle();
     match cli.command {
         Command::Acp { .. } => unreachable!(),
         Command::Login {
@@ -736,9 +738,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     .await?,
             )?,
         },
-        Command::Run { harness, args } => wrapper::run(paths, &mut client, harness, args).await?,
-        Command::Checkout { command } => vcs::checkout(&mut client, command).await?,
-        Command::Vcs { command } => vcs::vcs(&mut client, command).await?,
+        Command::Run { harness, args } => wrapper::run(paths, &client, harness, args).await?,
+        Command::Checkout { command } => vcs::checkout(&client, command).await?,
+        Command::Vcs { command } => vcs::vcs(&client, command).await?,
         Command::Catalog => print_json(&client.call("catalog.get", &serde_json::json!({})).await?)?,
         Command::Launch {
             harness,
@@ -786,7 +788,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 print_json(&r)?;
             } else if !headless && !defer && tower_pal::is_terminal() {
                 if opened.caps.is_some_and(|caps| caps.attach) {
-                    attach::run(&mut client, &opened.id).await?;
+                    attach::run(&client, &opened.id).await?;
                 } else {
                     println!("{}", opened.id);
                 }
@@ -798,8 +800,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             id,
             clipboard,
             clipboard_stdin,
-        } => attach::with_clipboard(&mut client, &id, clipboard, clipboard_stdin).await?,
-        Command::Clipboard { command } => clipboard::run(command, &paths, &mut client).await?,
+        } => attach::with_clipboard(&client, &id, clipboard, clipboard_stdin).await?,
+        Command::Clipboard { command } => clipboard::run(command, &paths, &client).await?,
         Command::Kill { id, yes } => print_json(
             &client
                 .call("session.kill", &serde_json::json!({"id":id,"confirm":yes}))
@@ -1177,21 +1179,18 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 .await?,
         )?,
         Command::Events { topics } => {
-            let snapshot = client
-                .call(
-                    "subscribe",
-                    &SubscribeParams {
-                        topics,
-                        approval_id: None,
-                    },
-                )
+            let (snapshot, mut events) = connection
+                .subscribe(&SubscribeParams {
+                    topics,
+                    approval_id: None,
+                })
                 .await?;
             println!(
                 "{}",
                 serde_json::json!({"method":"snapshot","params":snapshot})
             );
             loop {
-                println!("{}", serde_json::to_string(&client.next_event().await?)?);
+                println!("{}", serde_json::to_string(&events.next().await?)?);
             }
         }
         Command::Agents {

@@ -106,8 +106,7 @@ pub(crate) fn report(harness: &str, event: &str) -> Result<()> {
             tokio::time::timeout(Duration::from_secs(1), async {
                 // A hook runs on every tool call, so its report is the only
                 // request; a repeat after a dropped connection changes nothing.
-                tower_client::Client::connect_calling(&paths, caller, true, "agent.hook", &report)
-                    .await
+                tower_client::call_once(&paths, caller, true, "agent.hook", &report).await
             })
             .await??;
             Ok(())

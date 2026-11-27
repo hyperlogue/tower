@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tower_client::{Client, Error};
+use tower_client::{Connection, Error, Handle};
 use tower_pal::Paths;
 use tower_protocol::CallerContext;
 
@@ -12,11 +12,10 @@ pub(crate) async fn run(
     harness: &str,
     cwd: &str,
 ) -> super::Result<()> {
-    let mut writer = Client::connect(paths, context.clone(), autostart).await?;
-    let mut reader = Client::connect(paths, context.clone(), false).await?;
-    let mut closer = Client::connect(paths, context, false).await?;
+    let connection = Connection::connect(paths, context, autostart).await?;
+    let handle = connection.handle();
     let identity = serde_json::to_value(
-        writer
+        handle
             .call(
                 "acp.connect",
                 &json!({"harness":harness,"cwd":std::fs::canonicalize(cwd)?}),
@@ -24,14 +23,14 @@ pub(crate) async fn run(
             .await?,
     )?;
     let result = tokio::select! {
-        result = send_input(&mut writer, &identity) => result,
-        result = receive_output(&mut reader, &identity) => result,
+        result = send_input(&handle, &identity) => result,
+        result = receive_output(&handle, &identity) => result,
     };
-    let _ = closer.call("acp.close", &identity).await;
+    let _ = handle.call("acp.close", &identity).await;
     result
 }
 
-async fn send_input(writer: &mut Client, identity: &Value) -> super::Result<()> {
+async fn send_input(writer: &Handle, identity: &Value) -> super::Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut sequence = 0u64;
     loop {
@@ -63,7 +62,7 @@ async fn send_input(writer: &mut Client, identity: &Value) -> super::Result<()> 
     }
 }
 
-async fn receive_output(reader: &mut Client, identity: &Value) -> super::Result<()> {
+async fn receive_output(reader: &Handle, identity: &Value) -> super::Result<()> {
     let mut stdout = tokio::io::stdout();
     loop {
         let polled = serde_json::to_value(reader.call("acp.poll", identity).await?)?;

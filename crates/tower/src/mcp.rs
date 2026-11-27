@@ -1,6 +1,7 @@
-use crate::{Client, Result};
+use crate::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tower_client::Connection;
 use tower_pal::Paths;
 use tower_protocol::CallerContext;
 
@@ -62,7 +63,8 @@ async fn invoke(
         ),
         _ => return Err("unknown tool".into()),
     };
-    let mut client = Client::connect(paths, context, autostart).await?;
+    let connection = Connection::connect(paths, context, autostart).await?;
+    let client = connection.handle();
     let mut result = serde_json::to_value(client.call(method, &params).await?)?;
     if name == "list_agents" {
         let who = serde_json::to_value(client.call("identity.whoami", &json!({})).await?)?;

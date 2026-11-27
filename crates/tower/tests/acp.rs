@@ -335,13 +335,14 @@ async fn socket_disconnect_closes_an_uninitialized_connection_after_policy_chang
     let f = Fixture::new();
     f.rpc("daemon.info", json!({}));
     let paths = tower_pal::Paths::rooted(f.root.path().join("state/tower")).unwrap();
-    let mut owner = tower_client::Client::connect(&paths, Default::default(), false)
+    let owner = tower_client::Connection::connect(&paths, Default::default(), false)
         .await
         .unwrap();
     let params = json!({"harness":"fixture","cwd":f.root.path()});
-    let opened = serde_json::to_value(owner.call("acp.connect", &params).await.unwrap()).unwrap();
+    let opened =
+        serde_json::to_value(owner.handle().call("acp.connect", &params).await.unwrap()).unwrap();
     let id = opened["tower_session_id"].as_str().unwrap();
-    assert!(owner.call("acp.connect", &params).await.is_err());
+    assert!(owner.handle().call("acp.connect", &params).await.is_err());
     f.rpc("rules.replace", json!({"rules":[{"id":"deny","kind":"session","from":"*","to":"*","action":"deny","created_by":"fixture","created_at":1}]}));
     drop(owner);
     f.status(id, "exited").await;

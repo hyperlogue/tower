@@ -1,13 +1,13 @@
 use crate::Result;
 use std::{path::PathBuf, time::Duration};
-use tower_client::Client;
+use tower_client::Handle;
 use tower_protocol::{AttachInfo, ClipboardClient, ClipboardTicket, IdParams};
 
-pub(crate) async fn run(client: &mut Client, id: &str) -> Result<()> {
+pub(crate) async fn run(client: &Handle, id: &str) -> Result<()> {
     with_clipboard(client, id, None, false).await
 }
 pub(crate) async fn with_clipboard(
-    client: &mut Client,
+    client: &Handle,
     id: &str,
     file: Option<PathBuf>,
     stdin: bool,

@@ -1571,19 +1571,25 @@ fn daemon_status_names_its_socket_for_a_client_that_connects_there() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut client = tower_client::Client::connect_at(&socket, Default::default())
+            let client = tower_client::Connection::connect_at(&socket, Default::default())
                 .await
                 .unwrap();
             let info: tower_protocol::DaemonInfo = serde_json::from_value(
-                serde_json::to_value(client.call("daemon.info", &json!({})).await.unwrap())
-                    .unwrap(),
+                serde_json::to_value(
+                    client
+                        .handle()
+                        .call("daemon.info", &json!({}))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap();
             assert_eq!(Some(info.pid.into()), status["pid"].as_u64());
             let missing = f.root.path().join("absent.sock");
             assert!(matches!(
-                tower_client::Client::connect_at(&missing, Default::default()).await,
-                Err(tower_client::Error::Io(_))
+                tower_client::Connection::connect_at(&missing, Default::default()).await,
+                Err(tower_client::Error::NotSent(_))
             ));
         });
     assert!(
