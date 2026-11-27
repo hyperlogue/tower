@@ -660,13 +660,22 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         .await?,
                 )?;
             } else {
-                let params = serde_json::json!({"url":url,"pairing_code":pairing_code,"node_label":name,"read_only":read_only});
+                let params = serde_json::json!({
+                    "url": url,
+                    "pairing_code": pairing_code,
+                    "node_label": name,
+                    "read_only": read_only,
+                });
                 let result = serde_json::to_value(
                     client.call("allgather.enrollment.begin", &params).await?,
                 )?;
                 print_json(&result)?;
                 if result["state"] != "complete" {
-                    return Err("Pairing is saved but Allgather has not confirmed it; rerun the same login to retry".into());
+                    return Err(
+                        "Pairing is saved but Allgather has not confirmed it; rerun the same login \
+                         to retry"
+                            .into(),
+                    );
                 }
             }
         }

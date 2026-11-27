@@ -104,7 +104,11 @@ pub(crate) async fn checkout(client: &Handle, command: CheckoutCommand) -> Resul
             create,
         } => (
             "checkout.register",
-            json!({"directory":directory,"repository_id":repository,"create":create.map(|c|serde_json::from_str::<Value>(&c)).transpose()?}),
+            json!({
+                "directory": directory,
+                "repository_id": repository,
+                "create": create.map(|c| serde_json::from_str::<Value>(&c)).transpose()?,
+            }),
         ),
         CheckoutCommand::Bind { id, repository } => (
             "checkout.bind",
@@ -128,7 +132,12 @@ pub(crate) async fn vcs(client: &Handle, command: VcsCommand) -> Result<()> {
             auth,
         } => (
             "vcs.prepare",
-            json!({"checkout_id":checkout,"operation":operation,"options":serde_json::from_str::<Value>(&options)?,"auth":authentication(client, auth).await?}),
+            json!({
+                "checkout_id": checkout,
+                "operation": operation,
+                "options": serde_json::from_str::<Value>(&options)?,
+                "auth": authentication(client, auth).await?,
+            }),
         ),
         VcsCommand::Execute { plan, auth } => {
             let op = serde_json::to_value(

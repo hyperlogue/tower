@@ -78,7 +78,22 @@ pub(crate) fn report(harness: &str, event: &str) -> Result<()> {
         EventKind::Compacted => Some("compacted"),
         _ => None,
     };
-    let mut report = json!({"harness":h.id(),"native_session_id":native,"cwd":cwd,"display_name":parsed.title,"kind":parsed.kind,"status":status,"detail":{"last_tool":parsed.tool,"model":parsed.model,"effort":parsed.effort,"phase":phase,"context_tokens":parsed.context_tokens},"delivery":endpoint});
+    let mut report = json!({
+        "harness": h.id(),
+        "native_session_id": native,
+        "cwd": cwd,
+        "display_name": parsed.title,
+        "kind": parsed.kind,
+        "status": status,
+        "detail": {
+            "last_tool": parsed.tool,
+            "model": parsed.model,
+            "effort": parsed.effort,
+            "phase": phase,
+            "context_tokens": parsed.context_tokens,
+        },
+        "delivery": endpoint,
+    });
     let detail = report["detail"].as_object_mut().unwrap();
     if let Some(prompt) = &parsed.prompt {
         detail.insert("last_prompt".into(), json!(prompt));
