@@ -1130,6 +1130,7 @@ impl Service {
                     ));
                 }
                 let mut capabilities = vec![
+                    "requests.concurrent.v1".into(),
                     "registry.v1".into(),
                     "messages.v1".into(),
                     "approvals.v1".into(),

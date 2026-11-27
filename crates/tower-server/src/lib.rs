@@ -222,6 +222,41 @@ async fn credential_deadline(
     }))
 }
 
+/// These methods inspect or change state owned by this socket, or end the daemon.
+fn inline_request(method: &str) -> bool {
+    matches!(
+        method,
+        "hello" | "subscribe" | "unsubscribe" | "acp.connect" | "daemon.shutdown"
+    ) || clipboard::Connection::handles(method)
+}
+
+async fn reply(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    id: Option<RequestId>,
+    result: std::result::Result<tower_protocol::Value, RpcError>,
+) -> Result<()> {
+    if let Some(id) = id {
+        let body = match result {
+            Ok(result) => ResponseBody::Success { result },
+            Err(error) => ResponseBody::Failure { error },
+        };
+        wire::write_frame(
+            write,
+            &Response {
+                jsonrpc: "2.0".into(),
+                id,
+                body,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// In-flight requests may execute and reply in any order. Callers that need
+/// ordering wait for each identified reply before sending the next request.
+/// Subscribe replies precede events after their cursor. A stalled write or
+/// lagged broadcast receiver ends the connection.
 async fn serve_connection(
     stream: tower_pal::IpcStream,
     peer: tower_pal::Peer,
@@ -261,6 +296,7 @@ async fn serve_connection(
         }
     }
     let _reader = ReaderGuard(reader);
+    let mut inflight = JoinSet::new();
     let mut acp = None;
     let mut clipboard = clipboard::Connection::new(service.clipboard());
     let mut events = service.events();
@@ -274,6 +310,11 @@ async fn serve_connection(
     let mut expiry: Option<tokio::time::Instant> = None;
     loop {
         let line = tokio::select! {
+            Some(done) = inflight.join_next(), if !inflight.is_empty() => {
+                let (id, result) = done.map_err(|e| Error::Other(format!("request task failed: {e}")))?;
+                reply(&mut write, id, result).await?;
+                continue;
+            }
             line=incoming.recv()=>match line {Some(Ok(Some(line)))=>line,Some(Err(e))=>return Err(e.into()),_=>return Ok(())},
             event=clipboard.next()=>{
                 clipboard.check(&service,peer).await?;
@@ -334,6 +375,24 @@ async fn serve_connection(
                 continue;
             }
         };
+        if !inline_request(&request.method) {
+            if inflight.len() >= tower_protocol::MAX_INFLIGHT {
+                reply(
+                    &mut write,
+                    request.id,
+                    Err(RpcError::application(
+                        "rate_limited",
+                        "Too many requests in flight on this connection",
+                    )),
+                )
+                .await?;
+                continue;
+            }
+            let service = service.clone();
+            inflight
+                .spawn(async move { (request.id.clone(), service.request(request, peer).await) });
+            continue;
+        }
         let stop = request.method == "daemon.shutdown";
         let subscribing = request.method == "subscribe";
         let unsubscribing = request.method == "unsubscribe";
@@ -409,21 +468,7 @@ async fn serve_connection(
         )
         .await?;
         let stopped = stop && result.is_ok();
-        if let Some(id) = id {
-            let body = match result {
-                Ok(result) => ResponseBody::Success { result },
-                Err(error) => ResponseBody::Failure { error },
-            };
-            wire::write_frame(
-                &mut write,
-                &Response {
-                    jsonrpc: "2.0".into(),
-                    id,
-                    body,
-                },
-            )
-            .await?;
-        }
+        reply(&mut write, id, result).await?;
         if stopped {
             shutdown.notify_one();
             return Ok(());

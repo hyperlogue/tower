@@ -716,3 +716,5 @@ fn metadata_mutations_require_user_authority_and_attention_ack_has_no_revision()
     assert_eq!(cleared["needs_attention"], false);
     assert_eq!(cleared["tags"], serde_json::json!(["pinned"]));
 }
+
+mod connection;

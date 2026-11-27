@@ -28,6 +28,7 @@ pub use terminal::{AttachInfo, SnapshotResult};
 pub use value::{Number, Value};
 
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
+pub const MAX_INFLIGHT: usize = 32;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_ACP_ENVELOPE_BYTES: usize = 2 * MAX_FRAME_BYTES + 4096;
 pub fn frame_limit(method: &str) -> usize {

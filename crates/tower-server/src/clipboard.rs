@@ -48,16 +48,19 @@ impl Connection {
             std::future::pending().await
         }
     }
+    pub(crate) fn handles(method: &str) -> bool {
+        matches!(
+            method,
+            "clipboard.offer" | "clipboard.chunk" | "clipboard.revoke" | "clipboard.attach"
+        )
+    }
     pub(crate) async fn request(
         &mut self,
         request: &Request,
         peer: tower_pal::Peer,
         service: &ServiceWorker,
     ) -> Option<Result<Value, RpcError>> {
-        if !matches!(
-            request.method.as_str(),
-            "clipboard.offer" | "clipboard.chunk" | "clipboard.revoke" | "clipboard.attach"
-        ) {
+        if !Self::handles(&request.method) {
             return None;
         }
         Some(
