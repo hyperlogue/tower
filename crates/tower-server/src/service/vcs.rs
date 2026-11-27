@@ -323,8 +323,8 @@ impl Service {
         epoch: u64,
     ) -> std::result::Result<(), RpcError> {
         self.remote_actor(epoch)?;
-        let origin = crate::allgather::enrollment::origin(url)
-            .map_err(|_| invalid("Invalid catalog pairing origin"))?;
+        let origin =
+            tower_allgather::origin(url).map_err(|_| invalid("Invalid catalog pairing origin"))?;
         self.store
             .catalog_pairing(&format!("{origin}\n{node}"))
             .map_err(storage)?;

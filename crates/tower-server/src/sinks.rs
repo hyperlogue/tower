@@ -48,7 +48,7 @@ pub(super) fn start(
             return Err(Error::Other("Invalid event sink".into()));
         }
         if sink.kind == "webhook" {
-            crate::allgather::safe_url(&sink.target, false)?;
+            tower_allgather::safe_url(&sink.target, false)?;
         }
         let mut events = worker.events();
         let client = client.clone();

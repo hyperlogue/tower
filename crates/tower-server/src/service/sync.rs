@@ -98,7 +98,7 @@ impl Service {
             let bound = tower_pal::read_private(&self.paths.state.join("allgather-server"))
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|url| crate::allgather::enrollment::origin(&url).ok());
+                .and_then(|url| tower_allgather::origin(&url).ok());
             let host = self.store.host().map_err(storage)?;
             if bound.as_deref() == Some(&consent.origin) && host.node_name == consent.machine_id {
                 return Ok(consent

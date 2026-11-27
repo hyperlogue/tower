@@ -1,6 +1,6 @@
 //! Local daemon and client. OS-specific operations are delegated to tower-pal.
 
-pub mod allgather;
+mod allgather;
 mod clipboard;
 mod discovery;
 mod http;

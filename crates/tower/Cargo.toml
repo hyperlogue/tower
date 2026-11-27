@@ -25,6 +25,7 @@ path = "src/terminal_pool.rs"
 workspace = true
 
 [dependencies]
+tower-allgather.workspace = true
 tower-clipboard.workspace = true
 tower-runtime.workspace = true
 tower-sessions.workspace = true

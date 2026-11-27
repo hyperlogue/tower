@@ -4,12 +4,13 @@ mod execution;
 mod status;
 use crate::{Error, Result, worker::ServiceWorker};
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
+use tower_allgather::Config;
 use tower_protocol::{AllgatherHelloAck, PolicyPush, Request, Response, ResponseBody, Secret};
 
 #[derive(Clone, Copy)]
@@ -27,104 +28,6 @@ impl ExecutionProtocols {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(default)]
-pub(crate) struct Config {
-    pub managed: bool,
-    pub url: String,
-    pub policy_id: String,
-    pub scopes: Option<Vec<String>>,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            managed: true,
-            url: String::new(),
-            policy_id: "tower".into(),
-            scopes: None,
-        }
-    }
-}
-pub(crate) fn safe_url(input: &str, websocket: bool) -> Result<()> {
-    let url =
-        reqwest::Url::parse(input).map_err(|_| Error::Other("Invalid Allgather URL".into()))?;
-    let secure = url.scheme() == if websocket { "wss" } else { "https" };
-    let local = matches!(
-        url.host_str(),
-        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-    );
-    if input.len() > 4096
-        || url.username() != ""
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || !(secure || (local && url.scheme() == if websocket { "ws" } else { "http" }))
-    {
-        return Err(Error::Other(
-            "Allgather requires TLS except for loopback test endpoints".into(),
-        ));
-    }
-    Ok(())
-}
-impl Config {
-    pub(crate) fn load(paths: &tower_pal::Paths) -> Result<Self> {
-        #[derive(Default, Deserialize)]
-        #[serde(default)]
-        struct Root {
-            allgather: Config,
-        }
-        let text = tower_pal::read_config(&paths.config_home.join("tower/config.toml"))?;
-        let root: Root = text
-            .map(|s| toml::from_str(&s))
-            .transpose()
-            .map_err(|_| Error::Other("Invalid Allgather configuration".into()))?
-            .unwrap_or_default();
-        Ok(root.allgather)
-    }
-    pub(crate) fn permits_scope(&self, scope: &str) -> bool {
-        if scope == "terminal:control" {
-            return self
-                .scopes
-                .as_ref()
-                .is_some_and(|scopes| scopes.iter().any(|s| s == scope));
-        }
-        self.scopes.as_ref().is_none_or(|configured| {
-            configured
-                .iter()
-                .any(|s| s == scope || (scope != "acp:control" && s == "admin"))
-        })
-    }
-
-    pub(crate) fn enrollment_scopes(&self, read_only: bool) -> Vec<String> {
-        ["read", "send", "acp:control", "terminal:control"]
-            .into_iter()
-            .filter(|scope| (!read_only || *scope == "read") && self.permits_scope(scope))
-            .map(str::to_owned)
-            .collect()
-    }
-    pub(crate) fn validate(&self) -> Result<()> {
-        safe_url(&self.url, true)?;
-        if self.policy_id.is_empty()
-            || self.policy_id.len() > 128
-            || self.scopes.iter().flatten().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "read"
-                        | "send"
-                        | "subscribe"
-                        | "approve"
-                        | "admin"
-                        | "acp:control"
-                        | "terminal:control"
-                )
-            })
-        {
-            return Err(Error::Other(
-                "Invalid Allgather policy namespace or scopes".into(),
-            ));
-        }
-        Ok(())
-    }
-}
 fn http_client() -> Result<reqwest::Client> {
     crate::http_io::client_builder()
         .timeout(Duration::from_secs(15))
@@ -149,23 +52,6 @@ async fn json_response(response: reqwest::Response) -> Result<Value> {
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| Error::Other("Invalid authorization response".into()))
-}
-pub fn configured_url(paths: &tower_pal::Paths) -> Result<String> {
-    Ok(enrollment::socket_url(&enrollment::configured_origin(
-        paths, None,
-    )?))
-}
-pub fn enrollment_url(input: &str) -> Result<String> {
-    Ok(enrollment::socket_url(&enrollment::origin(input)?))
-}
-pub fn validate_pairing_code(input: &str) -> Result<()> {
-    if enrollment::valid_pairing_secret(input) {
-        Ok(())
-    } else {
-        Err(Error::Other(
-            "Pairing code must be an unpadded base64url encoding of 32 bytes".into(),
-        ))
-    }
 }
 pub(super) fn start(
     paths: tower_pal::Paths,

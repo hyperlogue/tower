@@ -56,9 +56,7 @@ fn pairing_request_is_private_durable_and_immutable_across_processes_and_restart
         human(),
     );
     let plan = begin(s.enrollment_plan(&start, peer(100)).unwrap());
-    assert!(crate::allgather::enrollment::valid_pairing_secret(
-        &plan.request_id
-    ));
+    assert!(tower_allgather::valid_pairing_secret(&plan.request_id));
     let path = s.paths.state.join("allgather-pairing.json");
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

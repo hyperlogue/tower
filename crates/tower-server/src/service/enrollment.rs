@@ -75,16 +75,16 @@ impl Service {
             read_only: bool,
         }
         let p: Input = params(&request.params)?;
-        if !enrollment::valid_pairing_secret(&p.pairing_code.0) {
+        if !tower_allgather::valid_pairing_secret(&p.pairing_code.0) {
             return Err(invalid(
                 "Pairing code must be an unpadded base64url encoding of 32 bytes",
             ));
         }
         let actor = self.enrollment_actor(request, peer)?;
-        let origin = enrollment::configured_origin(&self.paths, p.url.as_deref())
+        let origin = tower_allgather::configured_origin(&self.paths, p.url.as_deref())
             .map_err(|_| invalid("Supply the private Allgather HTTP(S) origin"))?;
         let _mutation = self.mutation.lock().map_err(enrollment_storage)?;
-        self.check_enrollment_origin(&enrollment::socket_url(&origin))?;
+        self.check_enrollment_origin(&tower_allgather::socket_url(&origin))?;
         if p.node_label.as_ref().is_some_and(|s| {
             s.is_empty() || s.chars().count() > 160 || s.chars().any(char::is_control)
         }) {
@@ -163,7 +163,7 @@ impl Service {
         response: Enrollment,
     ) -> std::result::Result<(Value, Option<Confirmation>), RpcError> {
         let _mutation = self.mutation.lock().map_err(enrollment_storage)?;
-        let url = enrollment::socket_url(&plan.origin);
+        let url = tower_allgather::socket_url(&plan.origin);
         self.check_enrollment_origin(&url)?;
         let mut all = self
             .pending_enrollments
@@ -293,7 +293,7 @@ impl Service {
             .and_then(|v| serde_json::from_slice::<Consent>(&v).ok());
         key.is_some_and(|key| enrollment::key_hash(&Secret(key)) == c.access_key_hash)
             && tower_pal::read_private(&self.paths.state.join("allgather-server"))
-                .is_ok_and(|v| v == enrollment::socket_url(&c.origin).as_bytes())
+                .is_ok_and(|v| v == tower_allgather::socket_url(&c.origin).as_bytes())
             && consent.is_some_and(|consent| {
                 consent.origin == c.origin
                     && consent.machine_id == c.machine_id

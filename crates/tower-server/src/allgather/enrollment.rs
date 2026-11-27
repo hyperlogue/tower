@@ -1,9 +1,10 @@
-use super::{Config, Error, Result, http_client, json_response, safe_url};
+use super::{Error, Result, http_client, json_response};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use tower_allgather::valid_pairing_secret;
 use tower_protocol::Secret;
 
 pub(crate) const ATTEMPT_LIFETIME_MS: u64 = 600_000;
@@ -60,12 +61,6 @@ impl Pending {
         self.plan.pairing_code.0.clear();
         self.confirmation = None;
     }
-}
-pub(crate) fn valid_pairing_secret(value: &str) -> bool {
-    value.len() == 43
-        && URL_SAFE_NO_PAD
-            .decode(value)
-            .is_ok_and(|bytes| bytes.len() == 32 && URL_SAFE_NO_PAD.encode(bytes) == value)
 }
 pub(crate) fn request_id() -> Result<String> {
     let mut bytes = [0; 32];
@@ -130,34 +125,6 @@ pub(crate) struct Confirmation {
     pub machine_id: String,
     pub access_key_hash: String,
     pub expires_at_ms: u64,
-}
-pub(crate) fn origin(input: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse(input)
-        .map_err(|_| Error::Other("Use an absolute Allgather HTTP(S) URL".into()))?;
-    match url.scheme() {
-        "wss" => {
-            let _ = url.set_scheme("https");
-        }
-        "ws" => {
-            let _ = url.set_scheme("http");
-        }
-        _ => {}
-    }
-    if !matches!(url.path(), "/" | "/tower") || url.query().is_some() || url.fragment().is_some() {
-        return Err(Error::Other(
-            "Use the Allgather origin or its /tower endpoint without a query or fragment".into(),
-        ));
-    }
-    safe_url(url.as_str(), false)?;
-    Ok(url.origin().ascii_serialization())
-}
-pub(crate) fn socket_url(origin: &str) -> String {
-    format!(
-        "{}/tower",
-        origin
-            .replacen("https:", "wss:", 1)
-            .replacen("http:", "ws:", 1)
-    )
 }
 fn identifier(s: &str) -> bool {
     !s.is_empty()
@@ -264,19 +231,4 @@ pub(crate) fn key_hash(key: &Secret) -> String {
 }
 fn enrollment_error(code: &str, message: &str) -> Error {
     tower_protocol::RpcError::application(code, message).into()
-}
-pub(crate) fn configured_origin(
-    paths: &tower_pal::Paths,
-    supplied: Option<&str>,
-) -> Result<String> {
-    if let Some(url) = supplied {
-        return origin(url);
-    }
-    if let Ok(bytes) = tower_pal::read_private(&paths.state.join("allgather-server")) {
-        return origin(
-            std::str::from_utf8(&bytes)
-                .map_err(|_| Error::Other("Invalid enrollment binding".into()))?,
-        );
-    }
-    origin(&Config::load(paths)?.url)
 }

@@ -1863,6 +1863,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower-agents",
+ "tower-allgather",
  "tower-client",
  "tower-clipboard",
  "tower-launcher",
@@ -1909,6 +1910,17 @@ dependencies = [
  "tower-pal",
  "tower-protocol",
  "tower-sessions",
+]
+
+[[package]]
+name = "tower-allgather"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "toml",
+ "tower-pal",
+ "url",
 ]
 
 [[package]]
@@ -2077,6 +2089,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "tower-allgather",
  "tower-clipboard",
  "tower-pal",
  "tower-protocol",

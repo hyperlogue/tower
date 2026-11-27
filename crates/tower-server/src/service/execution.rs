@@ -60,8 +60,8 @@ impl Service {
                 .map_err(|_| app("unauthorized", "Enrollment is unavailable"))?,
         )
         .map_err(|_| app("unauthorized", "Invalid enrollment"))?;
-        let origin = crate::allgather::enrollment::origin(&url)
-            .map_err(|_| app("unauthorized", "Invalid enrollment"))?;
+        let origin =
+            tower_allgather::origin(&url).map_err(|_| app("unauthorized", "Invalid enrollment"))?;
         serde_json::to_string(&(origin, self.store.host().map_err(storage)?.node_name))
             .map_err(|_| app("internal_error", "Cannot encode enrollment identity"))
     }

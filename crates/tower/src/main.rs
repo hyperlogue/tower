@@ -604,7 +604,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         ..
     } = &cli.command
     {
-        tower_server::allgather::validate_pairing_code(code)?;
+        tower_allgather::validate_pairing_code(code)?;
     }
     if matches!(cli.command, Command::Mcp { command: None }) {
         return mcp::serve(paths, context()?, !cli.no_start).await;
@@ -651,8 +651,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 .await??;
                 let key = Secret(String::from_utf8(bytes)?.trim_end().into());
                 let url = match url {
-                    Some(url) => tower_server::allgather::enrollment_url(&url)?,
-                    None => tower_server::allgather::configured_url(&paths)?,
+                    Some(url) => tower_allgather::enrollment_url(&url)?,
+                    None => tower_allgather::configured_url(&paths)?,
                 };
                 print_json(
                     &client
@@ -1348,7 +1348,7 @@ mod tests {
         else {
             panic!()
         };
-        assert!(tower_server::allgather::validate_pairing_code(&code).is_err());
+        assert!(tower_allgather::validate_pairing_code(&code).is_err());
     }
     #[test]
     fn malformed_identity_environment_never_disappears_into_human_context() {
