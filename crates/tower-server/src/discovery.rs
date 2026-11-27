@@ -749,12 +749,15 @@ fn opencode_rows(database: &Path, since: i64) -> rusqlite::Result<Vec<OpencodeRo
     )?;
     db.busy_timeout(Duration::from_secs(1))?;
     let tracked: bool = db.query_row(
-        "SELECT count(*) = 2 FROM pragma_table_info('session_v2') WHERE name IN ('time_busy', 'time_idle')",
+        "SELECT count(*) = 2 FROM pragma_table_info('session_v2') \
+         WHERE name IN ('time_busy', 'time_idle')",
         [],
         |r| r.get(0),
     )?;
     let query = if tracked {
-        "SELECT id, directory, title, max(max(time_updated, coalesce(time_busy, 0), coalesce(time_idle, 0))) AS changed, time_busy, time_idle
+        "SELECT id, directory, title, \
+         max(max(time_updated, coalesce(time_busy, 0), coalesce(time_idle, 0))) AS changed, \
+         time_busy, time_idle
          FROM session_v2
          WHERE parent_id IS NULL AND time_archived IS NULL
            AND max(time_updated, coalesce(time_busy, 0), coalesce(time_idle, 0)) > ?1
