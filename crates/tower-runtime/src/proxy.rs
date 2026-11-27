@@ -252,7 +252,9 @@ pub(crate) fn spawn(
         let result: Result<()> = async {
             tokio::select! {
                 biased;
-                _ = stopped.changed() => return Err(error("acp_closed", "ACP connection closed before launch")),
+                _ = stopped.changed() => {
+                    return Err(error("acp_closed", "ACP connection closed before launch"));
+                }
                 result = ctx.authority.check(&b, &command) => result?,
             }
             if *stopped.borrow() {
@@ -269,7 +271,10 @@ pub(crate) fn spawn(
             ] {
                 env.remove(key);
             }
-            let token_path = ctx.paths.token_path(&b.tower_session_id).map_err(internal)?;
+            let token_path = ctx
+                .paths
+                .token_path(&b.tower_session_id)
+                .map_err(internal)?;
             let token = tower_pal::read_private(&token_path).map_err(internal)?;
             env.insert("TOWER_AGENT_ID".into(), b.tower_session_id.clone());
             env.insert(
@@ -283,7 +288,9 @@ pub(crate) fn spawn(
             let mut child = tower_pal::spawn_protocol(&argv, &env, std::path::Path::new(&b.cwd))
                 .map_err(internal)?;
             launched = true;
-            let pid = child.id().ok_or_else(|| error("acp_closed", "ACP process has no identity"))?;
+            let pid = child
+                .id()
+                .ok_or_else(|| error("acp_closed", "ACP process has no identity"))?;
             let identity = tower_pal::process_identity(pid).map_err(internal)?;
             struct Group(tower_pal::ProcessIdentity);
             impl Drop for Group {
@@ -311,11 +318,17 @@ pub(crate) fn spawn(
                 None,
             )?;
             ctx.journal.acknowledge_receipt(
-                &b.namespace(), &command.command_id, receipt.receipt_revision,
+                &b.namespace(),
+                &command.command_id,
+                receipt.receipt_revision,
             )?;
-            let mut stdin = child.stdin.take()
+            let mut stdin = child
+                .stdin
+                .take()
                 .ok_or_else(|| error("acp_closed", "ACP stdin missing"))?;
-            let stdout = child.stdout.take()
+            let stdout = child
+                .stdout
+                .take()
                 .ok_or_else(|| error("acp_closed", "ACP stdout missing"))?;
             let mut stdout = BufReader::new(stdout);
             let observer = Mutex::new(Observer::default());
@@ -385,7 +398,8 @@ pub(crate) fn spawn(
                 },
             )?;
             outcome
-        }.await;
+        }
+        .await;
         if let Err(e) = result {
             let _ = ctx.journal.fence(
                 &b,
