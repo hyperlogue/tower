@@ -48,18 +48,9 @@ impl PtyProcess {
         }
         let slave = File::from(pair.slave);
         let mut command = Command::new(program);
-        for key in [
-            "TOWER_AGENT_ID",
-            "TOWER_AGENT_TOKEN",
-            "TOWER_BEARER_TOKEN",
-            "CLAUDE_CODE_SESSION_ID",
-            "CODEX_THREAD_ID",
-            "CODEX_SESSION_ID",
-        ] {
-            command.env_remove(key);
-        }
         command
             .args(&argv[1..])
+            .env_clear()
             .envs(env)
             .current_dir(cwd)
             .stdin(Stdio::from(slave.try_clone()?))
@@ -456,7 +447,10 @@ mod tests {
                 "pty::tests::local_terminal_keeps_stdio_blocking_and_delivers_input".into(),
                 "--nocapture".into(),
             ],
-            &BTreeMap::from([(CHILD.into(), "1".into())]),
+            &crate::environment()
+                .into_iter()
+                .chain([(CHILD.into(), "1".into())])
+                .collect(),
             &std::env::current_dir().unwrap(),
             24,
             80,

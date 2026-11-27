@@ -210,18 +210,33 @@ impl Actor {
         if self.info.state == "exited" {
             return Err(io::Error::other("session has exited"));
         }
-        let mut launch = self.launch.clone();
+        let launch = self.launch.clone();
         let term = launch
             .term
             .as_deref()
             .or(attached_term)
             .unwrap_or(&self.defaults.term);
-        launch.env.insert("TERM".into(), term.into());
-        launch.env.insert("COLORTERM".into(), "truecolor".into());
+        // A session runs in the pool's environment. The pool may itself have
+        // been started from inside an agent, whose identity must not carry
+        // over.
+        let mut env = tower_pal::environment();
+        for key in [
+            "TOWER_AGENT_ID",
+            "TOWER_AGENT_TOKEN",
+            "TOWER_BEARER_TOKEN",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+        ] {
+            env.remove(key);
+        }
+        env.extend(launch.env);
+        env.insert("TERM".into(), term.into());
+        env.insert("COLORTERM".into(), "truecolor".into());
         let pty = tokio::task::spawn_blocking(move || {
             PtyProcess::spawn(
                 &launch.argv,
-                &launch.env,
+                &env,
                 Path::new(&launch.cwd),
                 size.rows,
                 size.cols,
