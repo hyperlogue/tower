@@ -7,6 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A process the daemon should discover on its own. When the suite runs
+/// inside a Tower session, a child would otherwise inherit that session's
+/// identity and be skipped as managed.
+fn unmanaged(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_remove("TOWER_AGENT_ID");
+    command
+}
+
 struct Fixture {
     root: tempfile::TempDir,
 }
@@ -761,7 +770,7 @@ fn startup_scan_registers_running_harnesses_but_not_managed_ones() {
     let bin = standalone.join("opencode");
     std::fs::write(&bin, "#!/bin/sh\nread _\n").unwrap();
     tower_pal::make_executable(&bin).unwrap();
-    let mut running = Command::new(&bin)
+    let mut running = unmanaged(&bin)
         .current_dir(f.root.path())
         .stdin(Stdio::piped())
         .spawn()
@@ -1174,7 +1183,7 @@ fn unmanaged_claude_sessions_are_discovered_from_session_files() {
     f.call(&["ls"]);
     let sessions = f.root.path().join(".claude/sessions");
     std::fs::create_dir_all(&sessions).unwrap();
-    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut child = unmanaged("sleep").arg("30").spawn().unwrap();
     let pid = child.id();
     let start = tower_pal::process_identity(pid).unwrap().start_time;
     let native = "0e9d6f8e-1111-4222-8333-444455556666";
@@ -1239,7 +1248,7 @@ fn unmanaged_codex_rollouts_are_discovered_from_their_writer() {
     let bin = standalone.join("codex");
     std::fs::write(&bin, "#!/bin/sh\nexec 3>>\"$1\"\nread _\n").unwrap();
     tower_pal::make_executable(&bin).unwrap();
-    let mut child = Command::new(&bin)
+    let mut child = unmanaged(&bin)
         .arg(&rollout)
         .stdin(Stdio::piped())
         .spawn()
@@ -1282,7 +1291,7 @@ fn unmanaged_codex_rollouts_are_discovered_from_their_writer() {
     // A rollout started while the daemon runs is found from its first write.
     let native = "0e9d6f8e-3333-4222-8333-444455556666";
     let rollout = day.join(format!("rollout-2026-11-10T00-00-01-{native}.jsonl"));
-    let mut child = Command::new(&bin)
+    let mut child = unmanaged(&bin)
         .arg(&rollout)
         .stdin(Stdio::piped())
         .spawn()
@@ -1326,7 +1335,7 @@ fn unmanaged_sessions_of_other_harnesses_are_discovered_from_their_files() {
         let bin = standalone.join(name);
         std::fs::write(&bin, "#!/bin/sh\n[ -n \"$1\" ] && exec 3>>\"$1\"\nread _\n").unwrap();
         tower_pal::make_executable(&bin).unwrap();
-        let mut command = Command::new(&bin);
+        let mut command = unmanaged(&bin);
         command.current_dir(&work).stdin(Stdio::piped());
         if let Some(held) = held {
             std::fs::create_dir_all(held.parent().unwrap()).unwrap();
