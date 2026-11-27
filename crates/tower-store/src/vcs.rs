@@ -51,7 +51,19 @@ fn decode_operation(
     })
 }
 fn save(tx: &Transaction<'_>, c: &StoredCheckout) -> Result<()> {
-    tx.execute("INSERT INTO checkouts(id,identity,binding,record,association_manual) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET identity=excluded.identity,binding=excluded.binding,record=excluded.record,association_manual=excluded.association_manual",params![c.record.id,c.identity,serde_json::to_string(&c.binding)?,serde_json::to_string(&c.record)?,c.association_manual])?;
+    tx.execute(
+        "INSERT INTO checkouts(id,identity,binding,record,association_manual) \
+         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET \
+         identity=excluded.identity,binding=excluded.binding,record=excluded.record,\
+         association_manual=excluded.association_manual",
+        params![
+            c.record.id,
+            c.identity,
+            serde_json::to_string(&c.binding)?,
+            serde_json::to_string(&c.record)?,
+            c.association_manual
+        ],
+    )?;
     Ok(())
 }
 fn detach_catalog(tx: &Transaction<'_>, valid: Option<&BTreeSet<&str>>) -> Result<()> {
@@ -212,7 +224,12 @@ impl Store {
             return Ok(false);
         }
         detach_catalog(&tx, None)?;
-        tx.execute("INSERT INTO repository_catalog(singleton,pairing) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET pairing=excluded.pairing,revision=NULL,payload=NULL,delta_hash=NULL",[pairing])?;
+        tx.execute(
+            "INSERT INTO repository_catalog(singleton,pairing) VALUES(1,?1) ON \
+             CONFLICT(singleton) DO UPDATE SET \
+             pairing=excluded.pairing,revision=NULL,payload=NULL,delta_hash=NULL",
+            [pairing],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -348,7 +365,8 @@ impl Store {
         let tx = conn.transaction()?;
         let old = tx
             .query_row(
-                "SELECT identity,binding,record,association_manual FROM checkouts WHERE identity=?1",
+                "SELECT identity,binding,record,association_manual FROM checkouts WHERE \
+                 identity=?1",
                 [&c.identity],
                 checkout_row,
             )
@@ -531,7 +549,12 @@ impl Store {
         Ok(true)
     }
     pub fn complete_vcs_operation(&self, record: &VcsOperation) -> Result<()> {
-        self.lock()?.execute("UPDATE vcs_operations SET state=?2,record=?3,prepared=CASE WHEN ?2='unknown' THEN prepared ELSE 'null' END WHERE id=?1 AND (state='running' OR state='completed' AND ?2='completed')",params![record.plan_id,record.state,serde_json::to_string(record)?])?;
+        self.lock()?.execute(
+            "UPDATE vcs_operations SET state=?2,record=?3,prepared=CASE WHEN ?2='unknown' THEN \
+             prepared ELSE 'null' END WHERE id=?1 AND (state='running' OR state='completed' AND \
+             ?2='completed')",
+            params![record.plan_id, record.state, serde_json::to_string(record)?],
+        )?;
         Ok(())
     }
     fn vcs_operations(&self, query: &str) -> Result<Vec<StoredVcsOperation>> {
@@ -543,7 +566,10 @@ impl Store {
         rows.into_iter().map(decode_operation).collect()
     }
     pub fn reserved_vcs_operations(&self) -> Result<Vec<StoredVcsOperation>> {
-        self.vcs_operations("SELECT actor,prepared,record FROM vcs_operations WHERE state IN ('running','unknown') AND released=0")
+        self.vcs_operations(
+            "SELECT actor,prepared,record FROM vcs_operations WHERE state IN \
+             ('running','unknown') AND released=0",
+        )
     }
     pub fn release_vcs_operation(&self, id: &str) -> Result<VcsOperation> {
         let mut conn = self.lock()?;
@@ -583,8 +609,16 @@ impl Store {
     }
     pub fn expire_vcs_plans(&self, now: u64) -> Result<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM vcs_operations WHERE state='prepared' AND json_extract(record,'$.expires_at')<?1",[now.min(i64::MAX as u64) as i64])?;
-        conn.execute("DELETE FROM vcs_operations WHERE state IN ('completed','failed') AND json_extract(record,'$.created_at')<?1",[now.saturating_sub(30*86400000).min(i64::MAX as u64) as i64])?;
+        conn.execute(
+            "DELETE FROM vcs_operations WHERE state='prepared' AND \
+             json_extract(record,'$.expires_at')<?1",
+            [now.min(i64::MAX as u64) as i64],
+        )?;
+        conn.execute(
+            "DELETE FROM vcs_operations WHERE state IN ('completed','failed') AND \
+             json_extract(record,'$.created_at')<?1",
+            [now.saturating_sub(30 * 86400000).min(i64::MAX as u64) as i64],
+        )?;
         Ok(())
     }
 }

@@ -126,7 +126,11 @@ impl Store {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute("UPDATE host SET mode=?1, node_name=CASE WHEN ?1='standalone' THEN standalone_node ELSE COALESCE(?2,node_name) END WHERE singleton=1", params![mode, node])?;
+        tx.execute(
+            "UPDATE host SET mode=?1, node_name=CASE WHEN ?1='standalone' THEN standalone_node \
+             ELSE COALESCE(?2,node_name) END WHERE singleton=1",
+            params![mode, node],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -156,7 +160,12 @@ impl Store {
             }
         }
         write_rules(&tx, "allgather_rules", rules)?;
-        tx.execute("INSERT INTO policy_snapshot(singleton,revision,payload) VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,delta_hash=NULL", params![revision.to_string(), payload])?;
+        tx.execute(
+            "INSERT INTO policy_snapshot(singleton,revision,payload) VALUES(1,?1,?2) ON \
+             CONFLICT(singleton) DO UPDATE SET \
+             revision=excluded.revision,payload=excluded.payload,delta_hash=NULL",
+            params![revision.to_string(), payload],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -242,9 +251,11 @@ fn disable_delivery(caps: &mut tower_protocol::Capabilities, reason: &str) {
     caps.steer = false;
 }
 /// Selects sessions whose end is confirmed and final.
-const ENDED: &str = "ended_at IS NOT NULL AND recovery_pending=0 AND json_extract(public_json,'$.status') IN ('exited','lost')";
+const ENDED: &str = "ended_at IS NOT NULL AND recovery_pending=0 AND \
+     json_extract(public_json,'$.status') IN ('exited','lost')";
 /// How long an ended session is kept, with the owned retention as `?2`.
-const RETENTION: &str = "CASE WHEN json_extract(public_json,'$.ownership')='owned' THEN ?2 WHEN json_extract(public_json,'$.status')='lost' THEN 600000 ELSE 60000 END";
+const RETENTION: &str = "CASE WHEN json_extract(public_json,'$.ownership')='owned' THEN ?2 WHEN \
+     json_extract(public_json,'$.status')='lost' THEN 600000 ELSE 60000 END";
 /// Clamped so that adding two of them stays within SQLite's integers.
 fn millis(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX).min(i64::MAX / 4)
@@ -260,8 +271,8 @@ fn next_revision(tx: &Transaction<'_>) -> Result<u64> {
 fn stored_agent(conn: &Connection, id: &str) -> Result<StoredAgent> {
     let row = conn
         .query_row(
-            "SELECT public_json,token_hash,source_seq,ended_at,recovery_pending FROM agents \
-             WHERE id=?1",
+            "SELECT public_json,token_hash,source_seq,ended_at,recovery_pending FROM agents WHERE \
+             id=?1",
             [id],
             |r| {
                 Ok((
@@ -463,7 +474,18 @@ impl Store {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         record.revision = next_revision(&tx)?;
-        tx.execute("INSERT INTO agents(id,harness,ownership,public_json,token_hash,source_seq,recovery_pending,native_id) VALUES(?1,?2,'owned',?3,?4,'0',1,?5)", params![record.id, record.harness, serde_json::to_string(&record)?, hash,record.native_session_id])?;
+        tx.execute(
+            "INSERT INTO \
+             agents(id,harness,ownership,public_json,token_hash,source_seq,recovery_pending,\
+             native_id) VALUES(?1,?2,'owned',?3,?4,'0',1,?5)",
+            params![
+                record.id,
+                record.harness,
+                serde_json::to_string(&record)?,
+                hash,
+                record.native_session_id
+            ],
+        )?;
         tx.execute(
             "INSERT INTO managed_sessions(id,protocol,binding,launch) VALUES(?1,?2,?3,?4)",
             params![
@@ -507,7 +529,10 @@ impl Store {
     }
     pub fn managed_sessions(&self) -> Result<Vec<ManagedSession>> {
         let conn = self.lock()?;
-        let mut query = conn.prepare_cached("SELECT m.id,m.protocol,m.binding,m.launch,m.auto_resume FROM managed_sessions m JOIN agents a ON a.id=m.id WHERE a.ended_at IS NULL")?;
+        let mut query = conn.prepare_cached(
+            "SELECT m.id,m.protocol,m.binding,m.launch,m.auto_resume FROM managed_sessions m JOIN \
+             agents a ON a.id=m.id WHERE a.ended_at IS NULL",
+        )?;
         let rows = query.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -632,7 +657,8 @@ impl Store {
             record.last_seen = now;
         }
         tx.execute(
-            "UPDATE agents SET pid=?2,pid_start=?3,ended_at=?4,recovery_pending=?5,native_id=?6 WHERE id=?1",
+            "UPDATE agents SET pid=?2,pid_start=?3,ended_at=?4,recovery_pending=?5,native_id=?6 \
+             WHERE id=?1",
             params![
                 id,
                 record.pid,
@@ -704,7 +730,11 @@ impl Store {
         stored.record.caps = tower_protocol::Capabilities::unavailable("starting");
         stored.record.updated_at = now;
         stored.record.revision = next_revision(&tx)?;
-        tx.execute("UPDATE agents SET pid=NULL,pid_start=NULL,ended_at=NULL,recovery_pending=1 WHERE id=?1",[&session.id])?;
+        tx.execute(
+            "UPDATE agents SET pid=NULL,pid_start=NULL,ended_at=NULL,recovery_pending=1 WHERE \
+             id=?1",
+            [&session.id],
+        )?;
         save_record(&tx, &stored.record)?;
         tx.commit()?;
         Ok(())
@@ -712,7 +742,11 @@ impl Store {
     pub fn initialize(&self, host_id: &str, node_name: &str) -> Result<Host> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO host(singleton,host_id,standalone_node,node_name,mode) VALUES(1,?1,?2,?2,'standalone')",params![host_id,node_name])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO host(singleton,host_id,standalone_node,node_name,mode) \
+             VALUES(1,?1,?2,?2,'standalone')",
+            params![host_id, node_name],
+        )?;
         let host = host_info(&tx)?;
         if host.host_id != host_id {
             return Err(Error::Conflict("host_id file and database disagree"));
@@ -725,7 +759,8 @@ impl Store {
     pub fn agents_by_process(&self, pid: u32, start: Option<u64>) -> Result<Vec<AgentRecord>> {
         let conn = self.lock()?;
         let mut query = conn.prepare_cached(
-            "SELECT public_json FROM agents WHERE pid=?1 AND (?2 IS NULL OR pid_start=?2) ORDER BY id",
+            "SELECT public_json FROM agents WHERE pid=?1 AND (?2 IS NULL OR pid_start=?2) ORDER \
+             BY id",
         )?;
         let rows = query
             .query_map(params![pid, start.map(|s| s.to_string())], |r| {
@@ -741,7 +776,8 @@ impl Store {
     pub fn agents_version(&self) -> Result<(u64, u64)> {
         let conn = self.lock()?;
         let (revision, count): (i64, i64) = conn.query_row(
-            "SELECT (SELECT value FROM counters WHERE name='registry'),(SELECT count(*) FROM agents)",
+            "SELECT (SELECT value FROM counters WHERE name='registry'),(SELECT count(*) FROM \
+             agents)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -807,7 +843,9 @@ impl Store {
             }
             existing.record.revision = next_revision(&tx)?;
             tx.execute(
-                "UPDATE agents SET native_id=?2,pid=?3,pid_start=?4,ended_at=NULL,stop_requested=0,observed_status=NULL WHERE id=?1",
+                "UPDATE agents SET \
+                 native_id=?2,pid=?3,pid_start=?4,ended_at=NULL,stop_requested=0,\
+                 observed_status=NULL WHERE id=?1",
                 params![
                     id,
                     existing.record.native_session_id,
@@ -824,7 +862,21 @@ impl Store {
             });
         }
         candidate.revision = next_revision(&tx)?;
-        tx.execute("INSERT INTO agents(id,harness,native_id,pid,pid_start,ownership,public_json,token_hash,source_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'0')",params![candidate.id,candidate.harness,candidate.native_session_id,candidate.pid,candidate.pid_start_time.map(|v|v.to_string()),candidate.ownership,serde_json::to_string(&candidate)?,hash])?;
+        tx.execute(
+            "INSERT INTO \
+             agents(id,harness,native_id,pid,pid_start,ownership,public_json,token_hash,\
+             source_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'0')",
+            params![
+                candidate.id,
+                candidate.harness,
+                candidate.native_session_id,
+                candidate.pid,
+                candidate.pid_start_time.map(|v| v.to_string()),
+                candidate.ownership,
+                serde_json::to_string(&candidate)?,
+                hash
+            ],
+        )?;
         tx.commit()?;
         Ok(Registration {
             agent: StoredAgent {
@@ -865,12 +917,11 @@ impl Store {
     pub fn agents(&self, filter: &AgentFilter) -> Result<Vec<AgentRecord>> {
         let conn = self.lock()?;
         let mut query = conn.prepare_cached(
-            "SELECT public_json FROM agents WHERE \
-             (?1 OR json_extract(public_json,'$.status') NOT IN ('exited','lost')) \
-             AND (?2 IS NULL OR json_extract(public_json,'$.harness')=?2) \
-             AND (?3 IS NULL OR json_extract(public_json,'$.status')=?3) \
-             AND (?4 IS NULL OR json_extract(public_json,'$.ownership')=?4) \
-             AND (?5 IS NULL OR json_extract(public_json,'$.protocol')=?5) ORDER BY id",
+            "SELECT public_json FROM agents WHERE (?1 OR json_extract(public_json,'$.status') NOT \
+             IN ('exited','lost')) AND (?2 IS NULL OR json_extract(public_json,'$.harness')=?2) \
+             AND (?3 IS NULL OR json_extract(public_json,'$.status')=?3) AND (?4 IS NULL OR \
+             json_extract(public_json,'$.ownership')=?4) AND (?5 IS NULL OR \
+             json_extract(public_json,'$.protocol')=?5) ORDER BY id",
         )?;
         let data = query
             .query_map(
@@ -901,9 +952,11 @@ impl Store {
     pub fn liveness(&self) -> Result<Vec<Liveness>> {
         let conn = self.lock()?;
         let mut query = conn.prepare_cached(
-            "SELECT id,json_extract(public_json,'$.ownership'),json_extract(public_json,'$.pid'),\
+            "SELECT \
+             id,json_extract(public_json,'$.ownership'),json_extract(public_json,'$.pid'),\
              json_extract(public_json,'$.pid_start_time'),json_extract(public_json,'$.last_seen') \
-             FROM agents WHERE json_extract(public_json,'$.status') NOT IN ('exited','lost') ORDER BY id",
+             FROM agents WHERE json_extract(public_json,'$.status') NOT IN ('exited','lost') \
+             ORDER BY id",
         )?;
         let rows = query
             .query_map([], |r| {
@@ -1175,7 +1228,10 @@ impl Store {
         )?;
         // A registration without a process to watch is lost once unseen.
         let unseen: Option<i64> = conn.query_row(
-            "SELECT MIN(json_extract(public_json,'$.last_seen')+180000) FROM agents WHERE ended_at IS NULL AND (json_extract(public_json,'$.pid') IS NULL OR json_extract(public_json,'$.pid_start_time') IS NULL) AND json_extract(public_json,'$.ownership')='registered'",
+            "SELECT MIN(json_extract(public_json,'$.last_seen')+180000) FROM agents WHERE \
+             ended_at IS NULL AND (json_extract(public_json,'$.pid') IS NULL OR \
+             json_extract(public_json,'$.pid_start_time') IS NULL) AND \
+             json_extract(public_json,'$.ownership')='registered'",
             [],
             |r| r.get(0),
         )?;
@@ -1188,10 +1244,19 @@ impl Store {
                 .and_then(|n| u64::try_from(n).ok()))
         };
         for at in [
-            min("SELECT MIN(json_extract(data,'$.expires_at')) FROM approvals WHERE json_extract(data,'$.state')='pending'")?,
-            min("SELECT MIN(json_extract(record,'$.expires_at')) FROM vcs_operations WHERE state='prepared'")?,
-            min("SELECT MIN(json_extract(record,'$.created_at')) FROM vcs_operations WHERE state IN ('completed','failed')")?
-                .map(|at| at.saturating_add(30 * 86_400_000)),
+            min(
+                "SELECT MIN(json_extract(data,'$.expires_at')) FROM approvals WHERE \
+                 json_extract(data,'$.state')='pending'",
+            )?,
+            min(
+                "SELECT MIN(json_extract(record,'$.expires_at')) FROM vcs_operations WHERE \
+                 state='prepared'",
+            )?,
+            min(
+                "SELECT MIN(json_extract(record,'$.created_at')) FROM vcs_operations WHERE state \
+                 IN ('completed','failed')",
+            )?
+            .map(|at| at.saturating_add(30 * 86_400_000)),
         ]
         .into_iter()
         .flatten()
@@ -1207,7 +1272,10 @@ impl Store {
         let cutoff = now.saturating_sub(retention_ms);
         let ids = {
             let conn = self.lock()?;
-            let mut query=conn.prepare_cached("SELECT a.id FROM agents a JOIN managed_sessions m ON a.id=m.id WHERE a.ended_at IS NOT NULL AND a.ended_at<=?1 AND a.recovery_pending=0")?;
+            let mut query = conn.prepare_cached(
+                "SELECT a.id FROM agents a JOIN managed_sessions m ON a.id=m.id WHERE a.ended_at \
+                 IS NOT NULL AND a.ended_at<=?1 AND a.recovery_pending=0",
+            )?;
             query
                 .query_map([i64::try_from(cutoff).map_err(|_| Error::Schema)?], |r| {
                     r.get::<_, String>(0)

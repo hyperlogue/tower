@@ -93,9 +93,15 @@ impl Database {
                             .query_map([], |row| row.get::<_, String>(1))?
                             .collect::<std::result::Result<Vec<_>, _>>()?
                             .join(",");
-                        tx.execute_batch(&format!("INSERT INTO main.{table} ({columns}) SELECT {columns} FROM previous.{table}"))?;
+                        tx.execute_batch(&format!(
+                            "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM \
+                             previous.{table}"
+                        ))?;
                     }
-                    tx.execute_batch("DELETE FROM main.runtime_counters; INSERT INTO main.runtime_counters SELECT * FROM previous.counters;")?;
+                    tx.execute_batch(
+                        "DELETE FROM main.runtime_counters; INSERT INTO main.runtime_counters \
+                         SELECT * FROM previous.counters;",
+                    )?;
                     if tx
                         .prepare_cached("PRAGMA main.foreign_key_check")?
                         .query([])?

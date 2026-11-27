@@ -108,7 +108,11 @@ impl Store {
         digest: &[u8],
     ) -> Result<Vec<StoredApproval>> {
         let conn = self.lock()?;
-        let mut query=conn.prepare_cached("SELECT data,body_hash,consumed FROM approvals WHERE body_hash=?1 AND json_extract(data,'$.from')=?2 AND json_extract(data,'$.to')=?3 ORDER BY created_at DESC")?;
+        let mut query = conn.prepare_cached(
+            "SELECT data,body_hash,consumed FROM approvals WHERE body_hash=?1 AND \
+             json_extract(data,'$.from')=?2 AND json_extract(data,'$.to')=?3 ORDER BY created_at \
+             DESC",
+        )?;
         let rows = query
             .query_map(params![digest, from, to], |r| {
                 Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
@@ -140,7 +144,17 @@ impl Store {
             write_rules(&tx, "local_rules", &rules)?;
         }
         let a = &approval.record;
-        tx.execute("INSERT INTO approvals(id,data,body_hash,consumed,created_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET data=excluded.data,consumed=excluded.consumed", params![a.id,serde_json::to_string(a)?,approval.body_hash,approval.consumed,i64::try_from(a.created_at).map_err(|_|Error::Schema)?])?;
+        tx.execute(
+            "INSERT INTO approvals(id,data,body_hash,consumed,created_at) VALUES(?1,?2,?3,?4,?5) \
+             ON CONFLICT(id) DO UPDATE SET data=excluded.data,consumed=excluded.consumed",
+            params![
+                a.id,
+                serde_json::to_string(a)?,
+                approval.body_hash,
+                approval.consumed,
+                i64::try_from(a.created_at).map_err(|_| Error::Schema)?
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -148,7 +162,10 @@ impl Store {
         let mut expired = Vec::new();
         let due: Vec<StoredApproval> = {
             let conn = self.lock()?;
-            let mut query=conn.prepare_cached("SELECT data,body_hash,consumed FROM approvals WHERE json_extract(data,'$.state')='pending' AND json_extract(data,'$.expires_at')<=?1")?;
+            let mut query = conn.prepare_cached(
+                "SELECT data,body_hash,consumed FROM approvals WHERE \
+                 json_extract(data,'$.state')='pending' AND json_extract(data,'$.expires_at')<=?1",
+            )?;
             let rows = query
                 .query_map([i64::try_from(now).map_err(|_| Error::Schema)?], |r| {
                     Ok((
@@ -195,7 +212,11 @@ pub(super) fn apply_delivery(
     endpoint: &DeliveryEndpoint,
     mut caps: Capabilities,
 ) -> Result<()> {
-    tx.execute("INSERT INTO delivery(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data", params![agent.id,serde_json::to_string(endpoint)?])?;
+    tx.execute(
+        "INSERT INTO delivery(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET \
+         data=excluded.data",
+        params![agent.id, serde_json::to_string(endpoint)?],
+    )?;
     if endpoint.app_server.is_some() {
         agent.shared_process = true;
     }
