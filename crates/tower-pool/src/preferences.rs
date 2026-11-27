@@ -1,7 +1,7 @@
 use std::{io, path::PathBuf};
 use tower_pool_proto::{Size, valid_term};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Profile {
     pub term: String,
     pub size: Size,
@@ -36,6 +36,10 @@ impl Preferences {
     }
     pub(crate) fn remember(&mut self, term: String, size: Size) -> io::Result<()> {
         let profile = Profile { term, size };
+        // Most attaches come from the same terminal as the one before.
+        if profile == self.profile {
+            return Ok(());
+        }
         tower_pal::write_private(&self.path, &serde_json::to_vec(&profile)?)?;
         self.profile = profile;
         Ok(())

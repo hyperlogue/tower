@@ -31,12 +31,22 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     tokio::pin!(signals);
     let result = loop {
         tokio::select! {
-         _=shutdown.notified()=>break Ok(()),r=&mut signals=>break r,
-         Some(_)=clients.join_next(),if !clients.is_empty()=>{},
-         accepted=listener.accept(),if clients.len()<128=>match accepted {
-          Ok((stream,_))=>{let sessions=Arc::clone(&sessions);let shutdown=Arc::clone(&shutdown);let preferences=Arc::clone(&preferences);let changes=Arc::clone(&changes);clients.spawn(async move {let _=connection(stream,sessions,shutdown,preferences,changes).await;});},
-          Err(e) if e.kind()==io::ErrorKind::PermissionDenied=>{},Err(e)=>break Err(e)
-         }
+            _ = shutdown.notified() => break Ok(()),
+            result = &mut signals => break result,
+            Some(_) = clients.join_next(), if !clients.is_empty() => {}
+            accepted = listener.accept(), if clients.len() < 128 => match accepted {
+                Ok((stream, _)) => {
+                    let sessions = Arc::clone(&sessions);
+                    let shutdown = Arc::clone(&shutdown);
+                    let preferences = Arc::clone(&preferences);
+                    let changes = Arc::clone(&changes);
+                    clients.spawn(async move {
+                        let _ = connection(stream, sessions, shutdown, preferences, changes).await;
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => break Err(e),
+            },
         }
     };
     clients.abort_all();
@@ -82,10 +92,24 @@ fn validate(launch: &mut Launch) -> io::Result<()> {
     }
     Ok(())
 }
-async fn reply(stream: &mut IpcStream, response: &Reply) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), wire::write(stream, response))
+/// Bounds one read or write on a connection, so a peer that stops taking
+/// part cannot hold the connection open.
+async fn timed<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(Duration::from_secs(5), io)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+async fn reply(stream: &mut IpcStream, response: &Reply) -> io::Result<()> {
+    timed(wire::write(stream, response)).await
+}
+/// Sends terminal data chunk by chunk. The time limit applies to each chunk:
+/// a restored screen with its history is far larger than what a slow link
+/// carries within one limit.
+async fn data(stream: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    for chunk in bytes.chunks(wire::DATA_CHUNK) {
+        timed(wire::data(stream, chunk)).await?;
+    }
+    Ok(())
 }
 async fn connection(
     mut stream: IpcStream,
@@ -94,9 +118,7 @@ async fn connection(
     preferences: Arc<Mutex<preferences::Preferences>>,
     changes: session::Changes,
 ) -> io::Result<()> {
-    let first = tokio::time::timeout(Duration::from_secs(5), wire::read(&mut stream))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let first = timed(wire::read(&mut stream)).await?;
     // Frozen core: answer Hello from every client version, then serve only
     // List and Shutdown when versions differ (see tower_pool_proto).
     let Request::Hello { version } = first.json::<Request>()? else {
@@ -122,10 +144,7 @@ async fn connection(
         },
     )
     .await?;
-    let request = tokio::time::timeout(Duration::from_secs(5), wire::read(&mut stream))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
-        .json::<Request>()?;
+    let request = timed(wire::read(&mut stream)).await?.json::<Request>()?;
     if core_only && !matches!(request, Request::List | Request::Shutdown) {
         return reply(
             &mut stream,
@@ -137,11 +156,20 @@ async fn connection(
         Request::Watch => {
             let mut seen = changes.subscribe();
             reply(&mut stream, &Reply::Ok).await?;
-            while seen.changed().await.is_ok() {
-                seen.borrow_and_update();
-                reply(&mut stream, &Reply::Changed).await?;
+            let (mut read, mut write) = stream.split();
+            loop {
+                tokio::select! {
+                    changed = seen.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        seen.borrow_and_update();
+                        timed(wire::write(&mut write, &Reply::Changed)).await?;
+                    }
+                    // A watcher sends nothing further, so this is it leaving.
+                    _ = wire::read(&mut read) => return Ok(()),
+                }
             }
-            Ok(())
         }
         Request::Inject { name, proof, text } => {
             let Some(handle) = find(&sessions, &name) else {
@@ -236,6 +264,7 @@ async fn connection(
                     .map_err(io::Error::other)?;
                 if let Err(error) = wait.await.map_err(io::Error::other)? {
                     sessions.lock().unwrap().remove(&launch.name);
+                    changes.send_modify(|revision| *revision = revision.wrapping_add(1));
                     return reply(&mut stream, &Reply::error("launch_failed", error)).await;
                 }
             }
@@ -243,29 +272,28 @@ async fn connection(
             reply(&mut stream, &Reply::Created { session }).await
         }
         Request::Remove { name } => {
-            let handle = {
+            let removed = {
                 let mut map = sessions.lock().unwrap();
-                if map
-                    .get(&name)
-                    .is_some_and(|h| h.info.borrow().state != "exited")
-                {
-                    None
-                } else {
-                    map.remove(&name)
+                match map.get(&name) {
+                    None => Err(Reply::error("not_found", "session not found")),
+                    Some(h) if h.info.borrow().state != "exited" => Err(Reply::error(
+                        "not_exited",
+                        "Only exited sessions can be removed",
+                    )),
+                    Some(_) => Ok(map.remove(&name)),
                 }
             };
-            if let Some(h) = handle {
-                let (tx, rx) = oneshot::channel();
-                let _ = h.tx.send(Command::Stop(tx)).await;
-                let _ = rx.await;
-                changes.send_modify(|revision| *revision = revision.wrapping_add(1));
-                reply(&mut stream, &Reply::Ok).await
-            } else {
-                reply(
-                    &mut stream,
-                    &Reply::error("not_exited", "Only exited sessions can be removed"),
-                )
-                .await
+            match removed {
+                Ok(handle) => {
+                    if let Some(h) = handle {
+                        let (tx, rx) = oneshot::channel();
+                        let _ = h.tx.send(Command::Stop(tx)).await;
+                        let _ = rx.await;
+                    }
+                    changes.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    reply(&mut stream, &Reply::Ok).await
+                }
+                Err(response) => reply(&mut stream, &response).await,
             }
         }
         Request::Attach {
@@ -378,22 +406,20 @@ async fn connection(
             let writer = async {
                 while let Some(item) = output.recv().await {
                     let ended = matches!(item, Out::Control(Reply::Exited { .. }));
-                    let send = async {
-                        match item {
-                            Out::Control(r) => wire::write(&mut write, &r).await,
-                            Out::Data(bytes) => wire::data(&mut write, &bytes).await,
-                        }
-                    };
-                    tokio::time::timeout(Duration::from_secs(5), send)
-                        .await
-                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                    match item {
+                        Out::Control(r) => timed(wire::write(&mut write, &r)).await?,
+                        Out::Data(bytes) => data(&mut write, &bytes).await?,
+                    }
                     if ended {
                         break;
                     }
                 }
                 Ok::<_, io::Error>(())
             };
-            tokio::select! {_=reader=>{},_=writer=>{}}
+            tokio::select! {
+                _ = reader => {}
+                _ = writer => {}
+            }
             let _ = handle.tx.send(Command::Detach { id }).await;
             Ok(())
         }
@@ -427,9 +453,7 @@ async fn connection(
                 },
             )
             .await?;
-            tokio::time::timeout(Duration::from_secs(5), wire::data(&mut stream, &s.buffer))
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            data(&mut stream, &s.buffer).await?;
             reply(&mut stream, &Reply::End).await
         }
         Request::Shutdown => {
