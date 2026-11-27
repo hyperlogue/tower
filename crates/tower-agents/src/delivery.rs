@@ -302,41 +302,97 @@ async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryR
         .thread_id
         .as_ref()
         .ok_or_else(|| error("unsupported", "no_thread_id"))?;
-    let mut submitted = false;
-    let result=tokio::time::timeout(Duration::from_secs(10),async {
-        let stream=tower_pal::connect(Path::new(path)).await.map_err(|_|error("channel_unavailable","App-server connection failed"))?;
-        let limits=WebSocketConfig::default().max_message_size(Some(16*1024*1024)).max_frame_size(Some(16*1024*1024));
-        let (mut socket,_)=tokio_tungstenite::client_async_with_config("ws://localhost/",stream,Some(limits)).await.map_err(|_|error("channel_unavailable","App-server handshake failed"))?;
-        for (id,method,params) in [
-            (1,"initialize",json!({"clientInfo":{"name":"tower","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})),
-
-            (3,"turn/start",json!({"threadId":thread,"input":[{"type":"text","text":text,"text_elements":[]}]})),
-        ] {
-            if id==3 {submitted=true;}
-            socket.send(Message::Text(json!({"id":id,"method":method,"params":params}).to_string().into())).await.map_err(|_|error(if submitted{"delivery_unknown"}else{"channel_unavailable"},"App-server request write failed"))?;
-            loop {
-                let frame=socket.next().await.ok_or_else(||error(if submitted{"delivery_unknown"}else{"channel_unavailable"},"App-server connection closed"))?.map_err(|_|error(if submitted{"delivery_unknown"}else{"channel_unavailable"},"App-server read failed"))?;
-                if let Message::Text(text)=frame {
-                    let value:Value=serde_json::from_str(&text).map_err(|_|error(if submitted{"delivery_unknown"}else{"channel_unavailable"},"Invalid app-server response"))?;
-                    if value["id"]==id && value.get("method").is_none() {
-                        if value.get("error").is_some(){return Err(error("delivery_failed","App-server rejected the request"));}
-                        if id==3 && value.pointer("/result/turn/id").and_then(Value::as_str).is_none(){return Err(error("delivery_unknown","App-server returned no turn identity"));}
-                        break;
-                    }
-                }else if matches!(frame,Message::Ping(_)){socket.flush().await.map_err(|_|error(if submitted{"delivery_unknown"}else{"channel_unavailable"},"App-server keepalive failed"))?;}
-            }
-            if id==1 {socket.send(Message::Text(json!({"method":"initialized"}).to_string().into())).await.map_err(|_|error("channel_unavailable","App-server initialization failed"))?;}
-        }
-        Ok(DeliveryReceipt{method:"native".into(),acknowledgement:"harness".into()})
-    }).await;
-    result.unwrap_or_else(|_| {
-        Err(error(
-            if submitted {
+    // Once the turn request is written its outcome is unknown until answered.
+    let submitted = std::sync::atomic::AtomicBool::new(false);
+    let failed = |message| {
+        error(
+            if submitted.load(std::sync::atomic::Ordering::Relaxed) {
                 "delivery_unknown"
             } else {
                 "channel_unavailable"
             },
-            "App-server operation timed out",
-        ))
+            message,
+        )
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let stream = tower_pal::connect(Path::new(path))
+            .await
+            .map_err(|_| failed("App-server connection failed"))?;
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(16 * 1024 * 1024))
+            .max_frame_size(Some(16 * 1024 * 1024));
+        let (mut socket, _) =
+            tokio_tungstenite::client_async_with_config("ws://localhost/", stream, Some(limits))
+                .await
+                .map_err(|_| failed("App-server handshake failed"))?;
+        let initialize = json!({
+            "clientInfo": {"name": "tower", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true},
+        });
+        let turn = json!({
+            "threadId": thread,
+            "input": [{"type": "text", "text": text, "text_elements": []}],
+        });
+        for (id, method, params) in [(1, "initialize", initialize), (3, "turn/start", turn)] {
+            let submit = id == 3;
+            if submit {
+                submitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let request = json!({"id": id, "method": method, "params": params});
+            socket
+                .send(Message::Text(request.to_string().into()))
+                .await
+                .map_err(|_| failed("App-server request write failed"))?;
+            loop {
+                let frame = socket
+                    .next()
+                    .await
+                    .ok_or_else(|| failed("App-server connection closed"))?
+                    .map_err(|_| failed("App-server read failed"))?;
+                match frame {
+                    Message::Text(text) => {
+                        let value: Value = serde_json::from_str(&text)
+                            .map_err(|_| failed("Invalid app-server response"))?;
+                        if value["id"] != id || value.get("method").is_some() {
+                            continue;
+                        }
+                        if value.get("error").is_some() {
+                            return Err(error(
+                                "delivery_failed",
+                                "App-server rejected the request",
+                            ));
+                        }
+                        let started = value.pointer("/result/turn/id").and_then(Value::as_str);
+                        if submit && started.is_none() {
+                            return Err(error(
+                                "delivery_unknown",
+                                "App-server returned no turn identity",
+                            ));
+                        }
+                        break;
+                    }
+                    Message::Ping(_) => socket
+                        .flush()
+                        .await
+                        .map_err(|_| failed("App-server keepalive failed"))?,
+                    _ => {}
+                }
+            }
+            if !submit {
+                let initialized = json!({"method": "initialized"});
+                socket
+                    .send(Message::Text(initialized.to_string().into()))
+                    .await
+                    .map_err(|_| {
+                        error("channel_unavailable", "App-server initialization failed")
+                    })?;
+            }
+        }
+        Ok(DeliveryReceipt {
+            method: "native".into(),
+            acknowledgement: "harness".into(),
+        })
     })
+    .await;
+    result.unwrap_or_else(|_| Err(failed("App-server operation timed out")))
 }

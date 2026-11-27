@@ -483,8 +483,16 @@ impl Client {
         Ok(())
     }
     async fn current_turn(&mut self, thread: &str) -> Result<Option<String>> {
-        let value = match self.request("thread/turns/list", json!({"threadId":thread,"limit":1,"sortDirection":"desc"})).await {
-            Err(error) if error.rpc_is("thread/turns/list", -32600, &format!("thread {thread} is not materialized yet; thread/turns/list is unavailable before first user message")) => return Ok(None),
+        let params = json!({"threadId": thread, "limit": 1, "sortDirection": "desc"});
+        // A thread without its first user message has no turns to list.
+        let unmaterialized = format!(
+            "thread {thread} is not materialized yet; thread/turns/list is unavailable before \
+             first user message"
+        );
+        let value = match self.request("thread/turns/list", params).await {
+            Err(error) if error.rpc_is("thread/turns/list", -32600, &unmaterialized) => {
+                return Ok(None);
+            }
             result => result?,
         };
         for turn in array(&value, "data")? {

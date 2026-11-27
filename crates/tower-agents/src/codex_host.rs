@@ -214,7 +214,10 @@ pub async fn channel(
             }
             Ok::<_, Error>(())
         };
-        tokio::select! {_=send=>{},_=receive=>{}}
+        tokio::select! {
+            _ = send => {}
+            _ = receive => {}
+        }
     });
     Ok((owner, task, process))
 }

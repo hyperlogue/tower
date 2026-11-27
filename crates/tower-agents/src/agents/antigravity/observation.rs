@@ -259,9 +259,19 @@ async fn observe(
             updates.send_replace(Some(Update { request, facts }));
         }
         if !more {
+            let files = async {
+                match &mut watched {
+                    Some(watch) => watch.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                result=requests.changed()=>{if result.is_err(){return;}},
-                _=async {match &mut watched {Some(w)=>w.changed().await,None=>std::future::pending().await}}=>{},
+                result = requests.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = files => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
