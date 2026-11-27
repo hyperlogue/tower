@@ -143,6 +143,79 @@ fn cursor_style_saved_positions_and_history_erase_follow_vt_semantics() {
     assert!(!copy.limited);
 }
 #[test]
+fn a_shorter_screen_keeps_the_cursor_line_and_scrolls_the_top_into_history() {
+    let lines = |t: &Terminal| {
+        text(t)
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut t = terminal();
+    t.process(b"one\r\ntwo\r\nthree\r\nprompt");
+    t.resize(Size { rows: 2, cols: 12 });
+    assert_eq!(lines(&t), ["three", "prompt"]);
+    assert_eq!(t.screens[0].history(), 2);
+    assert_eq!((t.screens[0].row, t.screens[0].col), (1, 6));
+    // Empty lines below the cursor go before any line above it does.
+    let mut t = terminal();
+    t.process(b"one\r\ntwo");
+    t.resize(Size { rows: 2, cols: 12 });
+    assert_eq!(lines(&t), ["one", "two"]);
+    assert_eq!(t.screens[0].history(), 0);
+    // The alternate screen has no history to scroll into.
+    let mut t = terminal();
+    t.process(b"\x1b[?1049hone\r\ntwo\r\nthree\r\nprompt");
+    t.resize(Size { rows: 2, cols: 12 });
+    assert_eq!(lines(&t), ["three", "prompt"]);
+    assert_eq!(t.screens[1].history(), 0);
+    assert!(t.screens.iter().all(Screen::whole));
+}
+#[test]
+fn mode_and_cursor_reports_follow_the_modes_that_are_modelled() {
+    let mut t = terminal();
+    let reply =
+        |t: &mut Terminal, query: &[u8]| String::from_utf8(t.process(query).replies).unwrap();
+    assert_eq!(reply(&mut t, b"\x1b[?2004$p"), "\x1b[?2004;2$y");
+    assert_eq!(reply(&mut t, b"\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
+    assert_eq!(reply(&mut t, b"\x1b[?1049$p"), "\x1b[?1049;2$y");
+    assert_eq!(reply(&mut t, b"\x1b[?1049h\x1b[?1049$p"), "\x1b[?1049;1$y");
+    assert_eq!(reply(&mut t, b"\x1b[4h\x1b[4$p\x1b[4l"), "\x1b[4;1$y");
+    // A mode that is not modelled is reported as unknown, not as reset.
+    assert_eq!(reply(&mut t, b"\x1b[?2048$p"), "\x1b[?2048;0$y");
+    assert_eq!(reply(&mut t, b"\x1b[20$p"), "\x1b[20;0$y");
+    // With origin mode the cursor report counts from the top margin.
+    assert_eq!(reply(&mut t, b"\x1b[2;4r\x1b[3;5H\x1b[6n"), "\x1b[3;5R");
+    assert_eq!(reply(&mut t, b"\x1b[?6h\x1b[2;5H\x1b[6n"), "\x1b[2;5R");
+    assert_eq!(t.screens[1].row, 2);
+}
+#[test]
+fn relative_moves_stop_at_the_margin_of_the_region_they_start_in() {
+    let mut t = terminal();
+    t.process(b"\x1b[2;3r\x1b[3;1H\x1b[9A");
+    assert_eq!(t.screens[0].row, 1);
+    t.process(b"\x1b[9B");
+    assert_eq!(t.screens[0].row, 2);
+    t.process(b"\x1b[9F");
+    assert_eq!(t.screens[0].row, 1);
+    // Outside the region only the screen's edge stops the cursor.
+    t.process(b"\x1b[4;1H\x1b[9B");
+    assert_eq!(t.screens[0].row, 3);
+    t.process(b"\x1b[1;1H\x1b[9A");
+    assert_eq!(t.screens[0].row, 0);
+}
+#[test]
+fn painted_lines_end_at_their_last_visible_cell() {
+    let mut t = terminal();
+    t.process(b"a  b   \r\n\x1b[41m \x1b[0m\r\n\x1b[4m \x1b[0m  ");
+    assert_eq!(
+        String::from_utf8(t.snapshot()).unwrap(),
+        "\x1b[0ma  b\x1b[0m\r\n\x1b[0;48;5;1m \x1b[0m\r\n\x1b[0;4m \x1b[0m\r\n\x1b[0m"
+    );
+    let mut copy = terminal();
+    copy.process(&t.restore());
+    assert_eq!(copy.snapshot(), t.snapshot());
+}
+#[test]
 fn cancelled_csi_is_not_duplicated_on_the_live_stream() {
     let mut t = terminal();
     let bytes = b"\x1b[12;\x1b[31mred";

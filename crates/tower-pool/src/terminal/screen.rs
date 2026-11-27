@@ -114,6 +114,10 @@ impl Cell {
     fn is_empty(self) -> bool {
         self.head & (CHAR | CLUSTER) == 0
     }
+    /// Whether the cell looks the same as one on a freshly cleared line.
+    fn is_clear(self) -> bool {
+        matches!(self.head & (CHAR | CLUSTER), 0 | 0x20) && self.style() == Style::default()
+    }
     /// Appends the cell's text; an empty cell appends nothing.
     pub(super) fn text(self, clusters: &Clusters, out: &mut String) {
         let value = self.head & CHAR;
@@ -241,13 +245,29 @@ impl Screen {
         }
     }
     pub(super) fn resize(&mut self, rows: usize, cols: usize) {
-        let history = self.history();
-        self.cols = cols;
-        while self.lines.len() > history + rows {
+        // A shorter screen first loses the lines below the cursor. Then its
+        // top lines scroll away, so the cursor's line stays on the screen, as
+        // it does in the terminals that show this one.
+        let shrink = self.rows.saturating_sub(rows);
+        let below = shrink.min(self.rows - 1 - self.row);
+        for _ in 0..below {
             if let Some(line) = self.lines.pop_back() {
                 self.bytes -= line.capacity() * CELL_BYTES;
             }
         }
+        let above = shrink - below;
+        if self.scrollback == 0 {
+            for _ in 0..above {
+                if let Some(line) = self.lines.pop_front() {
+                    self.bytes -= line.capacity() * CELL_BYTES;
+                }
+            }
+        }
+        self.rows -= shrink;
+        self.row -= above;
+        self.saved.0 = self.saved.0.saturating_sub(above);
+        let history = self.history();
+        self.cols = cols;
         for line in self.lines.iter_mut().skip(history) {
             self.bytes -= line.capacity() * CELL_BYTES;
             line.resize(cols, Cell::blank(Style::default()));
@@ -520,9 +540,16 @@ pub(super) fn paint_cell(cell: Cell, clusters: &Clusters, out: &mut String) {
         cell.text(clusters, out);
     }
 }
+/// Paints a line onto a cleared one. What is left of the line after its last
+/// visible cell is not painted: it would only be padding, and most of a
+/// screen and its history is that.
 pub(super) fn paint_line(line: &Line, clusters: &Clusters, out: &mut String) {
+    let end = line
+        .iter()
+        .rposition(|cell| !cell.is_clear())
+        .map_or(0, |last| last + 1);
     let mut style = None;
-    for cell in line {
+    for cell in &line[..end] {
         if cell.width() == 0 {
             continue;
         }

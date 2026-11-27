@@ -203,11 +203,11 @@ impl Terminal {
         for chunk in text.utf8_chunks() {
             let mut text = chunk.valid();
             while let Some(ch) = text.chars().next() {
-                let ascii = text
-                    .bytes()
-                    .position(|b| !b.is_ascii())
-                    .unwrap_or(text.len());
-                if ascii > 0 && !self.insert && !screen.after_cluster() {
+                if ch.is_ascii() && !self.insert && !screen.after_cluster() {
+                    let ascii = text
+                        .bytes()
+                        .position(|b| !b.is_ascii())
+                        .unwrap_or(text.len());
                     screen.write_ascii(&text.as_bytes()[..ascii], self.style, wrap);
                     text = &text[ascii..];
                 } else {
@@ -307,8 +307,22 @@ impl Terminal {
                 .ok()?
                 .parse::<u16>()
                 .ok()?;
-            let state = if self.mode(n) { 1 } else { 2 };
-            return Some(format!("\x1b[?{n};{state}$y").into_bytes());
+            let private = prefix == Some(b'?');
+            let set = match n {
+                47 | 1047 | 1049 if private => Some(self.active == 1),
+                4 if prefix.is_none() => Some(self.insert),
+                _ if private && mode_bit(n).is_some() => Some(self.mode(n)),
+                _ => None,
+            };
+            // Zero tells the program that the mode is not recognized, so it
+            // does not rely on one that is not modelled here.
+            let state = match set {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            };
+            let mark = if private { "?" } else { "" };
+            return Some(format!("\x1b[{mark}{n};{state}$y").into_bytes());
         }
         let Some((params, count)) = params(raw) else {
             self.limited = true;
@@ -331,12 +345,18 @@ impl Terminal {
         }
         if action == b'n' {
             let s = &self.screens[self.active];
+            // With origin mode the row counts from the top margin.
+            let row = if self.modes & ORIGIN != 0 {
+                s.row.saturating_sub(s.top)
+            } else {
+                s.row
+            };
             return Some(match p[0] {
                 5 => b"\x1b[0n".to_vec(),
                 6 => format!(
                     "\x1b[{}{};{}R",
                     if prefix == Some(b'?') { "?" } else { "" },
-                    s.row + 1,
+                    row + 1,
                     s.col + 1
                 )
                 .into_bytes(),
@@ -421,17 +441,29 @@ impl Terminal {
         }
         let origin = self.modes & ORIGIN != 0;
         let s = &mut self.screens[self.active];
+        // A relative move that starts inside the scroll region stops at its
+        // margin, and one that starts outside at the edge of the screen.
+        let up = s
+            .row
+            .saturating_sub(n)
+            .max(if s.row >= s.top { s.top } else { 0 });
+        let down = (s.row + n).min(if s.row <= s.bottom {
+            s.bottom
+        } else {
+            s.rows - 1
+        });
         match action {
-            b'A' => s.row = s.row.saturating_sub(n).max(if origin { s.top } else { 0 }),
-            b'B' | b'e' => s.row = (s.row + n).min(if origin { s.bottom } else { s.rows - 1 }),
+            b'A' => s.row = up,
+            b'B' => s.row = down,
+            b'e' => s.row = (s.row + n).min(if origin { s.bottom } else { s.rows - 1 }),
             b'C' | b'a' => s.col = (s.col + n).min(s.cols - 1),
             b'D' => s.col = s.col.saturating_sub(n),
             b'E' => {
-                s.row = (s.row + n).min(s.rows - 1);
+                s.row = down;
                 s.col = 0;
             }
             b'F' => {
-                s.row = s.row.saturating_sub(n);
+                s.row = up;
                 s.col = 0;
             }
             b'G' | b'`' => s.col = (n - 1).min(s.cols - 1),
