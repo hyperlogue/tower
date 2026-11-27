@@ -202,32 +202,47 @@ pub(crate) async fn start(
         let mut next_connection = 0u64;
         loop {
             tokio::select! {
-                result = workers.join_next(), if !workers.is_empty() => {
-                    match result {
-                        Some(Ok(id))=>{connections.remove(&id);}
-                        Some(Err(_))=>{relay_shared.state.lock().unwrap().uncertain=true;relay_shared.paused.store(true,Ordering::Release);}
-                        None=>{},
+                result = workers.join_next(), if !workers.is_empty() => match result {
+                    Some(Ok(id)) => {
+                        connections.remove(&id);
                     }
-                }
+                    Some(Err(_)) => {
+                        relay_shared.state.lock().unwrap().uncertain = true;
+                        relay_shared.paused.store(true, Ordering::Release);
+                    }
+                    None => {}
+                },
                 accepted = listener.accept() => {
-                    let Ok((stream,_))=accepted else {break};
-                    if relay_shared.paused.load(Ordering::Acquire) || connections.len()>=8 {continue;}
-                    let id=next_connection;next_connection=next_connection.saturating_add(1);
-                    let (tx,rx)=mpsc::channel(16);connections.insert(id,tx);
-                    let shared=relay_shared.clone();let events=events.clone();
+                    let Ok((stream, _)) = accepted else { break };
+                    if relay_shared.paused.load(Ordering::Acquire) || connections.len() >= 8 {
+                        continue;
+                    }
+                    let id = next_connection;
+                    next_connection = next_connection.saturating_add(1);
+                    let (tx, rx) = mpsc::channel(16);
+                    connections.insert(id, tx);
+                    let shared = relay_shared.clone();
+                    let events = events.clone();
                     workers.spawn(async move {
-                        let _=bridge(id,stream,shared.clone(),events,rx).await;
-                        shared.lost(id);id
+                        let _ = bridge(id, stream, shared.clone(), events, rx).await;
+                        shared.lost(id);
+                        id
                     });
                 }
-                Some(submission)=submissions.recv()=> {
-                    let selected=relay_shared.state.lock().unwrap().selected.clone();
-                    let target=selected.filter(|(_,thread)|thread==&submission.thread).and_then(|(id,_)|connections.get(&id));
+                Some(submission) = submissions.recv() => {
+                    let selected = relay_shared.state.lock().unwrap().selected.clone();
+                    let target = selected
+                        .filter(|(_, thread)| thread == &submission.thread)
+                        .and_then(|(id, _)| connections.get(&id));
                     if relay_shared.paused.load(Ordering::Acquire) {
-                        let _=submission.result.send(Err(delivery_unavailable()));
-                    } else if let Some(target)=target {
-                        if let Err(error)=target.try_send(submission) {let _=error.into_inner().result.send(Err(delivery_unavailable()));}
-                    } else {let _=submission.result.send(Err(delivery_unavailable()));}
+                        let _ = submission.result.send(Err(delivery_unavailable()));
+                    } else if let Some(target) = target {
+                        if let Err(error) = target.try_send(submission) {
+                            let _ = error.into_inner().result.send(Err(delivery_unavailable()));
+                        }
+                    } else {
+                        let _ = submission.result.send(Err(delivery_unavailable()));
+                    }
                 }
             }
         }
@@ -514,123 +529,286 @@ async fn bridge(
     let mut selection = shared.selection.subscribe();
     loop {
         tokio::select! {
-            _=selection.changed(),if !client_open=>{},
-            Some(submission)=submissions.recv()=> {
-                let _gate=shared.gate.read().await;
-                if shared.paused.load(Ordering::Acquire) || monitor.thread.as_deref()!=Some(&submission.thread) || messages.len()>=16 {
-                    let _=submission.result.send(Err(delivery_unavailable()));continue;
+            _ = selection.changed(), if !client_open => {}
+            Some(submission) = submissions.recv() => {
+                let _gate = shared.gate.read().await;
+                if shared.paused.load(Ordering::Acquire)
+                    || monitor.thread.as_deref() != Some(&submission.thread)
+                    || messages.len() >= 16
+                {
+                    let _ = submission.result.send(Err(delivery_unavailable()));
+                    continue;
                 }
-                let id=format!("tower:message:{next_message}");next_message=next_message.saturating_add(1);
-                let request=json!({"id":id,"method":"turn/start","params":{"threadId":submission.thread,"input":[{"type":"text","text":submission.text,"text_elements":[]}]}});
-                shared.state.lock().unwrap().pending.insert((connection,json!(id).to_string()));
-                messages.insert(id,submission.result);
-                monitor.observe(&request,false);
-                send(&mut upstream,&request).await?;
+                let id = format!("tower:message:{next_message}");
+                next_message = next_message.saturating_add(1);
+                let request = json!({
+                    "id": id,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": submission.thread,
+                        "input": [{"type": "text", "text": submission.text, "text_elements": []}],
+                    },
+                });
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .insert((connection, json!(id).to_string()));
+                messages.insert(id, submission.result);
+                monitor.observe(&request, false);
+                send(&mut upstream, &request).await?;
             }
-            frame=client.next(),if client_open=> {
-                let Some(Ok(frame))=frame else {client_open=false;continue};
+            frame = client.next(), if client_open => {
+                let Some(Ok(frame)) = frame else {
+                    client_open = false;
+                    continue;
+                };
                 match frame {
-                    Message::Text(text)=> {
-                        let mut value:Value=serde_json::from_str(&text)?;
-                        let id=value["id"].clone();let key=rpc_key(&id)?;
-                        if id.as_str().is_some_and(|id|id.starts_with("tower:message:")) {return Err(io::Error::other("Reserved relay request ID"));}
-                        let method=value["method"].as_str().map(str::to_owned);
-                        if method.is_none() && !native_requests.remove(&key) {continue;}
-                        let _gate=shared.gate.read().await;
-                        if shared.paused.load(Ordering::Acquire) {
-                            if method.is_some() {reject(&mut client,&id,"Tower is stopping this Codex session").await?;}
+                    Message::Text(text) => {
+                        let mut value: Value = serde_json::from_str(&text)?;
+                        let id = value["id"].clone();
+                        let key = rpc_key(&id)?;
+                        if id
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("tower:message:"))
+                        {
+                            return Err(io::Error::other("Reserved relay request ID"));
+                        }
+                        let method = value["method"].as_str().map(str::to_owned);
+                        if method.is_none() && !native_requests.remove(&key) {
                             continue;
                         }
-                        let selected=shared.state.lock().unwrap().selected.as_ref().map(|(_,id)|id.clone());
+                        let _gate = shared.gate.read().await;
+                        if shared.paused.load(Ordering::Acquire) {
+                            if method.is_some() {
+                                reject(&mut client, &id, "Tower is stopping this Codex session")
+                                    .await?;
+                            }
+                            continue;
+                        }
+                        let selected = shared
+                            .state
+                            .lock()
+                            .unwrap()
+                            .selected
+                            .as_ref()
+                            .map(|(_, id)| id.clone());
                         let changes_cwd = value["params"]["cwd"].as_str().is_some_and(|cwd| {
-                            let state=shared.state.lock().unwrap();
-                            selected.as_ref().and_then(|id|state.options.get(id)).and_then(|options|options["cwd"].as_str()).is_some_and(|old|cwd!=old)
-                        }) && !lifecycle(&value) && !method.as_deref().is_some_and(read_only);
+                            let state = shared.state.lock().unwrap();
+                            selected
+                                .as_ref()
+                                .and_then(|id| state.options.get(id))
+                                .and_then(|options| options["cwd"].as_str())
+                                .is_some_and(|old| cwd != old)
+                        }) && !lifecycle(&value)
+                            && !method.as_deref().is_some_and(read_only);
                         if changes_cwd {
-                            reject(&mut client,&id,"Restart the conversation to change its approved project environment").await?;continue;
+                            reject(
+                                &mut client,
+                                &id,
+                                "Restart the conversation to change its approved project \
+                                 environment",
+                            )
+                            .await?;
+                            continue;
                         }
-                        if !mutation_allowed(&value,selected.as_deref()) {
-                            reject(&mut client,&id,"This operation is outside the managed conversation; use a normal terminal for standalone shell commands").await?;continue;
+                        if !mutation_allowed(&value, selected.as_deref()) {
+                            reject(
+                                &mut client,
+                                &id,
+                                "This operation is outside the managed conversation; use a \
+                                 normal terminal for standalone shell commands",
+                            )
+                            .await?;
+                            continue;
                         }
-                        let is_selection=lifecycle(&value);
+                        let is_selection = lifecycle(&value);
                         if is_selection {
-                            let busy={let state=shared.state.lock().unwrap();state.selecting || state.uncertain};
-                            if busy {reject(&mut client,&id,"A Codex conversation change is still pending").await?;continue;}
-                            match tokio::time::timeout(Duration::from_secs(20),prepare_thread(&shared,&mut value)).await {
-                                Ok(Ok(options))=>{selections.insert(key.clone(),options);}
-                                _=>{reject(&mut client,&id,"Cannot apply Codex conversation configuration; the thread may still be loaded or its environment is unavailable").await?;continue;}
+                            let busy = {
+                                let state = shared.state.lock().unwrap();
+                                state.selecting || state.uncertain
+                            };
+                            if busy {
+                                reject(
+                                    &mut client,
+                                    &id,
+                                    "A Codex conversation change is still pending",
+                                )
+                                .await?;
+                                continue;
+                            }
+                            match tokio::time::timeout(
+                                Duration::from_secs(20),
+                                prepare_thread(&shared, &mut value),
+                            )
+                            .await
+                            {
+                                Ok(Ok(options)) => {
+                                    selections.insert(key.clone(), options);
+                                }
+                                _ => {
+                                    reject(
+                                        &mut client,
+                                        &id,
+                                        "Cannot apply Codex conversation configuration; the \
+                                         thread may still be loaded or its environment is \
+                                         unavailable",
+                                    )
+                                    .await?;
+                                    continue;
+                                }
                             }
                         }
-                        if let Some(event)=monitor.observe(&value,false) {publish(&events,event).await?;}
-                        if let Some(method)=method && !id.is_null() {
-                            if requests.len()>=128 || requests.contains_key(&key) {return Err(io::Error::other("Too many or duplicate relay requests"));}
-                            let tracked=!read_only(&method);
-                            requests.insert(key.clone(),tracked);
-                            if tracked {let mut state=shared.state.lock().unwrap();state.pending.insert((connection,key));state.selecting|=is_selection;}
+                        if let Some(event) = monitor.observe(&value, false) {
+                            publish(&events, event).await?;
                         }
-                        send(&mut upstream,&value).await?;
+                        if let Some(method) = method
+                            && !id.is_null()
+                        {
+                            if requests.len() >= 128 || requests.contains_key(&key) {
+                                return Err(io::Error::other(
+                                    "Too many or duplicate relay requests",
+                                ));
+                            }
+                            let tracked = !read_only(&method);
+                            requests.insert(key.clone(), tracked);
+                            if tracked {
+                                let mut state = shared.state.lock().unwrap();
+                                state.pending.insert((connection, key));
+                                state.selecting |= is_selection;
+                            }
+                        }
+                        send(&mut upstream, &value).await?;
                     }
-                    Message::Close(_)=>client_open=false,
-                    Message::Ping(_)=>client.flush().await.map_err(io::Error::other)?,
-                    _=>{},
+                    Message::Close(_) => client_open = false,
+                    Message::Ping(_) => client.flush().await.map_err(io::Error::other)?,
+                    _ => {}
                 }
             }
-            frame=upstream.next()=> {
-                let Some(frame)=frame else {return Ok(())};
-                let value:Value=match frame.map_err(io::Error::other)? {
-                    Message::Text(text)=>serde_json::from_str(&text)?,
-                    Message::Ping(_)=>{upstream.flush().await.map_err(io::Error::other)?;continue;}
-                    Message::Close(_)=>return Ok(()), _=>continue,
+            frame = upstream.next() => {
+                let Some(frame) = frame else { return Ok(()) };
+                let value: Value = match frame.map_err(io::Error::other)? {
+                    Message::Text(text) => serde_json::from_str(&text)?,
+                    Message::Ping(_) => {
+                        upstream.flush().await.map_err(io::Error::other)?;
+                        continue;
+                    }
+                    Message::Close(_) => return Ok(()),
+                    _ => continue,
                 };
-                let key=rpc_key(&value["id"])?;
+                let key = rpc_key(&value["id"])?;
                 if value.get("method").is_none() {
-                    if let Some(reply)=value["id"].as_str().and_then(|id|messages.remove(id)) {
-                        shared.state.lock().unwrap().pending.remove(&(connection,key));
-                        let result=if value.get("error").is_some() {Err(tower_protocol::RpcError::application("delivery_failed","Codex rejected the turn"))}
-                            else if value.pointer("/result/turn/id").and_then(Value::as_str).is_some() {Ok(tower_protocol::DeliveryReceipt{method:"native".into(),acknowledgement:"harness".into()})}
-                            else {Err(tower_protocol::RpcError::application("delivery_unknown","Unexpected Codex turn response; do not automatically retry"))};
-                        if let Some(event)=monitor.observe(&value,true) {publish(&events,event).await?;}
-                        let _=reply.send(result);continue;
+                    if let Some(reply) = value["id"].as_str().and_then(|id| messages.remove(id)) {
+                        shared
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pending
+                            .remove(&(connection, key));
+                        let result = if value.get("error").is_some() {
+                            Err(tower_protocol::RpcError::application(
+                                "delivery_failed",
+                                "Codex rejected the turn",
+                            ))
+                        } else if value
+                            .pointer("/result/turn/id")
+                            .and_then(Value::as_str)
+                            .is_some()
+                        {
+                            Ok(tower_protocol::DeliveryReceipt {
+                                method: "native".into(),
+                                acknowledgement: "harness".into(),
+                            })
+                        } else {
+                            Err(tower_protocol::RpcError::application(
+                                "delivery_unknown",
+                                "Unexpected Codex turn response; do not automatically retry",
+                            ))
+                        };
+                        if let Some(event) = monitor.observe(&value, true) {
+                            publish(&events, event).await?;
+                        }
+                        let _ = reply.send(result);
+                        continue;
                     }
                     requests.remove(&key);
-                    let selected_options=selections.remove(&key);
-                    let event=monitor.observe(&value,true);
-                    {let mut state=shared.state.lock().unwrap();
-                        if let Some(options)=selected_options {
-                            state.selecting=false;
-                            if let Some(event)=&event && let Some(id)=&event.native_id {
-                                state.selected=Some((connection,id.clone()));
+                    let selected_options = selections.remove(&key);
+                    let event = monitor.observe(&value, true);
+                    {
+                        let mut state = shared.state.lock().unwrap();
+                        if let Some(options) = selected_options {
+                            state.selecting = false;
+                            if let Some(event) = &event
+                                && let Some(id) = &event.native_id
+                            {
+                                state.selected = Some((connection, id.clone()));
                                 shared.selection.send_replace(());
-                                let mut options=options;
-                                for field in ["model","modelProvider","approvalPolicy","approvalsReviewer","sandbox","reasoningEffort"] {
-                                    if !value["result"][field].is_null() {options[field]=value["result"][field].clone();}
+                                let mut options = options;
+                                for field in [
+                                    "model",
+                                    "modelProvider",
+                                    "approvalPolicy",
+                                    "approvalsReviewer",
+                                    "sandbox",
+                                    "reasoningEffort",
+                                ] {
+                                    if !value["result"][field].is_null() {
+                                        options[field] = value["result"][field].clone();
+                                    }
                                 }
-                                if !value["result"]["thread"]["cwd"].is_null() {options["cwd"]=value["result"]["thread"]["cwd"].clone();}
+                                if !value["result"]["thread"]["cwd"].is_null() {
+                                    options["cwd"] = value["result"]["thread"]["cwd"].clone();
+                                }
                                 state.options.clear();
-                                state.options.insert(id.clone(),options);
-                            } else if value.get("error").is_none() {state.uncertain=true;shared.paused.store(true,Ordering::Release);}
+                                state.options.insert(id.clone(), options);
+                            } else if value.get("error").is_none() {
+                                state.uncertain = true;
+                                shared.paused.store(true, Ordering::Release);
+                            }
                         }
-                        state.pending.remove(&(connection,key));
+                        state.pending.remove(&(connection, key));
                     }
-                    if let Some(event)=event {publish(&events,event).await?;}
+                    if let Some(event) = event {
+                        publish(&events, event).await?;
+                    }
                 } else {
-                    let selected=shared.state.lock().unwrap().selected.as_ref().map(|(_,id)|id.clone());
-                    let native_thread=native_thread(&value);
-                    if !native_visible(&value,selected.as_deref()) {continue;}
-                    if value["method"]=="thread/settings/updated" && let Some(thread)=native_thread {
-                        let mut state=shared.state.lock().unwrap();
-                        if let Some(options)=state.options.get_mut(thread)
-                            && let Some(settings)=value["params"]["threadSettings"].as_object() {
-                            for (key,value) in settings {options[key]=value.clone();}
+                    let selected = shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .selected
+                        .as_ref()
+                        .map(|(_, id)| id.clone());
+                    let native_thread = native_thread(&value);
+                    if !native_visible(&value, selected.as_deref()) {
+                        continue;
+                    }
+                    if value["method"] == "thread/settings/updated"
+                        && let Some(thread) = native_thread
+                    {
+                        let mut state = shared.state.lock().unwrap();
+                        if let Some(options) = state.options.get_mut(thread)
+                            && let Some(settings) = value["params"]["threadSettings"].as_object()
+                        {
+                            for (key, value) in settings {
+                                options[key] = value.clone();
+                            }
                         }
                     }
                     if !value["id"].is_null() {
-                        if native_thread.is_none() || native_requests.len()>=128 {continue;}
+                        if native_thread.is_none() || native_requests.len() >= 128 {
+                            continue;
+                        }
                         native_requests.insert(key);
                     }
-                    if let Some(event)=monitor.observe(&value,true) {publish(&events,event).await?;}
+                    if let Some(event) = monitor.observe(&value, true) {
+                        publish(&events, event).await?;
+                    }
                 }
-                if client_open && send(&mut client,&value).await.is_err() {client_open=false;}
+                if client_open && send(&mut client, &value).await.is_err() {
+                    client_open = false;
+                }
             }
         }
         if !client_open {
@@ -705,7 +883,11 @@ impl Monitor {
             }
             self.thread = Some(id.into());
             self.ephemeral = thread["ephemeral"] == true;
-            let mut payload = json!({"model":value["result"]["model"],"session_title":thread["name"],"cwd":thread["cwd"]});
+            let mut payload = json!({
+                "model": value["result"]["model"],
+                "session_title": thread["name"],
+                "cwd": thread["cwd"],
+            });
             if let Some(effort) = value["result"].get("reasoningEffort") {
                 payload["effort"] = effort.clone();
             }
