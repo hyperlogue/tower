@@ -573,11 +573,19 @@ async fn recover(journal: &Journal) -> Result<Vec<Binding>> {
         } else {
             None
         };
+        let mut confirmed = rebooted;
         if let Some(process) = process {
             let _ = tower_pal::kill_protocol_group(process);
+            // The signal takes effect a moment later; asked at once, the
+            // group would usually still be there.
+            for _ in 0..40 {
+                confirmed = tower_pal::protocol_group_terminated(process).unwrap_or(false);
+                if confirmed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
-        let confirmed = rebooted
-            || process.is_some_and(|p| tower_pal::protocol_group_terminated(p).unwrap_or(false));
         journal.fence(
             &binding,
             if m["transport"] == "acp-proxy.v1" {
