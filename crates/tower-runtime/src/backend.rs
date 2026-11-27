@@ -176,6 +176,7 @@ impl ManagedBackend for Backend {
         _s: &ManagedSession,
         _mode: Option<&str>,
         _args: Option<&[String]>,
+        _terminal: Option<&tower_protocol::TerminalOptions>,
     ) -> Result<PreparedSession> {
         Err(error(
             "acp_required",

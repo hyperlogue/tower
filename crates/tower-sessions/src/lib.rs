@@ -98,11 +98,14 @@ pub trait ManagedBackend: Send + Sync {
     fn start(&self, session: &ManagedSession, token: &Secret) -> Result<Observation>;
     fn observe(&self, sessions: &[ManagedSession]) -> Result<Vec<Observation>>;
     fn stop(&self, session: &ManagedSession) -> Result<Observation>;
+    /// `terminal` replaces the session's terminal options for this start;
+    /// without it the session restarts at once with its previous ones.
     fn prepare_resume(
         &self,
         _session: &ManagedSession,
         _mode: Option<&str>,
         _args: Option<&[String]>,
+        _terminal: Option<&tower_protocol::TerminalOptions>,
     ) -> Result<PreparedSession> {
         Err(RpcError::application(
             "unsupported",

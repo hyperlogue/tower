@@ -128,6 +128,7 @@ impl ManagedBackend for TerminalBackend {
         s: &ManagedSession,
         mode: Option<&str>,
         args: Option<&[String]>,
+        terminal: Option<&tower_protocol::TerminalOptions>,
     ) -> Result<PreparedSession> {
         if Binding::from_session(s)?.is_some() {
             return Err(error(
@@ -135,7 +136,7 @@ impl ManagedBackend for TerminalBackend {
                 "Remote terminal generations cannot be restarted or resumed locally",
             ));
         }
-        self.native.prepare_resume(s, mode, args)
+        self.native.prepare_resume(s, mode, args, terminal)
     }
     fn recover(&self, s: &ManagedSession) -> Result<Option<PreparedSession>> {
         if Binding::from_session(s)?.is_some() {

@@ -19,6 +19,7 @@ impl Service {
         &self,
         p: SessionRestartParams,
         restart: bool,
+        terminal: Option<&TerminalOptions>,
     ) -> std::result::Result<Value, RpcError> {
         self.sync_managed().map_err(storage)?;
         let record = self.resolve(&p.id)?.record;
@@ -55,7 +56,8 @@ impl Service {
                 "This backend cannot replace resume arguments",
             ));
         }
-        let prepared = backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref())?;
+        let prepared =
+            backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref(), terminal)?;
         if active {
             self.store
                 .disable_managed_recovery(&record.id)
@@ -186,6 +188,7 @@ impl Service {
     }
     pub(super) fn managed_open(
         &self,
+        actor: &Actor,
         mut p: SessionOpenParams,
     ) -> std::result::Result<Value, RpcError> {
         if p.protocol
@@ -246,6 +249,8 @@ impl Service {
         }
         let prepared = backend.prepare(&id, &p)?;
         if let Some(native) = &prepared.native_session_id {
+            // An ended session may not have been observed as ended yet.
+            self.sync_managed().map_err(storage)?;
             match self.store.agent_by_native_id(&prepared.harness, native) {
                 Ok(existing) => {
                     let _ = backend.cleanup(&ManagedSession {
@@ -255,6 +260,31 @@ impl Service {
                         launch: None,
                         auto_resume: false,
                     });
+                    let record = existing.record;
+                    // One conversation keeps one Tower ID: an ended session
+                    // holding it resumes in place.
+                    if record.ownership == "owned"
+                        && record.caps.resume
+                        && matches!(record.status.as_str(), "exited" | "lost")
+                    {
+                        self.session_policy(
+                            actor,
+                            crate::policy::Subject {
+                                id: &record.id,
+                                harness: Some(&record.harness),
+                                cwd: Some(&record.cwd),
+                            },
+                        )?;
+                        return self.managed_restart(
+                            SessionRestartParams {
+                                id: record.id,
+                                mode: None,
+                                args: None,
+                            },
+                            false,
+                            p.terminal.as_ref(),
+                        );
+                    }
                     let mut error = app(
                         "already_managed",
                         "This conversation is already registered; attach or resume its existing Tower ID",
@@ -262,7 +292,7 @@ impl Service {
                     error
                         .data
                         .details
-                        .insert("id".into(), Value::String(existing.record.id));
+                        .insert("id".into(), Value::String(record.id));
                     return Err(error);
                 }
                 Err(tower_store::Error::NotFound) => {}

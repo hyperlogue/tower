@@ -553,6 +553,28 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
         "native-claude-code"
     );
     f.call(&["kill", id]);
+    f.wait(id, "exited");
+    let deferred = f.call(&[
+        "launch",
+        "claude",
+        "--resume",
+        "native-claude-code",
+        "--defer",
+    ]);
+    assert_eq!(deferred["id"], id, "an ended holder resumes in place");
+    let row = f.call(&["get", id]);
+    assert_eq!(row["status"], "starting");
+    assert!(row["pid"].is_null());
+    f.call(&["kill", id]);
+    f.wait(id, "exited");
+    let reopened = f.call(&["launch", "claude", "--resume", "native-claude-code"]);
+    assert_eq!(reopened["id"], id);
+    assert_eq!(
+        f.wait(id, "idle")["native_session_id"],
+        "native-claude-code"
+    );
+    assert_eq!(f.call(&["ls", "--all"]).as_array().unwrap().len(), 1);
+    f.call(&["kill", id]);
 }
 
 #[test]

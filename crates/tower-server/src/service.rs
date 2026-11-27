@@ -1021,7 +1021,7 @@ impl Service {
                         cwd: Some(&cwd),
                     },
                 )?;
-                self.managed_open(p)
+                self.managed_open(&actor, p)
             }
             "session.restart" | "session.resume" => {
                 require(&actor, "admin")?;
@@ -1047,7 +1047,7 @@ impl Service {
                         "Reconnect to Allgather before changing launch settings",
                     ));
                 }
-                self.managed_restart(p, request.method == "session.restart")
+                self.managed_restart(p, request.method == "session.restart", None)
             }
             "session.tags.patch" => {
                 require(&actor, "admin")?;

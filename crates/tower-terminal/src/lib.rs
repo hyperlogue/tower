@@ -248,6 +248,25 @@ fn encode(value: impl Serialize) -> Result<Value> {
         .and_then(serde_json::from_value)
         .map_err(|_| error("internal_error", "Cannot encode terminal session data"))
 }
+fn validate_terminal(options: &tower_protocol::TerminalOptions) -> Result<()> {
+    if options
+        .term
+        .as_deref()
+        .is_some_and(|term| !tower_pool_proto::valid_term(term))
+    {
+        return Err(error("invalid_params", "Invalid terminal type"));
+    }
+    if options
+        .size
+        .is_some_and(|s| s.rows == 0 || s.cols == 0 || s.rows > 256 || s.cols > 512)
+    {
+        return Err(error(
+            "invalid_params",
+            "Terminal size must be 1–256 rows and 1–512 columns",
+        ));
+    }
+    Ok(())
+}
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T> {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
@@ -569,7 +588,7 @@ impl TerminalBackend {
                 {
                     return Ok(None);
                 }
-                let mut prepared = self.prepare_resume(session, None, None)?;
+                let mut prepared = self.prepare_resume(session, None, None, None)?;
                 if state.status == "working" {
                     let mut binding: Binding = decode(&prepared.binding)?;
                     binding.plan.continue_turn = true;
@@ -858,22 +877,7 @@ impl ManagedBackend for TerminalBackend {
             fork: request.resume.as_ref().is_some_and(|s| s.fork),
         };
         if let Some(options) = &request.terminal {
-            if options
-                .term
-                .as_deref()
-                .is_some_and(|term| !tower_pool_proto::valid_term(term))
-            {
-                return Err(error("invalid_params", "Invalid terminal type"));
-            }
-            if options
-                .size
-                .is_some_and(|s| s.rows == 0 || s.cols == 0 || s.rows > 256 || s.cols > 512)
-            {
-                return Err(error(
-                    "invalid_params",
-                    "Terminal size must be 1–256 rows and 1–512 columns",
-                ));
-            }
+            validate_terminal(options)?;
         }
         tower_agents::config::validate(&spec)
             .map_err(|e| error("invalid_params", &e.to_string()))?;
@@ -1079,14 +1083,24 @@ impl ManagedBackend for TerminalBackend {
         session: &ManagedSession,
         mode: Option<&str>,
         args: Option<&[String]>,
+        options: Option<&tower_protocol::TerminalOptions>,
     ) -> Result<PreparedSession> {
-        let mut terminal = session
-            .launch
-            .as_ref()
-            .map(decode::<Plan>)
-            .transpose()?
-            .map_or_default(|p| p.terminal);
-        terminal.defer = false;
+        let terminal = match options {
+            Some(options) => {
+                validate_terminal(options)?;
+                options.clone()
+            }
+            None => {
+                let mut terminal = session
+                    .launch
+                    .as_ref()
+                    .map(decode::<Plan>)
+                    .transpose()?
+                    .map_or_default(|p| p.terminal);
+                terminal.defer = false;
+                terminal
+            }
+        };
         let old = binding(session)?;
         let mut spec = old.plan.spec;
         match contract::read_state(&std::path::Path::new(&old.plan.state_dir).join("state.json")) {
