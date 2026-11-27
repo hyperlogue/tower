@@ -269,14 +269,14 @@ async fn serve(
     let mut stop_signal = false;
     loop {
         tokio::select! {
-            _=commands.stop()=>{stop_signal=true;}
-            _=activity.changed()=>{},
-            result=child.wait(), if child_exit.is_none()=>{
+            _ = commands.stop() => { stop_signal = true; }
+            _ = activity.changed() => {},
+            result = child.wait(), if child_exit.is_none() => {
                 child_exit = Some(result?.code().unwrap_or(128));
                 if stop_confirmed || server.is_none() { return Ok(child_exit.unwrap()); }
                 state.stop_requested = true;
                 let cleaned = server.as_mut().unwrap().shutdown().await.is_ok();
-                drain_observations(&mut observed,state);
+                drain_observations(&mut observed, state);
                 if cleaned {
                     state.private.insert("codex_cleanup_confirmed".into(), true.into());
                     return Ok(child_exit.unwrap());
@@ -287,12 +287,19 @@ async fn serve(
                 state.updated_at = now();
                 publisher.publish(state).await?;
             }
-            accepted=async {tokio::time::sleep_until(accept_after).await;listener.accept().await}=>{
-                if accepted.is_err() {accept_after=tokio::time::Instant::now()+Duration::from_millis(250);}
-                if let Ok((mut stream,_))=accepted && let Ok(permit)=permits.clone().try_acquire_owned() {
-                    let tx=tx.clone();
+            accepted = async {
+                tokio::time::sleep_until(accept_after).await;
+                listener.accept().await
+            } => {
+                if accepted.is_err() {
+                    accept_after = tokio::time::Instant::now() + Duration::from_millis(250);
+                }
+                if let Ok((mut stream, _)) = accepted
+                    && let Ok(permit) = permits.clone().try_acquire_owned()
+                {
+                    let tx = tx.clone();
                     tokio::spawn(async move {
-                        let _permit=permit;
+                        let _permit = permit;
                         let _ = tokio::time::timeout(
                             Duration::from_secs(40),
                             handle_report(&mut stream, tx),
@@ -300,35 +307,98 @@ async fn serve(
                     });
                 }
             }
-            Some(PendingReport { report, ack, stop_reply_written })=rx.recv()=>{
-                if report.harness!=plan.spec.harness || !bool::from(report.token.as_bytes().ct_eq(token.as_bytes())) {let _=ack.send(Err(tower_protocol::RpcError::application("unauthorized","Invalid launcher credential")));continue;}
-                if let Some(text)=report.message {
-                    if text.len()>40*1024 || state.stop_requested {
-                        let _=ack.send(Err(tower_protocol::RpcError::application("delivery_failed","Target session is unavailable"))); continue;
+            Some(PendingReport { report, ack, stop_reply_written }) = rx.recv() => {
+                if report.harness != plan.spec.harness
+                    || !bool::from(report.token.as_bytes().ct_eq(token.as_bytes()))
+                {
+                    let _ = ack.send(Err(tower_protocol::RpcError::application(
+                        "unauthorized",
+                        "Invalid launcher credential"
+                    )));
+                    continue;
+                }
+                if let Some(text) = report.message {
+                    if text.len() > 40 * 1024 || state.stop_requested {
+                        let _ = ack.send(Err(tower_protocol::RpcError::application(
+                            "delivery_failed",
+                            "Target session is unavailable"
+                        )));
+                        continue;
                     }
                     if report.pty_only {
-                        if !daemon || !tower_agents::runtime::injection_allowed(paths,plan.spec.harness){let _=ack.send(Err(tower_protocol::RpcError::application("unsupported","PTY injection is disabled")));continue;}
+                        if !daemon
+                            || !tower_agents::runtime::injection_allowed(paths, plan.spec.harness)
+                        {
+                            let _ = ack.send(Err(tower_protocol::RpcError::application(
+                                "unsupported",
+                                "PTY injection is disabled"
+                            )));
+                            continue;
+                        }
                         match super::injection::proof(state) {
-                            Ok(proof)=>{let paths=paths.clone();let name=plan.id.clone();tokio::spawn(async move{let _=ack.send(super::injection::send(paths,name,proof,text).await.map(Some));});}
-                            Err(e)=>{let _=ack.send(Err(e));}
+                            Ok(proof) => {
+                                let paths = paths.clone();
+                                let name = plan.id.clone();
+                                tokio::spawn(async move {
+                                    let _ = ack.send(
+                                        super::injection::send(paths, name, proof, text)
+                                            .await
+                                            .map(Some)
+                                    );
+                                });
+                            }
+                            Err(e) => { let _ = ack.send(Err(e)); }
                         }
                         continue;
                     }
-                    let thread=state.native.as_ref().map(|n|n.id.clone());
-                    let relay=server.as_ref().map(|s|s.messages.clone());
-                    let mut endpoint=state.private.get("delivery").cloned().and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default();
-                    let endpoint: &mut tower_protocol::DeliveryEndpoint=&mut endpoint;
-                    endpoint.thread_id=thread.clone();
-                    let endpoint=endpoint.clone();
-                    let env=invocation.env.clone();let cwd=plan.spec.cwd.clone();let harness=plan.spec.harness;
+                    let thread = state.native.as_ref().map(|n| n.id.clone());
+                    let relay = server.as_ref().map(|s| s.messages.clone());
+                    let mut endpoint = state
+                        .private
+                        .get("delivery")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let endpoint: &mut tower_protocol::DeliveryEndpoint = &mut endpoint;
+                    endpoint.thread_id = thread.clone();
+                    let endpoint = endpoint.clone();
+                    let env = invocation.env.clone();
+                    let cwd = plan.spec.cwd.clone();
+                    let harness = plan.spec.harness;
                     tokio::spawn(async move {
-                        let result=if let (Some(relay),Some(thread))=(relay,thread) {
-                            let (sender,receiver)=oneshot::channel();
-                            if relay.try_send(super::app_server::Submission{thread,text,result:sender}).is_err(){Err(tower_protocol::RpcError::application("delivery_failed","Relay is unavailable or busy"))}else{
-                                match tokio::time::timeout(Duration::from_secs(10),receiver).await {Ok(Ok(result))=>result,_=>Err(tower_protocol::RpcError::application("delivery_unknown","Relay submission outcome is unknown; do not automatically retry"))}
+                        let result = if let (Some(relay), Some(thread)) = (relay, thread) {
+                            let (sender, receiver) = oneshot::channel();
+                            if relay
+                                .try_send(super::app_server::Submission {
+                                    thread,
+                                    text,
+                                    result: sender
+                                })
+                                .is_err()
+                            {
+                                Err(tower_protocol::RpcError::application(
+                                    "delivery_failed",
+                                    "Relay is unavailable or busy"
+                                ))
+                            } else {
+                                match tokio::time::timeout(Duration::from_secs(10), receiver).await {
+                                    Ok(Ok(result)) => result,
+                                    _ => Err(tower_protocol::RpcError::application(
+                                        "delivery_unknown",
+                                        "Relay submission outcome is unknown; do not automatically retry"
+                                    ))
+                                }
                             }
-                        }else{tower_agents::delivery::send(harness.id(),&endpoint,&text,&env,Path::new(&cwd)).await};
-                        let _=ack.send(result.map(Some));
+                        } else {
+                            tower_agents::delivery::send(
+                                harness.id(),
+                                &endpoint,
+                                &text,
+                                &env,
+                                Path::new(&cwd)
+                            ).await
+                        };
+                        let _ = ack.send(result.map(Some));
                     });
                     continue;
                 }
@@ -336,47 +406,82 @@ async fn serve(
                     state.stop_requested = true;
                     state.updated_at = now();
                     if publisher.write(state).await.is_err() {
-                        let _=ack.send(Err(tower_protocol::RpcError::application("stop_unconfirmed", "Cannot persist stop intent; retry cleanup")));
+                        let _ = ack.send(Err(tower_protocol::RpcError::application(
+                            "stop_unconfirmed",
+                            "Cannot persist stop intent; retry cleanup"
+                        )));
                         continue;
                     }
-                    let cleaned=match &mut server {Some(server)=>server.shutdown().await.is_ok(),None=>true};
-                    drain_observations(&mut observed,state);
+                    let cleaned = match &mut server {
+                        Some(server) => server.shutdown().await.is_ok(),
+                        None => true
+                    };
+                    drain_observations(&mut observed, state);
                     if !cleaned {
                         state.status = "unknown".into();
                         state.detail.error = Some("codex_cleanup_unconfirmed".into());
                         state.seq = state.seq.saturating_add(1);
                         publisher.publish(state).await?;
-                        let _=ack.send(Err(tower_protocol::RpcError::application("stop_unconfirmed","Codex thread cleanup is unconfirmed")));
+                        let _ = ack.send(Err(tower_protocol::RpcError::application(
+                            "stop_unconfirmed",
+                            "Codex thread cleanup is unconfirmed"
+                        )));
                         continue;
                     }
                     state.private.insert("codex_cleanup_confirmed".into(), true.into());
                     if publisher.write(state).await.is_err() {
-                        let _=ack.send(Err(tower_protocol::RpcError::application("stop_unconfirmed", "Cannot persist cleanup confirmation; retry cleanup")));
+                        let _ = ack.send(Err(tower_protocol::RpcError::application(
+                            "stop_unconfirmed",
+                            "Cannot persist cleanup confirmation; retry cleanup"
+                        )));
                         continue;
                     }
                     stop_confirmed = true;
-                    let _=ack.send(Ok(None));
+                    let _ = ack.send(Ok(None));
                     // The embedding runtime can exit as soon as the child does.
                     // Let the socket task finish the stop reply before that happens.
                     if let Some(written) = stop_reply_written { let _ = written.await; }
-                    if let Some(code)=child_exit {return Ok(code);}
+                    if let Some(code) = child_exit { return Ok(code); }
                     tower_pal::terminate_own_group()?;
                     continue;
-                }else if server.is_none() && let Some(event)=report.event
-                    && !(plan.spec.fork && plan.spec.resume.as_ref().is_some_and(|parent|event.native_id.as_ref()==Some(&parent.id))) {
-                    let kind=event.kind;let child=event.child;let before=state.seq;let was_idle=state.status=="idle";activity.apply(state,event,now());
-                    if state.seq!=before && !child {
-                        super::injection::observe_idle(state,kind,was_idle);
-                        if daemon { continue_turn(paths,plan,state); }
-                        if let Some(endpoint)=report.delivery && tower_agents::delivery::validate(&endpoint).is_ok() && endpoint.messaging_socket.is_some() && endpoint.messaging_token.is_some() {
-                            state.private.insert("delivery".into(),serde_json::to_value(endpoint)?);
+                } else if server.is_none()
+                    && let Some(event) = report.event
+                    && !(plan.spec.fork
+                        && plan
+                            .spec
+                            .resume
+                            .as_ref()
+                            .is_some_and(|parent| event.native_id.as_ref() == Some(&parent.id)))
+                {
+                    let kind = event.kind;
+                    let child = event.child;
+                    let before = state.seq;
+                    let was_idle = state.status == "idle";
+                    activity.apply(state, event, now());
+                    if state.seq != before && !child {
+                        super::injection::observe_idle(state, kind, was_idle);
+                        if daemon { continue_turn(paths, plan, state); }
+                        if let Some(endpoint) = report.delivery
+                            && tower_agents::delivery::validate(&endpoint).is_ok()
+                            && endpoint.messaging_socket.is_some()
+                            && endpoint.messaging_token.is_some()
+                        {
+                            state.private.insert("delivery".into(), serde_json::to_value(endpoint)?);
                         }
                     }
                 }
-                publisher.publish(state).await?; let _=ack.send(Ok(None));
+                publisher.publish(state).await?;
+                let _ = ack.send(Ok(None));
             }
-            Some(event)=observed.recv(), if server.is_some()=>{
-                let kind=event.kind;let before=state.seq;let was_idle=state.status=="idle";activity.apply(state,event,now());if state.seq!=before{super::injection::observe_idle(state,kind,was_idle);}publisher.publish(state).await?;
+            Some(event) = observed.recv(), if server.is_some() => {
+                let kind = event.kind;
+                let before = state.seq;
+                let was_idle = state.status == "idle";
+                activity.apply(state, event, now());
+                if state.seq != before {
+                    super::injection::observe_idle(state, kind, was_idle);
+                }
+                publisher.publish(state).await?;
             }
         }
         if server.is_none() && activity.refresh(state, now()) {
