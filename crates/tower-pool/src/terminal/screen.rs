@@ -135,7 +135,13 @@ pub(super) type Line = Vec<Cell>;
 /// letters, box drawing, block elements, Braille and CJK ideographs. They are
 /// the bulk of non-ASCII terminal output and skip grapheme segmentation.
 fn plain(ch: char) -> bool {
-    matches!(ch, '\u{c0}'..='\u{24f}' | '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{4e00}'..='\u{9fff}')
+    matches!(
+        ch,
+        '\u{c0}'..='\u{24f}'
+            | '\u{2500}'..='\u{259f}'
+            | '\u{2800}'..='\u{28ff}'
+            | '\u{4e00}'..='\u{9fff}'
+    )
 }
 
 pub(super) struct Screen {
