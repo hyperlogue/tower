@@ -873,12 +873,11 @@ impl Store {
         let mut records = Vec::with_capacity(data.len());
         for row in &data {
             let r: AgentRecord = serde_json::from_str(row)?;
-            if filter.cwd_prefix.as_ref().is_none_or(|p| {
-                r.cwd == *p
-                    || r.cwd
-                        .strip_prefix(p)
-                        .is_some_and(|tail| p.ends_with('/') || tail.starts_with('/'))
-            }) {
+            if filter
+                .cwd_prefix
+                .as_ref()
+                .is_none_or(|prefix| tower_pal::path_prefix(&r.cwd, prefix))
+            {
                 records.push(r);
             }
         }

@@ -184,9 +184,6 @@ fn attach_journal(conn: &Connection, path: &Path, directory: &Path) -> Result<()
     Ok(())
 }
 
-#[cfg(test)]
-mod tests;
-
 pub struct Relaxed<'a>(MutexGuard<'a, Connection>);
 impl std::ops::Deref for Relaxed<'_> {
     type Target = Connection;
@@ -204,3 +201,6 @@ impl Drop for Relaxed<'_> {
         let _ = self.0.pragma_update(None, "synchronous", "FULL");
     }
 }
+
+#[cfg(test)]
+mod tests;
