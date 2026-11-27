@@ -73,15 +73,23 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
                 result = terminal.read(&mut buf) => {
                     let count = result?;
                     count == 0 || detach.push(&buf[..count], &mut bytes)
-                },
+                }
                 _ = resize.recv() => {
-                    wire::write(&mut write, &Request::Resize { size: dimensions(&terminal)? }).await?;
+                    wire::write(
+                        &mut write,
+                        &Request::Resize {
+                            size: dimensions(&terminal)?,
+                        },
+                    )
+                    .await?;
                     false
-                },
-                _ = tokio::time::sleep_until(detach.deadline.unwrap_or_else(Instant::now).into()), if detach.deadline.is_some() => {
+                }
+                _ = tokio::time::sleep_until(detach.deadline.unwrap_or_else(Instant::now).into()),
+                    if detach.deadline.is_some() =>
+                {
                     detach.expire(&mut bytes);
                     false
-                },
+                }
             };
             if !bytes.is_empty() {
                 wire::data(&mut write, &bytes).await?;
