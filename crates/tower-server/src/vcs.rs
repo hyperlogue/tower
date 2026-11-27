@@ -701,7 +701,11 @@ impl Vcs {
                 {
                     refresh_pending = true;
                 }
-                op.record.result=encode(json!({"checkout_ids":rows.iter().map(|c|&c.id).collect::<Vec<_>>(),"refresh_pending":refresh_pending})).ok();
+                op.record.result = encode(json!({
+                    "checkout_ids": rows.iter().map(|c| &c.id).collect::<Vec<_>>(),
+                    "refresh_pending": refresh_pending,
+                }))
+                .ok();
             }
             Err(error) => {
                 op.record.state =

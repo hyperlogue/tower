@@ -145,7 +145,17 @@ impl Publisher {
                 continue;
             }
             if !self.reconciled.contains(&k) {
-                self.insert("session.cursor",json!({"runtime_id":b.runtime_id,"generation":b.generation,"source_key":b.generation}),format!("source/{k}"),Item::Cursor(b),&mut frames)?;
+                self.insert(
+                    "session.cursor",
+                    json!({
+                        "runtime_id": b.runtime_id,
+                        "generation": b.generation,
+                        "source_key": b.generation,
+                    }),
+                    format!("source/{k}"),
+                    Item::Cursor(b),
+                    &mut frames,
+                )?;
                 continue;
             }
             if !v.pending_events {

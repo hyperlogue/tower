@@ -25,7 +25,13 @@ pub(crate) struct Plan {
 }
 impl Plan {
     pub(crate) fn body(&self) -> serde_json::Value {
-        let mut body = json!({"host_id":self.host_id,"tower_version":self.tower_version,"requested_scopes":self.scopes,"pairing_code":self.pairing_code,"request_id":self.request_id});
+        let mut body = json!({
+            "host_id": self.host_id,
+            "tower_version": self.tower_version,
+            "requested_scopes": self.scopes,
+            "pairing_code": self.pairing_code,
+            "request_id": self.request_id,
+        });
         if let Some(label) = &self.label {
             body["node_label"] = label.clone().into();
         }
@@ -144,7 +150,13 @@ pub(crate) async fn begin(plan: &Plan) -> Result<Enrollment> {
         .json(&plan.body())
         .send()
         .await
-        .map_err(|_| enrollment_error("enrollment_unavailable", "Cannot reach the private Allgather origin; the saved pairing request can be retried"))?;
+        .map_err(|_| {
+            enrollment_error(
+                "enrollment_unavailable",
+                "Cannot reach the private Allgather origin; the saved pairing request can be \
+                 retried",
+            )
+        })?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
         || response.status().is_server_error()
     {

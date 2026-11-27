@@ -123,7 +123,9 @@ impl Service {
                 if record.ownership == "owned" {
                     if record.status == "exited" && old.status != "exited" {
                         methods.push("session.exited");
-                        if matches!(&record.status_detail,Some(Value::Object(d)) if d.get("error")==Some(&Value::String("session_resume_failed".into())))
+                        if let Some(Value::Object(detail)) = &record.status_detail
+                            && detail.get("error")
+                                == Some(&Value::String("session_resume_failed".into()))
                         {
                             methods.push("session.resume_failed");
                         }

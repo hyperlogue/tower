@@ -57,7 +57,16 @@ impl Service {
                 .is_ok_and(|a| a.record.sync_state != "rejected")
             {
                 self.store.set_sync_state(id, "rejected").map_err(storage)?;
-                self.emit("session.sync_rejected",id,serde_json::json!({"reason":reason.chars().filter(|c|!c.is_control()).take(200).collect::<String>()}))?;
+                let reason: String = reason
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect();
+                self.emit(
+                    "session.sync_rejected",
+                    id,
+                    serde_json::json!({"reason": reason}),
+                )?;
             }
         }
         for id in ids {
@@ -417,13 +426,20 @@ impl Service {
         if request.method == "allgather.status" {
             require(actor, "read")?;
             let host = self.store.host().map_err(storage)?;
-            let report =
-                tower_pal::read_private(&self.paths.state.join("allgather-policy-report.json"))
+            let saved = |name: &str| {
+                tower_pal::read_private(&self.paths.state.join(name))
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-            return value(
-                serde_json::json!({"mode":host.mode,"connected":self.connected.load(Ordering::Relaxed),"policy_revision":host.policy_revision,"policy_stale":host.mode=="allgather" && !self.policy_ready(),"last_application":report,"connection_error":tower_pal::read_private(&self.paths.state.join("allgather-connection.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())}),
-            );
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            };
+            let report = saved("allgather-policy-report.json");
+            return value(serde_json::json!({
+                "mode": host.mode,
+                "connected": self.connected.load(Ordering::Relaxed),
+                "policy_revision": host.policy_revision,
+                "policy_stale": host.mode == "allgather" && !self.policy_ready(),
+                "last_application": report,
+                "connection_error": saved("allgather-connection.json"),
+            }));
         }
         require(actor, "admin")?;
         if request.method == "allgather.logout" {
@@ -442,9 +458,11 @@ impl Service {
         self.save_enrollment(&p.key, &url)?;
         tower_pal::remove_private(&self.paths.state.join("allgather-consent.json"))
             .map_err(|_| app("internal_error", "Cannot clear enrollment consent"))?;
-        value(
-            serde_json::json!({"mode":"allgather","connected":false,"policy_pending":!self.policy_ready()}),
-        )
+        value(serde_json::json!({
+            "mode": "allgather",
+            "connected": false,
+            "policy_pending": !self.policy_ready(),
+        }))
     }
     pub(super) fn check_enrollment_origin(&self, url: &str) -> std::result::Result<(), RpcError> {
         let mut config = self.allgather_config.clone();

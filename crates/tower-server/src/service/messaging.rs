@@ -447,7 +447,17 @@ impl Service {
                                 None,
                             )
                             .map_err(storage)?;
-                        self.emit("approval.requested",&a.id,serde_json::json!({"approval_id":a.id,"from":a.from,"to":a.to,"preview":p.body.chars().take(200).collect::<String>(),"required":a.required}))?;
+                        self.emit(
+                            "approval.requested",
+                            &a.id,
+                            serde_json::json!({
+                                "approval_id": a.id,
+                                "from": a.from,
+                                "to": a.to,
+                                "preview": p.body.chars().take(200).collect::<String>(),
+                                "required": a.required,
+                            }),
+                        )?;
                         a
                     };
                     let mut e = app(
@@ -554,7 +564,17 @@ impl Service {
             self.store.put_approval(approval, None).map_err(storage)?;
         }
         let receipt = result?;
-        self.emit("message.delivered",&id,serde_json::json!({"message_id":id,"from":from,"to":target.id,"method":receipt.method,"acknowledgement":receipt.acknowledgement}))?;
+        self.emit(
+            "message.delivered",
+            &id,
+            serde_json::json!({
+                "message_id": id,
+                "from": from,
+                "to": target.id,
+                "method": receipt.method,
+                "acknowledgement": receipt.acknowledgement,
+            }),
+        )?;
         value(MessageResult {
             message_id: id,
             state: "delivered".into(),
@@ -597,7 +617,16 @@ impl Service {
                 .put_approval(approval.clone(), None)
                 .map_err(storage)?;
             if decision != Decision::Ask {
-                self.emit("approval.resolved",&approval.record.id,serde_json::json!({"approval_id":approval.record.id,"from":approval.record.from,"to":approval.record.to,"state":approval.record.state}))?;
+                self.emit(
+                    "approval.resolved",
+                    &approval.record.id,
+                    serde_json::json!({
+                        "approval_id": approval.record.id,
+                        "from": approval.record.from,
+                        "to": approval.record.to,
+                        "state": approval.record.state,
+                    }),
+                )?;
             }
         }
         Ok(())
@@ -666,7 +695,21 @@ impl Service {
             created_at: now_ms(),
         });
         self.store.put_approval(a.clone(), rule).map_err(storage)?;
-        self.emit(if remote{"approval.changed"}else{"approval.resolved"},&a.record.id,serde_json::json!({"approval_id":a.record.id,"state":a.record.state,"from":a.record.from,"to":a.record.to,"required":a.record.required}))?;
+        self.emit(
+            if remote {
+                "approval.changed"
+            } else {
+                "approval.resolved"
+            },
+            &a.record.id,
+            serde_json::json!({
+                "approval_id": a.record.id,
+                "state": a.record.state,
+                "from": a.record.from,
+                "to": a.record.to,
+                "required": a.record.required,
+            }),
+        )?;
         value(a.record)
     }
 }

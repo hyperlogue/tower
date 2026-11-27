@@ -270,7 +270,15 @@ impl Service {
             machine_id: machine_id.clone(),
             scopes,
         };
-        let result = serde_json::json!({"state":"authorized","mode":"allgather","id":response.enrollment_id,"authorization_url":response.authorization_url,"machine_id":machine_id,"node_label":response.node_label,"scopes":consent.scopes});
+        let result = serde_json::json!({
+            "state": "authorized",
+            "mode": "allgather",
+            "id": response.enrollment_id,
+            "authorization_url": response.authorization_url,
+            "machine_id": machine_id,
+            "node_label": response.node_label,
+            "scopes": consent.scopes,
+        });
         p.result = Some(result.clone());
         p.confirmation = Some(confirmation.clone());
         enrollment::check_capacity(&next).map_err(enrollment_storage)?;

@@ -427,9 +427,12 @@ impl Service {
                 .map_err(storage)?;
             let b = RuntimeBinding::from_session(&session)?
                 .ok_or_else(|| invalid("Missing ACP binding"))?;
-            return value(
-                serde_json::json!({"runtime_id":b.runtime_id,"generation":b.generation,"tower_session_id":b.tower_session_id,"owner_id":b.owner_id}),
-            );
+            return value(serde_json::json!({
+                "runtime_id": b.runtime_id,
+                "generation": b.generation,
+                "tower_session_id": b.tower_session_id,
+                "owner_id": b.owner_id,
+            }));
         }
         let namespace =
             serde_json::to_string(&("local", "local")).map_err(|_| invalid("Invalid namespace"))?;
@@ -510,9 +513,18 @@ impl Service {
             let mut launch = request.clone();
             launch.method = "command.execute".into();
             launch.params = value(serde_json::json!({
-                "command_id":p["command_id"],"session_id":p["session_id"],"runtime_id":p["runtime_id"],
-                "generation":p["generation"],"kind":"launch","expires_at":p["expires_at"],
-                "payload":{"harness":p["harness"],"protocol":"acp","cwd":p["cwd"],"generation":p["generation"]}
+                "command_id": p["command_id"],
+                "session_id": p["session_id"],
+                "runtime_id": p["runtime_id"],
+                "generation": p["generation"],
+                "kind": "launch",
+                "expires_at": p["expires_at"],
+                "payload": {
+                    "harness": p["harness"],
+                    "protocol": "acp",
+                    "cwd": p["cwd"],
+                    "generation": p["generation"],
+                },
             }))?;
             self.execution_dispatch_inner(&launch, epoch, protocols, true)?;
         }
@@ -556,9 +568,12 @@ impl Service {
             )?;
         }
         match request.method.as_str() {
-            "acp.open" => value(
-                serde_json::json!({"runtime_id":b.runtime_id,"generation":b.generation,"tower_session_id":b.tower_session_id,"owner_id":b.owner_id}),
-            ),
+            "acp.open" => value(serde_json::json!({
+                "runtime_id": b.runtime_id,
+                "generation": b.generation,
+                "tower_session_id": b.tower_session_id,
+                "owner_id": b.owner_id,
+            })),
             "acp.send" => {
                 let sequence = p["sequence"]
                     .as_u64()

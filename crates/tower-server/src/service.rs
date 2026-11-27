@@ -343,7 +343,18 @@ impl Service {
             tower_pal::remove_private(&self.paths.token_path(&id)?)?;
         }
         for a in self.store.expire_approvals(now)? {
-            self.emit("approval.resolved",&a.id,serde_json::json!({"approval_id":a.id,"state":a.state,"reason":a.reason,"from":a.from,"to":a.to})).map_err(Error::Rpc)?;
+            self.emit(
+                "approval.resolved",
+                &a.id,
+                serde_json::json!({
+                    "approval_id": a.id,
+                    "state": a.state,
+                    "reason": a.reason,
+                    "from": a.from,
+                    "to": a.to,
+                }),
+            )
+            .map_err(Error::Rpc)?;
         }
         self.publish().map_err(Error::Rpc)?;
         Ok(())
@@ -685,7 +696,10 @@ impl Service {
         }
         let (token, expected_id, created_path) = if let Some(existing) = target {
             if existing.record.ownership == "owned"
-                && !matches!(&actor, Actor::Agent {record,strong:true} if record.id==existing.record.id)
+                && !matches!(
+                    &actor,
+                    Actor::Agent { record, strong: true } if record.id == existing.record.id
+                )
             {
                 return Err(app(
                     "denied",
@@ -1186,9 +1200,13 @@ impl Service {
                 let actor_id = actor.id();
                 match actor {
                     Actor::Human => value(serde_json::json!({"id":actor_id,"trust":"local"})),
-                    Actor::Agent { record, strong } => value(
-                        serde_json::json!({"id":actor_id,"display_name":record.display_name,"harness":record.harness,"ownership":record.ownership,"trust":if strong {"strong"} else {"weak"}}),
-                    ),
+                    Actor::Agent { record, strong } => value(serde_json::json!({
+                        "id": actor_id,
+                        "display_name": record.display_name,
+                        "harness": record.harness,
+                        "ownership": record.ownership,
+                        "trust": if strong { "strong" } else { "weak" },
+                    })),
                     Actor::Allgather { scope } => {
                         value(serde_json::json!({"id":"allgather","scope":scope}))
                     }
@@ -1259,10 +1277,10 @@ impl Service {
                 }) {
                     return Err(invalid("Unsupported status update"));
                 }
-                if matches!(&p.display_name,Patch::Set(v) if v.chars().count()>200) {
+                if matches!(&p.display_name, Patch::Set(v) if v.chars().count() > 200) {
                     return Err(invalid("Display name is too long"));
                 }
-                if matches!(&p.detail,Patch::Set(v) if !matches!(v,Value::Object(_))) {
+                if matches!(&p.detail, Patch::Set(v) if !matches!(v, Value::Object(_))) {
                     return Err(invalid("detail must be an object"));
                 }
                 if let Patch::Set(Value::Object(detail)) = &mut p.detail {
@@ -1270,6 +1288,7 @@ impl Service {
                     detail.retain(|key, _| {
                         matches!(key.as_str(), "last_tool" | "model" | "context_tokens")
                     });
+                    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:- ".contains(&b);
                     for (key, v) in detail.iter() {
                         if key == "context_tokens" {
                             if !matches!(v, Value::Number(Number::U64(_) | Number::I64(0..))) {
@@ -1277,8 +1296,10 @@ impl Service {
                                     "context_tokens must be a non-negative integer",
                                 ));
                             }
-                        } else if !matches!(v,Value::String(s) if s.len()<=128 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_./:- ".contains(&b)))
-                        {
+                        } else if !matches!(
+                            v,
+                            Value::String(s) if s.len() <= 128 && s.bytes().all(plain)
+                        ) {
                             return Err(invalid("Invalid operational detail"));
                         }
                     }

@@ -374,9 +374,11 @@ impl Service {
         self.store.checkout_snapshot(since).map_err(storage)
     }
     pub(crate) fn catalog_view(&self) -> std::result::Result<Value, RpcError> {
-        value(
-            serde_json::json!({"catalog":self.store.catalog().map_err(storage)?,"current":self.policy_ready()&&self.catalog_epoch.load(std::sync::atomic::Ordering::Acquire)==self.remote_epoch.load(std::sync::atomic::Ordering::Acquire)}),
-        )
+        use std::sync::atomic::Ordering::Acquire;
+        let catalog = self.store.catalog().map_err(storage)?;
+        let current = self.policy_ready()
+            && self.catalog_epoch.load(Acquire) == self.remote_epoch.load(Acquire);
+        value(serde_json::json!({"catalog": catalog, "current": current}))
     }
 }
 
