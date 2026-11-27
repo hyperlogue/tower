@@ -53,10 +53,14 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(internal(e)),
         };
-        let orphaned: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtimes) OR EXISTS(SELECT 1 FROM commands) OR EXISTS(SELECT 1 FROM events)",
-            [], |row| row.get(0),
-        ).map_err(internal)?;
+        let orphaned: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtimes) OR EXISTS(SELECT 1 FROM commands) OR \
+                 EXISTS(SELECT 1 FROM events)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
         if !existing && (marker.is_some() || orphaned) {
             return Err(error(
                 "journal_lost",
@@ -116,7 +120,15 @@ impl Journal {
     }
     pub(crate) fn validate_new(&self, binding: &Binding, command: &ExecutionCommand) -> Result<()> {
         validate(binding, command)?;
-        let active: bool = self.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM runtimes WHERE namespace=?1 AND logical_session=?2 AND fenced=0 AND runtime_id!=?3)",params![binding.namespace(),binding.session_id,binding.runtime_id],|r|r.get(0)).map_err(internal)?;
+        let active: bool = self
+            .lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtimes WHERE namespace=?1 AND logical_session=?2 \
+                 AND fenced=0 AND runtime_id!=?3)",
+                params![binding.namespace(), binding.session_id, binding.runtime_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
         if active {
             return Err(error(
                 "runtime_conflict",
@@ -168,7 +180,15 @@ impl Journal {
                 "Command receipt capacity exhausted",
             ));
         }
-        let runtime:Option<(String,String,bool)>=tx.query_row("SELECT generation,binding,fenced FROM runtimes WHERE namespace=?1 AND runtime_id=?2",params![namespace,binding.runtime_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(internal)?;
+        let runtime: Option<(String, String, bool)> = tx
+            .query_row(
+                "SELECT generation,binding,fenced FROM runtimes WHERE namespace=?1 AND \
+                 runtime_id=?2",
+                params![namespace, binding.runtime_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
         if let Some((generation, stored, fenced)) = runtime {
             let current: Binding = serde_json::from_str(&stored).map_err(internal)?;
             if generation != binding.generation
@@ -187,7 +207,21 @@ impl Journal {
             if command.kind != "launch" {
                 return Err(error("not_found", "Runtime has not been created"));
             }
-            tx.execute("INSERT INTO runtimes(namespace,runtime_id,generation,logical_session,tower_id,owner_id,binding,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'starting')",params![namespace,binding.runtime_id,binding.generation,binding.session_id,binding.tower_session_id,binding.owner_id,serde_json::to_string(binding).map_err(internal)?]).map_err(internal)?;
+            tx.execute(
+                "INSERT INTO \
+                 runtimes(namespace,runtime_id,generation,logical_session,tower_id,owner_id,\
+                 binding,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'starting')",
+                params![
+                    namespace,
+                    binding.runtime_id,
+                    binding.generation,
+                    binding.session_id,
+                    binding.tower_session_id,
+                    binding.owner_id,
+                    serde_json::to_string(binding).map_err(internal)?
+                ],
+            )
+            .map_err(internal)?;
         }
         if binding.protocol == "terminal" {
             tx.execute(
@@ -213,7 +247,23 @@ impl Journal {
             result: None,
             error: None,
         };
-        tx.execute("INSERT INTO commands(namespace,command_id,runtime_id,generation,fingerprint,kind,expires_at,receipt,receipt_revision,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9)",params![namespace,command.command_id,command.runtime_id,command.generation,fingerprint,command.kind,parse_time(&command.expires_at)? as i64,serde_json::to_string(&receipt).map_err(internal)?,millis() as i64]).map_err(internal)?;
+        tx.execute(
+            "INSERT INTO \
+             commands(namespace,command_id,runtime_id,generation,fingerprint,kind,expires_at,\
+             receipt,receipt_revision,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9)",
+            params![
+                namespace,
+                command.command_id,
+                command.runtime_id,
+                command.generation,
+                fingerprint,
+                command.kind,
+                parse_time(&command.expires_at)? as i64,
+                serde_json::to_string(&receipt).map_err(internal)?,
+                millis() as i64
+            ],
+        )
+        .map_err(internal)?;
         tx.commit().map_err(internal)?;
         Ok(receipt)
     }
@@ -316,7 +366,16 @@ impl Journal {
         runtime_id: &str,
         generation: &str,
     ) -> Result<Binding> {
-        let row:Option<String>=self.lock()?.query_row("SELECT binding FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![namespace,runtime_id,generation],|r|r.get(0)).optional().map_err(internal)?;
+        let row: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT binding FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND \
+                 generation=?3",
+                params![namespace, runtime_id, generation],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
         serde_json::from_str(&row.ok_or_else(|| error("not_found", "Runtime not found"))?)
             .map_err(internal)
     }
@@ -336,7 +395,12 @@ impl Journal {
         namespace: Option<&str>,
     ) -> Result<Vec<tower_sessions::execution::RuntimeView>> {
         let conn = self.lock()?;
-        let mut q=conn.prepare("SELECT binding,state,fenced,termination,metadata,next_sequence>ack_sequence+1 FROM runtimes WHERE ?1 IS NULL OR namespace=?1 ORDER BY rowid").map_err(internal)?;
+        let mut q = conn
+            .prepare(
+                "SELECT binding,state,fenced,termination,metadata,next_sequence>ack_sequence+1 \
+                 FROM runtimes WHERE ?1 IS NULL OR namespace=?1 ORDER BY rowid",
+            )
+            .map_err(internal)?;
         q.query_map(params![namespace], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -367,12 +431,28 @@ impl Journal {
         binding: &Binding,
         observation: &serde_json::Value,
     ) -> Result<()> {
-        self.lock()?.execute("UPDATE runtimes SET metadata=json_set(metadata,'$.observation',json(?1)) WHERE namespace=?2 AND runtime_id=?3 AND generation=?4", params![serde_json::to_string(observation).map_err(internal)?,binding.namespace(),binding.runtime_id,binding.generation]).map_err(internal)?;
+        self.lock()?
+            .execute(
+                "UPDATE runtimes SET metadata=json_set(metadata,'$.observation',json(?1)) WHERE \
+                 namespace=?2 AND runtime_id=?3 AND generation=?4",
+                params![
+                    serde_json::to_string(observation).map_err(internal)?,
+                    binding.namespace(),
+                    binding.runtime_id,
+                    binding.generation
+                ],
+            )
+            .map_err(internal)?;
         Ok(())
     }
     pub(crate) fn unsettled(&self, binding: &Binding) -> Result<Vec<(String, ExecutionReceipt)>> {
         let conn = self.lock()?;
-        let mut q = conn.prepare("SELECT kind,receipt FROM commands WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND json_extract(receipt,'$.dispatch.state')!='finished'").map_err(internal)?;
+        let mut q = conn
+            .prepare(
+                "SELECT kind,receipt FROM commands WHERE namespace=?1 AND runtime_id=?2 AND \
+                 generation=?3 AND json_extract(receipt,'$.dispatch.state')!='finished'",
+            )
+            .map_err(internal)?;
         q.query_map(
             params![binding.namespace(), binding.runtime_id, binding.generation],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -385,15 +465,35 @@ impl Journal {
         .collect()
     }
     pub(crate) fn metadata(&self, binding: &Binding) -> Result<serde_json::Value> {
-        let json:String=self.lock()?.query_row("SELECT metadata FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![binding.namespace(),binding.runtime_id,binding.generation],|r|r.get(0)).map_err(internal)?;
+        let json: String = self
+            .lock()?
+            .query_row(
+                "SELECT metadata FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND \
+                 generation=?3",
+                params![binding.namespace(), binding.runtime_id, binding.generation],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
         serde_json::from_str(&json).map_err(internal)
     }
     pub(crate) fn state(&self, binding: &Binding) -> Result<(String, bool, String)> {
-        self.lock()?.query_row("SELECT state,fenced,termination FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3", params![binding.namespace(),binding.runtime_id,binding.generation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)
+        self.lock()?
+            .query_row(
+                "SELECT state,fenced,termination FROM runtimes WHERE namespace=?1 AND \
+                 runtime_id=?2 AND generation=?3",
+                params![binding.namespace(), binding.runtime_id, binding.generation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)
     }
     pub(crate) fn losses(&self, namespace: &str) -> Result<Vec<RuntimeLoss>> {
         let conn = self.lock()?;
-        let mut q=conn.prepare("SELECT loss FROM runtimes WHERE namespace=?1 AND loss IS NOT NULL AND json_extract(loss,'$.report_revision')>loss_ack LIMIT 32").map_err(internal)?;
+        let mut q = conn
+            .prepare(
+                "SELECT loss FROM runtimes WHERE namespace=?1 AND loss IS NOT NULL AND \
+                 json_extract(loss,'$.report_revision')>loss_ack LIMIT 32",
+            )
+            .map_err(internal)?;
         q.query_map([namespace], |r| r.get::<_, String>(0))
             .map_err(internal)?
             .map(|r| serde_json::from_str(&r.map_err(internal)?).map_err(internal))
@@ -406,7 +506,21 @@ impl Journal {
         revision: u64,
     ) -> Result<()> {
         let revision = i64::try_from(revision).map_err(internal)?;
-        let changed=self.lock()?.execute("UPDATE runtimes SET loss_ack=max(loss_ack,?1) WHERE namespace=?2 AND runtime_id=?3 AND generation=?4 AND json_extract(loss,'$.loss_id')=?5 AND json_extract(loss,'$.report_revision')>=?1",params![revision,binding.namespace(),binding.runtime_id,binding.generation,id]).map_err(internal)?;
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE runtimes SET loss_ack=max(loss_ack,?1) WHERE namespace=?2 AND \
+                 runtime_id=?3 AND generation=?4 AND json_extract(loss,'$.loss_id')=?5 AND \
+                 json_extract(loss,'$.report_revision')>=?1",
+                params![
+                    revision,
+                    binding.namespace(),
+                    binding.runtime_id,
+                    binding.generation,
+                    id
+                ],
+            )
+            .map_err(internal)?;
         if changed != 1 {
             return Err(error(
                 "invalid_ack",
@@ -423,7 +537,13 @@ impl Journal {
         );
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(internal)?;
-        let mut q=tx.prepare("SELECT c.namespace,c.receipt FROM commands c JOIN runtimes r ON r.namespace=c.namespace AND r.runtime_id=c.runtime_id WHERE r.ended_at<?1 AND c.kind!='' AND c.ack_revision>=c.receipt_revision LIMIT 1000").map_err(internal)?;
+        let mut q = tx
+            .prepare(
+                "SELECT c.namespace,c.receipt FROM commands c JOIN runtimes r ON \
+                 r.namespace=c.namespace AND r.runtime_id=c.runtime_id WHERE r.ended_at<?1 AND \
+                 c.kind!='' AND c.ack_revision>=c.receipt_revision LIMIT 1000",
+            )
+            .map_err(internal)?;
         let rows = q
             .query_map([cutoff as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -445,7 +565,12 @@ impl Journal {
                 e.message = "Execution did not complete successfully".into();
             }
             save_receipt(&tx, &namespace, &receipt)?;
-            tx.execute("UPDATE commands SET kind='',payload=NULL,expires_at=0,created_at=0 WHERE namespace=?1 AND command_id=?2",params![namespace,receipt.command_id]).map_err(internal)?;
+            tx.execute(
+                "UPDATE commands SET kind='',payload=NULL,expires_at=0,created_at=0 WHERE \
+                 namespace=?1 AND command_id=?2",
+                params![namespace, receipt.command_id],
+            )
+            .map_err(internal)?;
         }
         tx.commit().map_err(internal)?;
         Ok(())
@@ -456,7 +581,20 @@ impl Journal {
         state: &str,
         metadata: &serde_json::Value,
     ) -> Result<()> {
-        let changed=self.lock()?.execute("UPDATE runtimes SET state=?1,metadata=?2 WHERE namespace=?3 AND runtime_id=?4 AND generation=?5 AND fenced=0",params![state,serde_json::to_string(metadata).map_err(internal)?,binding.namespace(),binding.runtime_id,binding.generation]).map_err(internal)?;
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE runtimes SET state=?1,metadata=?2 WHERE namespace=?3 AND runtime_id=?4 \
+                 AND generation=?5 AND fenced=0",
+                params![
+                    state,
+                    serde_json::to_string(metadata).map_err(internal)?,
+                    binding.namespace(),
+                    binding.runtime_id,
+                    binding.generation
+                ],
+            )
+            .map_err(internal)?;
         if changed != 1 {
             return Err(error("runtime_fenced", "Runtime is no longer writable"));
         }
@@ -466,7 +604,19 @@ impl Journal {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(internal)?;
         ensure_live(&tx, binding)?;
-        let (receipt,expires):(String,i64)=tx.query_row("SELECT receipt,expires_at FROM commands WHERE namespace=?1 AND command_id=?2 AND runtime_id=?3 AND generation=?4",params![binding.namespace(),command_id,binding.runtime_id,binding.generation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(internal)?;
+        let (receipt, expires): (String, i64) = tx
+            .query_row(
+                "SELECT receipt,expires_at FROM commands WHERE namespace=?1 AND command_id=?2 AND \
+                 runtime_id=?3 AND generation=?4",
+                params![
+                    binding.namespace(),
+                    command_id,
+                    binding.runtime_id,
+                    binding.generation
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(internal)?;
         let mut receipt: ExecutionReceipt = serde_json::from_str(&receipt).map_err(internal)?;
         if receipt.dispatch.state != "not_started" {
             return Ok(false);
@@ -501,7 +651,12 @@ impl Journal {
     }
     pub(crate) fn receipt_updates(&self, namespace: &str) -> Result<Vec<ExecutionReceipt>> {
         let conn = self.lock()?;
-        let mut query=conn.prepare("SELECT receipt FROM commands WHERE namespace=?1 AND receipt_revision>ack_revision ORDER BY created_at LIMIT 32").map_err(internal)?;
+        let mut query = conn
+            .prepare(
+                "SELECT receipt FROM commands WHERE namespace=?1 AND \
+                 receipt_revision>ack_revision ORDER BY created_at LIMIT 32",
+            )
+            .map_err(internal)?;
         query
             .query_map([namespace], |r| r.get::<_, String>(0))
             .map_err(internal)?
@@ -515,7 +670,14 @@ impl Journal {
         revision: u64,
     ) -> Result<()> {
         let revision = i64::try_from(revision).map_err(internal)?;
-        let changed=self.lock()?.execute("UPDATE commands SET ack_revision=max(ack_revision,?3) WHERE namespace=?1 AND command_id=?2 AND receipt_revision>=?3",params![namespace,command_id,revision]).map_err(internal)?;
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE commands SET ack_revision=max(ack_revision,?3) WHERE namespace=?1 AND \
+                 command_id=?2 AND receipt_revision>=?3",
+                params![namespace, command_id, revision],
+            )
+            .map_err(internal)?;
         if changed != 1 {
             return Err(error("invalid_ack", "Receipt ACK exceeds durable evidence"));
         }
@@ -530,11 +692,14 @@ impl Journal {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(internal)?;
-        let sequence: i64 = tx.query_row(
-            "SELECT next_sequence FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",
-            params![binding.namespace(), binding.runtime_id, binding.generation],
-            |r| r.get(0),
-        ).map_err(internal)?;
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT next_sequence FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND \
+                 generation=?3",
+                params![binding.namespace(), binding.runtime_id, binding.generation],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
         if sequence <= 0 || sequence == i64::MAX {
             return Err(error("runtime_capacity", "Event sequence exhausted"));
         }
@@ -567,8 +732,27 @@ impl Journal {
                 "Durable event capacity exhausted before sequence allocation",
             ));
         }
-        tx.execute("INSERT INTO events(namespace,runtime_id,generation,sequence,event_key,body,bytes,control) VALUES(?1,?2,?3,?4,?5,?6,?7,1)",params![binding.namespace(),binding.runtime_id,binding.generation,sequence,event.key,body,bytes]).map_err(internal)?;
-        tx.execute("UPDATE runtimes SET next_sequence=next_sequence+1,control_bytes=control_bytes+?1 WHERE namespace=?2 AND runtime_id=?3",params![bytes,binding.namespace(),binding.runtime_id]).map_err(internal)?;
+        tx.execute(
+            "INSERT INTO \
+             events(namespace,runtime_id,generation,sequence,event_key,body,bytes,control) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+            params![
+                binding.namespace(),
+                binding.runtime_id,
+                binding.generation,
+                sequence,
+                event.key,
+                body,
+                bytes
+            ],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE runtimes SET next_sequence=next_sequence+1,control_bytes=control_bytes+?1 \
+             WHERE namespace=?2 AND runtime_id=?3",
+            params![bytes, binding.namespace(), binding.runtime_id],
+        )
+        .map_err(internal)?;
         tx.execute(
             "UPDATE runtime_counters SET control_bytes=control_bytes+?1 WHERE id=1",
             [bytes],
@@ -579,7 +763,12 @@ impl Journal {
     }
     pub(crate) fn batch(&self, binding: &Binding) -> Result<Option<RuntimeEvents>> {
         let conn = self.lock()?;
-        let mut query=conn.prepare("SELECT body FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 ORDER BY sequence LIMIT 200").map_err(internal)?;
+        let mut query = conn
+            .prepare(
+                "SELECT body FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 \
+                 ORDER BY sequence LIMIT 200",
+            )
+            .map_err(internal)?;
         let mut events = Vec::new();
         let mut bytes = 0usize;
         for row in query
@@ -607,7 +796,15 @@ impl Journal {
         }))
     }
     pub(crate) fn cursor(&self, binding: &Binding) -> Result<RuntimeCursor> {
-        let (cursor,key,coverage):(i64,Option<String>,String)=self.lock()?.query_row("SELECT ack_sequence,ack_key,coverage FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![binding.namespace(),binding.runtime_id,binding.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)?;
+        let (cursor, key, coverage): (i64, Option<String>, String) = self
+            .lock()?
+            .query_row(
+                "SELECT ack_sequence,ack_key,coverage FROM runtimes WHERE namespace=?1 AND \
+                 runtime_id=?2 AND generation=?3",
+                params![binding.namespace(), binding.runtime_id, binding.generation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)?;
         Ok(RuntimeCursor {
             runtime_id: binding.runtime_id.clone(),
             generation: binding.generation.clone(),
@@ -633,7 +830,14 @@ impl Journal {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(internal)?;
-        let (ack,next,ack_key):(i64,i64,Option<String>)=tx.query_row("SELECT ack_sequence,next_sequence,ack_key FROM runtimes WHERE namespace=?1 AND runtime_id=?2 AND generation=?3",params![binding.namespace(),binding.runtime_id,binding.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)?;
+        let (ack, next, ack_key): (i64, i64, Option<String>) = tx
+            .query_row(
+                "SELECT ack_sequence,next_sequence,ack_key FROM runtimes WHERE namespace=?1 AND \
+                 runtime_id=?2 AND generation=?3",
+                params![binding.namespace(), binding.runtime_id, binding.generation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)?;
         let cursor_seq = i64::try_from(cursor.cursor).map_err(internal)?;
         if cursor_seq < ack {
             return Err(error(
@@ -656,17 +860,70 @@ impl Journal {
                 "Receiver cursor exceeds the durable journal",
             ));
         }
-        let expected:String=tx.query_row("SELECT event_key FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND sequence=?4",params![binding.namespace(),binding.runtime_id,binding.generation,cursor_seq],|r|r.get(0)).map_err(internal)?;
+        let expected: String = tx
+            .query_row(
+                "SELECT event_key FROM events WHERE namespace=?1 AND runtime_id=?2 AND \
+                 generation=?3 AND sequence=?4",
+                params![
+                    binding.namespace(),
+                    binding.runtime_id,
+                    binding.generation,
+                    cursor_seq
+                ],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
         if cursor.last_event_key.as_deref() != Some(&expected) {
             return Err(error(
                 "history_conflict",
                 "Receiver event identity does not match the journal",
             ));
         }
-        let (bytes,control):(i64,i64)=tx.query_row("SELECT coalesce(sum(CASE WHEN control=0 THEN bytes ELSE 0 END),0),coalesce(sum(CASE WHEN control=1 THEN bytes ELSE 0 END),0) FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND sequence<=?4",params![binding.namespace(),binding.runtime_id,binding.generation,cursor_seq],|r|Ok((r.get(0)?,r.get(1)?))).map_err(internal)?;
-        tx.execute("DELETE FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND sequence<=?4",params![binding.namespace(),binding.runtime_id,binding.generation,cursor_seq]).map_err(internal)?;
-        tx.execute("UPDATE runtimes SET ack_sequence=?1,ack_key=?2,spool_bytes=spool_bytes-?3,control_bytes=control_bytes-?4 WHERE namespace=?5 AND runtime_id=?6",params![cursor_seq,expected,bytes,control,binding.namespace(),binding.runtime_id]).map_err(internal)?;
-        tx.execute("UPDATE runtime_counters SET spool_bytes=spool_bytes-?1,control_bytes=control_bytes-?2 WHERE id=1",params![bytes,control]).map_err(internal)?;
+        let (bytes, control): (i64, i64) = tx
+            .query_row(
+                "SELECT coalesce(sum(CASE WHEN control=0 THEN bytes ELSE 0 \
+                 END),0),coalesce(sum(CASE WHEN control=1 THEN bytes ELSE 0 END),0) FROM events \
+                 WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND sequence<=?4",
+                params![
+                    binding.namespace(),
+                    binding.runtime_id,
+                    binding.generation,
+                    cursor_seq
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(internal)?;
+        tx.execute(
+            "DELETE FROM events WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND \
+             sequence<=?4",
+            params![
+                binding.namespace(),
+                binding.runtime_id,
+                binding.generation,
+                cursor_seq
+            ],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE runtimes SET \
+             ack_sequence=?1,ack_key=?2,spool_bytes=spool_bytes-?3,control_bytes=control_bytes-?4 \
+             WHERE namespace=?5 AND runtime_id=?6",
+            params![
+                cursor_seq,
+                expected,
+                bytes,
+                control,
+                binding.namespace(),
+                binding.runtime_id
+            ],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE runtime_counters SET \
+             spool_bytes=spool_bytes-?1,control_bytes=control_bytes-?2 WHERE id=1",
+            params![bytes, control],
+        )
+        .map_err(internal)?;
         tx.commit().map_err(internal)?;
         Ok(())
     }
@@ -722,7 +979,12 @@ fn fence_tx(
         loss.termination = "confirmed".into();
         loss.observed_at = timestamp();
     }
-    let mut query=tx.prepare("SELECT receipt FROM commands WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 AND json_extract(receipt,'$.dispatch.state')!='finished'").map_err(internal)?;
+    let mut query = tx
+        .prepare(
+            "SELECT receipt FROM commands WHERE namespace=?1 AND runtime_id=?2 AND generation=?3 \
+             AND json_extract(receipt,'$.dispatch.state')!='finished'",
+        )
+        .map_err(internal)?;
     let receipts = query
         .query_map(
             params![binding.namespace(), binding.runtime_id, binding.generation],
@@ -760,7 +1022,29 @@ fn fence_tx(
         params![binding.namespace(), binding.runtime_id, binding.generation],
     )
     .map_err(internal)?;
-    tx.execute("UPDATE runtimes SET fenced=1,state='ended',termination=?1,loss=?2,ended_at=coalesce(ended_at,?3),metadata=json_set(metadata,'$.error',?7) WHERE namespace=?4 AND runtime_id=?5 AND generation=?6",params![loss.termination,serde_json::to_string(&loss).map_err(internal)?,millis() as i64,binding.namespace(),binding.runtime_id,binding.generation,if matches!(loss.reason.as_str(),"local_stop"|"server_restart"|"stop_runtime"){None}else{Some(&loss.reason)}]).map_err(internal)?;
+    tx.execute(
+        "UPDATE runtimes SET \
+         fenced=1,state='ended',termination=?1,loss=?2,ended_at=coalesce(ended_at,?3),\
+         metadata=json_set(metadata,'$.error',?7) WHERE namespace=?4 AND runtime_id=?5 AND \
+         generation=?6",
+        params![
+            loss.termination,
+            serde_json::to_string(&loss).map_err(internal)?,
+            millis() as i64,
+            binding.namespace(),
+            binding.runtime_id,
+            binding.generation,
+            if matches!(
+                loss.reason.as_str(),
+                "local_stop" | "server_restart" | "stop_runtime"
+            ) {
+                None
+            } else {
+                Some(&loss.reason)
+            }
+        ],
+    )
+    .map_err(internal)?;
     Ok(loss)
 }
 fn finish_dispatch_tx(
@@ -771,7 +1055,19 @@ fn finish_dispatch_tx(
     result: Option<ExecutionResult>,
     failure: Option<ExecutionError>,
 ) -> Result<ExecutionReceipt> {
-    let json:String=tx.query_row("SELECT receipt FROM commands WHERE namespace=?1 AND command_id=?2 AND runtime_id=?3 AND generation=?4",params![binding.namespace(),command_id,binding.runtime_id,binding.generation],|r|r.get(0)).map_err(internal)?;
+    let json: String = tx
+        .query_row(
+            "SELECT receipt FROM commands WHERE namespace=?1 AND command_id=?2 AND runtime_id=?3 \
+             AND generation=?4",
+            params![
+                binding.namespace(),
+                command_id,
+                binding.runtime_id,
+                binding.generation
+            ],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     let mut receipt: ExecutionReceipt = serde_json::from_str(&json).map_err(internal)?;
     if receipt.dispatch.state == "finished" {
         return Ok(receipt);
