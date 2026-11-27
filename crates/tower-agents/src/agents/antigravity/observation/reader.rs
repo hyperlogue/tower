@@ -81,7 +81,13 @@ impl Reader {
             let read = || -> rusqlite::Result<Option<String>> {
                 let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 conn.busy_timeout(Duration::ZERO)?;
-                conn.query_row("SELECT substr(coalesce(title,''),1,200) FROM conversation_summaries WHERE conversation_id=?1",[&self.id],|r|r.get(0)).optional()
+                conn.query_row(
+                    "SELECT substr(coalesce(title,''),1,200) FROM conversation_summaries WHERE \
+                     conversation_id=?1",
+                    [&self.id],
+                    |r| r.get(0),
+                )
+                .optional()
             };
             if let Ok(title) = read() {
                 self.title = title
@@ -245,7 +251,10 @@ impl Tasks {
             )?;
             fold_task(&mut unfinished, id, status, details)?;
         }
-        let mut query=tx.prepare("SELECT idx,status,coalesce(length(task_details),0) FROM steps WHERE idx>?1 ORDER BY idx LIMIT 10000")?;
+        let mut query = tx.prepare(
+            "SELECT idx,status,coalesce(length(task_details),0) FROM steps WHERE idx>?1 ORDER BY \
+             idx LIMIT 10000",
+        )?;
         let mut rows = query.query([through])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
