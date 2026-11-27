@@ -486,12 +486,24 @@ fn start_background(mut command: Command) -> io::Result<()> {
         .env_remove("CODEX_SESSION_ID")
         .status()
         .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound && program.as_ref().is_some_and(|name| {
-                [super::Program::Server, super::Program::Cli, super::Program::TerminalPool]
-                    .iter().any(|p| name == p.name())
-            }) {
-                io::Error::new(error.kind(), "Missing Tower companion. Install tower, tower-cli, and tower-terminal-pool together in one directory.")
-            } else { error }
+            let companion = program.as_ref().is_some_and(|name| {
+                [
+                    super::Program::Server,
+                    super::Program::Cli,
+                    super::Program::TerminalPool,
+                ]
+                .iter()
+                .any(|p| name == p.name())
+            });
+            if error.kind() == io::ErrorKind::NotFound && companion {
+                io::Error::new(
+                    error.kind(),
+                    "Missing Tower companion. Install tower, tower-cli, and \
+                     tower-terminal-pool together in one directory.",
+                )
+            } else {
+                error
+            }
         })?;
     if status.success() {
         Ok(())
@@ -561,12 +573,10 @@ fn process_identity_detail(pid: u32, include_exited: bool) -> io::Result<Process
 }
 
 pub fn make_executable(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 pub fn owned_socket(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
     let metadata = fs::metadata(path)?;
     if !metadata.file_type().is_socket() || metadata.uid() != uid() {
         return Err(denied("socket is not owned by the current user"));

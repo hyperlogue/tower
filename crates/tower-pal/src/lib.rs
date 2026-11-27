@@ -4,11 +4,12 @@ use std::{
     env, io,
     path::{Path, PathBuf},
 };
-#[cfg(unix)]
+#[cfg(not(unix))]
+compile_error!("tower currently supports Linux and macOS");
+
 mod program;
 pub use program::Program;
 mod unix;
-#[cfg(unix)]
 pub use unix::*;
 mod watch;
 pub use watch::{FileWatch, PathWatch, TreeWatch};
@@ -20,13 +21,11 @@ pub use command::*;
 pub use process::*;
 mod services;
 pub use services::*;
-#[cfg(all(unix, feature = "terminal"))]
+#[cfg(feature = "terminal")]
 #[allow(unsafe_code)]
 mod pty;
-#[cfg(all(unix, feature = "terminal"))]
+#[cfg(feature = "terminal")]
 pub use pty::*;
-#[cfg(not(unix))]
-compile_error!("tower currently supports Linux and macOS");
 
 fn home() -> io::Result<PathBuf> {
     env::var_os("HOME")
