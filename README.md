@@ -15,7 +15,7 @@
 
 AI coding agents thrive in terminal environments (TUIs), but connecting them to modern web applications, dashboards, and orchestrators traditionally requires brittle terminal scraping, orphaned processes, and zero observability.
 
-**Tower** bridges this gap. Built in pure Rust (edition 2024) with a custom zero-dependency terminal emulator and multiplexer, Tower serves as the headless control plane between your frontends and local agent harnesses. It provides real-time session streaming, native ACP forwarding, message approvals, Git worktree isolation, and crash resilience.
+**Tower** bridges this gap. Built in pure Rust (edition 2024) with its own terminal emulator and multiplexer, Tower serves as the headless control plane between your frontends and local agent harnesses. It provides real-time session streaming, native ACP forwarding, message approvals, Git worktree isolation, and crash resilience.
 
 ```
 ┌────────────────────────────────────────────────────────┐
@@ -41,7 +41,7 @@ AI coding agents thrive in terminal environments (TUIs), but connecting them to 
 - **Real-Time Observability**: Loopback HTTP and SSE stream state deltas, tool activity, and instant `needs_attention` flags (waiting for input, approval required, or unexpected exit).
 - **Enterprise Governance**: Granular message routing rules, private UDS tokens, and audited message approvals.
 - **Isolated Worktree Lifecycle**: Two-phase (prepare/execute) Git worktree operations prevent repository corruption, with forwarded SSH-agent support.
-- **Zero-Downtime Daemon Upgrades**: Hot-upgrade the multiplexer (`tower-cli pool upgrade`) without terminating active sessions or dropping model conversations.
+- **Upgrades That Keep Conversations**: Terminal sessions run in the multiplexer, so restarting or upgrading the daemon leaves them untouched. Upgrading the multiplexer itself (`tower-cli pool upgrade`) restarts its sessions, which resume their conversations.
 - **Fleet Sync**: Optional Allgather pairing for remote status projection and centralized policy enforcement.
 
 ## Architecture
@@ -248,6 +248,7 @@ cargo test -p tower@0.1.0 --test agents
 - **`tower-server`**: Core daemon for registry, governance, approvals, and HTTP/SSE.
 - **`tower-pool`** / **`tower-pool-proto`**: Terminal multiplexer and IPC protocol.
 - **`tower-terminal`**: Terminal backend adapter and PTY attach client.
+- **`tower-sessions`**: Interfaces a session backend implements, and the session types they share.
 - **`tower-launcher`**: Per-session agent supervisor and the API for programs that embed it.
 - **`tower-agents`**: Launchers, hooks, and adapters for nine harnesses.
 - **`tower-runtime`**: ACP process proxy, terminal lifecycle, and execution journal.
@@ -255,6 +256,7 @@ cargo test -p tower@0.1.0 --test agents
 - **`tower-store`**: SQLite state persistence, policy snapshots, and sync state.
 - **`tower-pal`**: Platform abstractions for terminal, IPC, and processes.
 - **`tower-clipboard`**: Image clipboard transfer broker.
+- **`tower-allgather`**: Allgather configuration, endpoint validation, and pairing codes.
 - **`tower-protocol`**: Public local JSON-RPC contract and types; its `framing` feature adds the socket framing.
 - **`tower-client`**: Client for the daemon's local socket, used by `tower-cli` and other programs.
 
