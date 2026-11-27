@@ -489,10 +489,20 @@ async fn run_inner(
             _ = async {
                 if observe_now { return }
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { std::future::pending().await },
-                    // An observation tolerated as not yet running is settled once the grace period ends.
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    // An observation tolerated as not yet running is settled once the
+                    // grace period ends.
                     _ = tokio::time::sleep_until(grace), if grace_pending => {}
-                    _ = async { match unavailable_until { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {}
+                    _ = async {
+                        match unavailable_until {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                 }
             } => {
                 observe_now = false;
