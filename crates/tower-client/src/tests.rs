@@ -135,6 +135,23 @@ async fn close_distinguishes_complete_partial_and_queued_frames() {
 }
 
 #[tokio::test]
+async fn a_request_over_the_daemon_limit_fails_without_reaching_the_socket() {
+    let (connection, mut peer) = socket();
+    let handle = connection.handle();
+    let large = "x".repeat(tower_protocol::MAX_FRAME_BYTES);
+    assert!(matches!(
+        handle.call("large", &large).await,
+        Err(Error::NotSent(e)) if e.kind() == io::ErrorKind::InvalidData
+    ));
+    // An ACP envelope may be larger, and the connection is still usable.
+    let acp = call(&connection, "acp.send");
+    let request = receive(&mut peer).await;
+    assert_eq!(request["method"], "acp.send");
+    reply(&mut peer, &request, Json::Null).await;
+    assert!(acp.await.unwrap().is_ok());
+}
+
+#[tokio::test]
 async fn timeout_only_ends_its_call() {
     let (connection, mut peer) = socket();
     let timed = call(&connection, "timed");

@@ -310,10 +310,12 @@ impl Handle {
         let request = request(seq, &shared.context, method, params)?;
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(b'\n');
-        if bytes.len() > tower_protocol::MAX_RESPONSE_BYTES {
+        // The daemon ends a connection that sends it more, and every call
+        // on the connection with it.
+        if bytes.len() > tower_protocol::frame_limit(method) {
             return Err(Error::NotSent(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "RPC result exceeds limit",
+                "RPC request exceeds limit",
             )));
         }
         let (reply, rx) = oneshot::channel();
