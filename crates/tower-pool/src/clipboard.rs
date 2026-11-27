@@ -143,13 +143,34 @@ impl Clipboard {
             let tx = self.send.clone();
             let name = self.name.clone();
             let task = tokio::spawn(async move {
-                let result=async{
-                    let lease = lease.ok_or_else(|| tower_protocol::RpcError::application("clipboard_unavailable", "This attachment has no clipboard provider"))?;
-                    let image:ClipboardImage=call(Path::new(&config.socket),"clipboard.fetch",json!({"lease":lease.lease}),&CallerContext::default()).await?;
-                    let image:ClipboardImage=call(Path::new(&config.socket),"clipboard.claim",json!({"lease":lease.lease,"paste_id":image.paste_id}),&CallerContext::default()).await?;
-                    if config.mode==ClipboardMode::NativeKey {let _:serde_json::Value=call(Path::new(&config.socket),"clipboard.activate",json!({"id":name,"generation":config.generation,"lease":lease.lease,"paste_id":image.paste_id}),&CallerContext::default()).await?;}
+                let result = async {
+                    let socket = Path::new(&config.socket);
+                    let context = CallerContext::default();
+                    let lease = lease.ok_or_else(|| {
+                        tower_protocol::RpcError::application(
+                            "clipboard_unavailable",
+                            "This attachment has no clipboard provider",
+                        )
+                    })?;
+                    let fetch = json!({"lease": lease.lease});
+                    let image: ClipboardImage =
+                        call(socket, "clipboard.fetch", fetch, &context).await?;
+                    let claim = json!({"lease": lease.lease, "paste_id": image.paste_id});
+                    let image: ClipboardImage =
+                        call(socket, "clipboard.claim", claim, &context).await?;
+                    if config.mode == ClipboardMode::NativeKey {
+                        let activate = json!({
+                            "id": name,
+                            "generation": config.generation,
+                            "lease": lease.lease,
+                            "paste_id": image.paste_id,
+                        });
+                        let _: serde_json::Value =
+                            call(socket, "clipboard.activate", activate, &context).await?;
+                    }
                     Ok(image)
-                }.await;
+                }
+                .await;
                 let _ = tx.send(Event::Ready { id, result }).await;
             });
             self.active = Some(Active {
