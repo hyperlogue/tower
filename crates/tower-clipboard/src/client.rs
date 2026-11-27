@@ -70,7 +70,17 @@ pub async fn call<T: DeserializeOwned>(
     context: &CallerContext,
 ) -> Result<T> {
     let mut stream = tower_pal::connect(socket).await.map_err(internal)?;
-    write(&mut stream,&json!({"jsonrpc":"2.0","id":"clipboard","method":method,"params":params,"context":context})).await?;
+    write(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "clipboard",
+            "method": method,
+            "params": params,
+            "context": context,
+        }),
+    )
+    .await?;
     let v = tokio::time::timeout(Duration::from_secs(35), line(&mut BufReader::new(stream)))
         .await
         .map_err(|_| error("clipboard_timeout", "Clipboard operation timed out"))??
@@ -85,7 +95,16 @@ pub async fn attach(
     params: &ClipboardAttach,
 ) -> Result<(ClipboardLease, tower_pal::IpcStream)> {
     let mut stream = tower_pal::connect(socket).await.map_err(internal)?;
-    write(&mut stream,&json!({"jsonrpc":"2.0","id":"clipboard-attach","method":"clipboard.attach","params":params})).await?;
+    write(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "clipboard-attach",
+            "method": "clipboard.attach",
+            "params": params,
+        }),
+    )
+    .await?;
     let mut reader = BufReader::new(stream);
     let v = tokio::time::timeout(Duration::from_secs(5), line(&mut reader))
         .await
@@ -119,7 +138,17 @@ pub async fn provide(
         ));
     }
     let mut stream = tower_pal::connect(socket).await.map_err(internal)?;
-    write(&mut stream,&json!({"jsonrpc":"2.0","id":"offer","method":"clipboard.offer","params":offer,"context":context})).await?;
+    write(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "offer",
+            "method": "clipboard.offer",
+            "params": offer,
+            "context": context,
+        }),
+    )
+    .await?;
     let mut stream = BufReader::new(stream);
     let registered: ClipboardClient =
         response(line(&mut stream).await?.ok_or_else(|| internal("closed"))?)?;
@@ -143,7 +172,16 @@ pub async fn provide(
     let mut tasks = HashMap::<String, tokio::task::JoinHandle<()>>::new();
     let mut guard = Tasks(vec![output.abort_handle()]);
     loop {
-        let v = tokio::select! {v=line(&mut input)=>v?,result=&mut output=>{return result.map_err(internal)?;},r=tower_pal::shutdown_signal()=>{r.map_err(internal)?;return Ok(());}};
+        let v = tokio::select! {
+            v = line(&mut input) => v?,
+            result = &mut output => {
+                return result.map_err(internal)?;
+            }
+            r = tower_pal::shutdown_signal() => {
+                r.map_err(internal)?;
+                return Ok(());
+            }
+        };
         let Some(v) = v else {
             return Ok(());
         };

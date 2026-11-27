@@ -270,9 +270,12 @@ impl Broker {
                     .get(&a.client)
                     .map(|p| serde_json::json!({"client_id":a.client,"name":p.name}))
             });
-        Ok(
-            serde_json::json!({"id":session.id,"generation":session.generation,"source":source,"attachments":s.attachments.values().filter(|a|a.session==*session).count()}),
-        )
+        Ok(serde_json::json!({
+            "id": session.id,
+            "generation": session.generation,
+            "source": source,
+            "attachments": s.attachments.values().filter(|a| a.session == *session).count(),
+        }))
     }
     fn cancel_flight(&self, id: &str) {
         if let Ok(mut s) = self.state.lock()
