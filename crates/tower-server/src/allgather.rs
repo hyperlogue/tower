@@ -154,7 +154,10 @@ pub(super) fn start(
                 }
             }
         };
-        tokio::select! { _=confirmations=>{}, _=connections=>{} }
+        tokio::select! {
+            _ = confirmations => {}
+            _ = connections => {}
+        }
     }))
 }
 fn encode<T: Serialize>(value: &T) -> Result<String> {
@@ -210,6 +213,9 @@ where
         .await?;
     }
     Ok(())
+}
+fn notification(method: &str, params: impl Serialize) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 fn public(value: Value) -> Result<tower_protocol::Value> {
     Ok(serde_json::from_value(value)?)
@@ -355,110 +361,260 @@ async fn connection(
         }
         let ack_deadline = pending_since.map(|sent| sent + Duration::from_secs(30));
         tokio::select! {
-            _=changes.changed()=>{dirty=true;}
-            _=key_changes.changed()=>{dirty=true;}
-            _=tokio::time::sleep_until(last_ping + Duration::from_secs(10))=>{
-                socket.send(Message::Ping(Vec::new().into())).await.map_err(|_|Error::Other("Sync ping failed".into()))?;
-                last_ping=tokio::time::Instant::now();
+            _ = changes.changed() => {
+                dirty = true;
             }
-            _=tokio::time::sleep_until(last_response + Duration::from_secs(35))=>{
+            _ = key_changes.changed() => {
+                dirty = true;
+            }
+            _ = tokio::time::sleep_until(last_ping + Duration::from_secs(10)) => {
+                socket
+                    .send(Message::Ping(Vec::new().into()))
+                    .await
+                    .map_err(|_| Error::Other("Sync ping failed".into()))?;
+                last_ping = tokio::time::Instant::now();
+            }
+            _ = tokio::time::sleep_until(last_response + Duration::from_secs(35)) => {
                 return Err(Error::Other("Sync peer stopped responding".into()));
             }
-            _=async { tokio::time::sleep_until(ack_deadline.unwrap_or_else(tokio::time::Instant::now)).await }, if ack_deadline.is_some()=>{
-                return Err(tower_protocol::RpcError::application("sync_ack_timeout", "Status projection was not acknowledged").into());
+            () = crate::sleep_until(ack_deadline) => {
+                return Err(tower_protocol::RpcError::application(
+                    "sync_ack_timeout",
+                    "Status projection was not acknowledged",
+                )
+                .into());
             }
-            Some(reply)=replies.join_next(),if !replies.is_empty()=>{dirty=true;if let Ok(Some(reply))=reply {worker.execute(move|s|s.check_remote(epoch)).await??;write(&mut socket,&reply).await?;}}
-            incoming=socket.next()=>{
-                dirty=true;
-                let Some(incoming)=incoming else{return Ok(())};
-                let incoming=incoming.map_err(|_|Error::Other("Sync read failed".into()))?;
+            Some(reply) = replies.join_next(), if !replies.is_empty() => {
+                dirty = true;
+                if let Ok(Some(reply)) = reply {
+                    worker.execute(move |s| s.check_remote(epoch)).await??;
+                    write(&mut socket, &reply).await?;
+                }
+            }
+            incoming = socket.next() => {
+                dirty = true;
+                let Some(incoming) = incoming else {
+                    return Ok(());
+                };
+                let incoming = incoming.map_err(|_| Error::Other("Sync read failed".into()))?;
                 match incoming {
                     // A keepalive carries no state, so nothing needs republishing.
-                    Message::Pong(_)=>{dirty=false;last_response=tokio::time::Instant::now();continue;}
-                    Message::Ping(_)=>{dirty=false;socket.flush().await.map_err(|_|Error::Other("Sync pong failed".into()))?;continue;}
-                    Message::Close(_)=>return Ok(()),
-                    Message::Text(text)=>{
-                        last_response=tokio::time::Instant::now();
-                        worker.execute(move|s|s.check_remote(epoch)).await??;
-                        let frame:Value=serde_json::from_str(&text)?;
+                    Message::Pong(_) => {
+                        dirty = false;
+                        last_response = tokio::time::Instant::now();
+                        continue;
+                    }
+                    Message::Ping(_) => {
+                        dirty = false;
+                        socket
+                            .flush()
+                            .await
+                            .map_err(|_| Error::Other("Sync pong failed".into()))?;
+                        continue;
+                    }
+                    Message::Close(_) => return Ok(()),
+                    Message::Text(text) => {
+                        last_response = tokio::time::Instant::now();
+                        worker.execute(move |s| s.check_remote(epoch)).await??;
+                        let frame: Value = serde_json::from_str(&text)?;
                         if frame.get("method").is_none() {
-                            if acp_enabled || terminal_enabled {execution.response(frame,&worker,epoch).await?;}
+                            if acp_enabled || terminal_enabled {
+                                execution.response(frame, &worker, epoch).await?;
+                            }
                             continue;
                         }
-                        let mut request:Request=serde_json::from_value(frame)?;
-                        if request.jsonrpc!="2.0"{return Err(Error::Other("Invalid sync RPC".into()));}
-                        request.context=Default::default();
-                        let p=serde_json::to_value(&request.params)?;
-                        match request.method.as_str(){
+                        let mut request: Request = serde_json::from_value(frame)?;
+                        if request.jsonrpc != "2.0" {
+                            return Err(Error::Other("Invalid sync RPC".into()));
+                        }
+                        request.context = Default::default();
+                        let p = serde_json::to_value(&request.params)?;
+                        match request.method.as_str() {
                             "catalog.push" | "catalog.delta" => {
-                                let result = catalog.apply(&request.method, p, &worker, epoch).await?;
+                                let result =
+                                    catalog.apply(&request.method, p, &worker, epoch).await?;
                                 let failed = result.is_err();
-                                let result = result.and_then(|revision| public(json!({"revision": revision})).map_err(|_| tower_protocol::RpcError::application("internal_error", "Cannot encode catalog reply")));
+                                let result = result.and_then(|revision| {
+                                    public(json!({"revision": revision})).map_err(|_| {
+                                        tower_protocol::RpcError::application(
+                                            "internal_error",
+                                            "Cannot encode catalog reply",
+                                        )
+                                    })
+                                });
                                 reply(&mut socket, request.id, result).await?;
                                 if failed && catalog.enabled() {
-                                    write(&mut socket, &json!({"jsonrpc":"2.0","method":"catalog.resync","params":{}})).await?;
+                                    write(&mut socket, &notification("catalog.resync", json!({})))
+                                        .await?;
                                 }
                                 continue;
                             }
                             "checkout.ack" if catalog.checkouts_enabled() => {
-                                if let Some(cursor) = p["cursor"].as_u64() { catalog.acknowledge(cursor); }
+                                if let Some(cursor) = p["cursor"].as_u64() {
+                                    catalog.acknowledge(cursor);
+                                }
                                 continue;
                             }
                             "checkout.resync" if catalog.checkouts_enabled() => {
                                 catalog.resync();
-                                reply(&mut socket, request.id, Ok(public(json!({"scheduled":true}))?)).await?;
+                                reply(
+                                    &mut socket,
+                                    request.id,
+                                    Ok(public(json!({"scheduled":true}))?),
+                                )
+                                .await?;
                                 continue;
                             }
-                            "policy.push"|"policy.delta"=>{
-                                worker.execute(move|s|s.sync_policy_pending(epoch)).await??;
-                                let result=if request.method=="policy.delta" {
-                                    if !ack.capabilities.iter().any(|c|c=="policy-delta.v1") {
-                                        Err(tower_protocol::RpcError::application("unsupported","Policy deltas were not negotiated"))
+                            "policy.push" | "policy.delta" => {
+                                worker
+                                    .execute(move |s| s.sync_policy_pending(epoch))
+                                    .await??;
+                                let result = if request.method == "policy.delta" {
+                                    if !ack.capabilities.iter().any(|c| c == "policy-delta.v1") {
+                                        Err(tower_protocol::RpcError::application(
+                                            "unsupported",
+                                            "Policy deltas were not negotiated",
+                                        ))
                                     } else {
-                                        match serde_json::from_value::<tower_protocol::PolicyDelta>(p) {
-                                            Ok(policy)=>worker.execute(move|s|s.sync_policy_delta(policy,epoch)).await?,
-                                            Err(_)=>Err(tower_protocol::RpcError::application("invalid_params","Invalid policy delta")),
+                                        match serde_json::from_value::<tower_protocol::PolicyDelta>(
+                                            p,
+                                        ) {
+                                            Ok(policy) => {
+                                                worker
+                                                    .execute(move |s| {
+                                                        s.sync_policy_delta(policy, epoch)
+                                                    })
+                                                    .await?
+                                            }
+                                            Err(_) => Err(tower_protocol::RpcError::application(
+                                                "invalid_params",
+                                                "Invalid policy delta",
+                                            )),
                                         }
                                     }
-                                } else { match serde_json::from_value::<PolicyPush>(p) {
-                                    Ok(policy)=>worker.execute(move|s|s.sync_policy(policy,epoch)).await?,
-                                    Err(_)=>Err(tower_protocol::RpcError::application("invalid_params","Invalid policy snapshot")),
-                                }};
-                                match result {
-                                    Ok(ack)=>{
-                                        reply(&mut socket,request.id,Ok(public(serde_json::to_value(&ack)?)?)).await?;
-                                        write(&mut socket,&json!({"jsonrpc":"2.0","method":"policy.ack","params":ack})).await?;
+                                } else {
+                                    match serde_json::from_value::<PolicyPush>(p) {
+                                        Ok(policy) => {
+                                            worker
+                                                .execute(move |s| s.sync_policy(policy, epoch))
+                                                .await?
+                                        }
+                                        Err(_) => Err(tower_protocol::RpcError::application(
+                                            "invalid_params",
+                                            "Invalid policy snapshot",
+                                        )),
                                     }
-                                    Err(error)=>{
-                                        reply(&mut socket,request.id,Err(error.clone())).await?;
-                                        let current=worker.execute(super::service::Service::sync_hello).await??.and_then(|hello|hello.policy_revision);
-                                        let ack=tower_protocol::PolicyAck{policy_id:config.policy_id.clone(),previous_revision:current,applied_revision:current,changed_rule_ids:Vec::new(),outcome:"rejected".into(),reason:Some(error.data.code),received_at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64};
-                                        write(&mut socket,&json!({"jsonrpc":"2.0","method":"policy.ack","params":ack})).await?;
+                                };
+                                match result {
+                                    Ok(ack) => {
+                                        reply(
+                                            &mut socket,
+                                            request.id,
+                                            Ok(public(serde_json::to_value(&ack)?)?),
+                                        )
+                                        .await?;
+                                        write(&mut socket, &notification("policy.ack", &ack))
+                                            .await?;
+                                    }
+                                    Err(error) => {
+                                        reply(&mut socket, request.id, Err(error.clone())).await?;
+                                        let current = worker
+                                            .execute(super::service::Service::sync_hello)
+                                            .await??
+                                            .and_then(|hello| hello.policy_revision);
+                                        let ack = tower_protocol::PolicyAck {
+                                            policy_id: config.policy_id.clone(),
+                                            previous_revision: current,
+                                            applied_revision: current,
+                                            changed_rule_ids: Vec::new(),
+                                            outcome: "rejected".into(),
+                                            reason: Some(error.data.code),
+                                            received_at: crate::service::now_ms(),
+                                        };
+                                        write(&mut socket, &notification("policy.ack", &ack))
+                                            .await?;
                                     }
                                 }
                                 continue;
                             }
-                            "sync.ack"=>{
-                                let ack:tower_protocol::SyncAck=serde_json::from_value(p)?;
-                                if let Some(ids)=publisher.acknowledge(&ack)? {
-                                    pending_since=None;
-                                    let rejected=ack.rejected.into_iter().map(|r|(r.id,r.reason)).collect::<Vec<_>>();
-                                    worker.execute(move|s|s.sync_ack(&ids,&rejected,epoch)).await??;
+                            "sync.ack" => {
+                                let ack: tower_protocol::SyncAck = serde_json::from_value(p)?;
+                                if let Some(ids) = publisher.acknowledge(&ack)? {
+                                    pending_since = None;
+                                    let rejected = ack
+                                        .rejected
+                                        .into_iter()
+                                        .map(|r| (r.id, r.reason))
+                                        .collect::<Vec<_>>();
+                                    worker
+                                        .execute(move |s| s.sync_ack(&ids, &rejected, epoch))
+                                        .await??;
                                 }
                                 continue;
-                            },
-                            "sync.resync"=>{publisher.resync();pending_since=None;previous_cursor=None;reply(&mut socket,request.id,Ok(public(json!({"scheduled":true}))?)).await?;continue;}
-                            "health"=>request.method="daemon.info".into(),
-                            "command.execute"|"command.status" if !acp_enabled && !terminal_enabled=>{reply(&mut socket,request.id,Err(tower_protocol::RpcError::application("unsupported","Managed execution was not negotiated"))).await?;continue;}
-                            _=>{},
+                            }
+                            "sync.resync" => {
+                                publisher.resync();
+                                pending_since = None;
+                                previous_cursor = None;
+                                reply(
+                                    &mut socket,
+                                    request.id,
+                                    Ok(public(json!({"scheduled":true}))?),
+                                )
+                                .await?;
+                                continue;
+                            }
+                            "health" => request.method = "daemon.info".into(),
+                            "command.execute" | "command.status"
+                                if !acp_enabled && !terminal_enabled =>
+                            {
+                                reply(
+                                    &mut socket,
+                                    request.id,
+                                    Err(tower_protocol::RpcError::application(
+                                        "unsupported",
+                                        "Managed execution was not negotiated",
+                                    )),
+                                )
+                                .await?;
+                                continue;
+                            }
+                            _ => {}
                         }
-                        if replies.len()>=32 {
-                            if let Some(id)=request.id {write(&mut socket,&Response{jsonrpc:"2.0".into(),id,body:ResponseBody::Failure{error:tower_protocol::RpcError::application("rate_limited","Too many remote requests")}}).await?;}
-                        }else{
-                            let worker=worker.clone();replies.spawn(async move{let id=request.id.clone();let result=worker.remote(request,epoch,protocols).await;id.map(|id|Response{jsonrpc:"2.0".into(),id,body:match result{Ok(result)=>ResponseBody::Success{result},Err(error)=>ResponseBody::Failure{error}}})});
+                        if replies.len() >= 32 {
+                            if let Some(id) = request.id {
+                                write(
+                                    &mut socket,
+                                    &Response {
+                                        jsonrpc: "2.0".into(),
+                                        id,
+                                        body: ResponseBody::Failure {
+                                            error: tower_protocol::RpcError::application(
+                                                "rate_limited",
+                                                "Too many remote requests",
+                                            ),
+                                        },
+                                    },
+                                )
+                                .await?;
+                            }
+                        } else {
+                            let worker = worker.clone();
+                            replies.spawn(async move {
+                                let id = request.id.clone();
+                                let result = worker.remote(request, epoch, protocols).await;
+                                id.map(|id| Response {
+                                    jsonrpc: "2.0".into(),
+                                    id,
+                                    body: match result {
+                                        Ok(result) => ResponseBody::Success { result },
+                                        Err(error) => ResponseBody::Failure { error },
+                                    },
+                                })
+                            });
                         }
                     }
-                    _=>return Err(Error::Other("Unsupported sync frame".into())),
+                    _ => return Err(Error::Other("Unsupported sync frame".into())),
                 }
             }
         }

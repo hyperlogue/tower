@@ -129,9 +129,20 @@ impl Publisher {
                 return Ok(None);
             }
         }
-        let full = json!({"jsonrpc":"2.0","method":"state.push","params":{"seq":seq,"full":true,"records":next.values().collect::<Vec<_>>()}});
+        let full = super::notification(
+            "state.push",
+            json!({"seq": seq, "full": true, "records": next.values().collect::<Vec<_>>()}),
+        );
         let frame = if delta && self.deltas_safe && self.acknowledged.is_some() {
-            let patch = json!({"jsonrpc":"2.0","method":"state.delta","params":{"seq":seq,"base_seq":self.acknowledged_sequence,"upserts":changed,"removed":removed}});
+            let patch = super::notification(
+                "state.delta",
+                json!({
+                    "seq": seq,
+                    "base_seq": self.acknowledged_sequence,
+                    "upserts": changed,
+                    "removed": removed,
+                }),
+            );
             if serde_json::to_vec(&patch)?.len() < serde_json::to_vec(&full)?.len() {
                 patch
             } else {

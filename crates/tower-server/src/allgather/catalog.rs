@@ -152,7 +152,10 @@ impl Publisher {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::Other("Checkout sequence exhausted".into()))?;
-        let full = json!({"jsonrpc":"2.0","method":"checkout.snapshot","params":{"seq":seq,"full":true,"records":next.values().collect::<Vec<_>>()}});
+        let full = super::notification(
+            "checkout.snapshot",
+            json!({"seq": seq, "full": true, "records": next.values().collect::<Vec<_>>()}),
+        );
         encode(&full)?;
         let frame = if let Some(old) = &self.acknowledged {
             let upserts = next
@@ -167,7 +170,15 @@ impl Publisher {
             if upserts.is_empty() && removed.is_empty() {
                 return Ok(None);
             }
-            let delta = json!({"jsonrpc":"2.0","method":"checkout.delta","params":{"seq":seq,"base_seq":self.acknowledged_sequence,"upserts":upserts,"removed":removed}});
+            let delta = super::notification(
+                "checkout.delta",
+                json!({
+                    "seq": seq,
+                    "base_seq": self.acknowledged_sequence,
+                    "upserts": upserts,
+                    "removed": removed,
+                }),
+            );
             if serde_json::to_vec(&delta)?.len() < serde_json::to_vec(&full)?.len() {
                 delta
             } else {
