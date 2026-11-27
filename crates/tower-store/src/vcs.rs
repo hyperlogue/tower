@@ -80,7 +80,14 @@ fn validate_catalog(c: &RepositoryCatalog) -> Result<()> {
         || c.revision > 9_007_199_254_740_991
         || c.projects.len() > 5000
         || c.repositories.len() > 5000
-        || serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":format!("catalog:{}", "x".repeat(100)),"method":"catalog.push","params":c}))?.len() > tower_protocol::MAX_FRAME_BYTES
+        || serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": format!("catalog:{}", "x".repeat(100)),
+            "method": "catalog.push",
+            "params": c,
+        }))?
+        .len()
+            > tower_protocol::MAX_FRAME_BYTES
     {
         return Err(Error::Conflict("catalog exceeds limits"));
     }

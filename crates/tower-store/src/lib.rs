@@ -258,9 +258,23 @@ fn next_revision(tx: &Transaction<'_>) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Schema)
 }
 fn stored_agent(conn: &Connection, id: &str) -> Result<StoredAgent> {
-    let row = conn.query_row("SELECT public_json,token_hash,source_seq,ended_at,recovery_pending FROM agents WHERE id=?1", [id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?))
-    }).optional()?.ok_or(Error::NotFound)?;
+    let row = conn
+        .query_row(
+            "SELECT public_json,token_hash,source_seq,ended_at,recovery_pending FROM agents \
+             WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Error::NotFound)?;
     Ok(StoredAgent {
         record: serde_json::from_str(&row.0)?,
         token_hash: row.1,
