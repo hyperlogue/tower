@@ -68,6 +68,17 @@ impl Server {
     }
     pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
         self.shared.paused.store(true, Ordering::Release);
+        let result = self.cleanup().await;
+        // A service that exited took its loaded threads with it; a replacement
+        // never loaded them, so there is nothing left to stop.
+        if result.is_err() && self.shared.service_exited() {
+            self.relay.abort();
+            let _ = (&mut self.relay).await;
+            return Ok(());
+        }
+        result
+    }
+    async fn cleanup(&mut self) -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(30), async {
             // Stop admission before waiting for replies; the reader must keep running.
             let gate = self.shared.gate.write().await;
@@ -110,6 +121,15 @@ impl Server {
     }
 }
 impl Shared {
+    fn service_exited(&self) -> bool {
+        let Some(process) = self.process else {
+            return false;
+        };
+        match tower_pal::process_identity(process.pid) {
+            Ok(current) => current.start_time != process.start_time,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
     async fn control(&self) -> io::Result<Client> {
         let client = Client::connect(&self.config.endpoint)
             .await
@@ -1075,6 +1095,25 @@ mod tests {
         assert!(server.shutdown().await.is_err());
         assert!(shared.paused.load(Ordering::Acquire));
         assert!(!server.relay.is_finished());
+    }
+    #[tokio::test]
+    async fn cleanup_succeeds_after_the_service_exited() {
+        let mut shared = shared(Config {
+            endpoint: PathBuf::from("/unused"),
+            managed: false,
+        });
+        let process = Arc::get_mut(&mut shared).unwrap().process.as_mut().unwrap();
+        process.start_time += 1;
+        shared.state.lock().unwrap().uncertain = true;
+        let (messages, _) = mpsc::channel(1);
+        let mut server = Server {
+            process: shared.process,
+            relay: tokio::spawn(std::future::pending()),
+            shared,
+            messages,
+        };
+        server.shutdown().await.unwrap();
+        assert!(server.relay.is_finished());
     }
     #[tokio::test]
     async fn cleanup_closes_owner_connections_before_confirming_unload() {
