@@ -127,7 +127,12 @@ impl ManagedBackend for Backend {
         let c = crate::command(
             &b,
             "launch",
-            serde_json::json!({"harness":b.harness,"cwd":b.cwd,"protocol":b.protocol,"generation":b.generation}),
+            serde_json::json!({
+                "harness": b.harness,
+                "cwd": b.cwd,
+                "protocol": b.protocol,
+                "generation": b.generation,
+            }),
         )?;
         self.runtime.execute(&b, &c)?;
         Ok(Observation {

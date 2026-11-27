@@ -74,7 +74,12 @@ async fn stop(backend: Arc<dyn ManagedBackend>, session: ManagedSession) -> Resu
         .map_err(internal)?
 }
 pub(crate) fn state_payload(b: &Binding, metadata: &Value, state: &str, terminated: bool) -> Value {
-    let mut payload = json!({"state":state,"owner_id":b.owner_id,"tower_session_id":b.tower_session_id,"controls":HarnessControls::terminal()});
+    let mut payload = json!({
+        "state": state,
+        "owner_id": b.owner_id,
+        "tower_session_id": b.tower_session_id,
+        "controls": HarnessControls::terminal(),
+    });
     if let Some(native) = metadata["native_session_id"]
         .as_str()
         .filter(|v| crate::identifier(v))
@@ -392,7 +397,11 @@ async fn run_inner(
             // A lost pool session resumes in the same runtime.
             auto_resume: true,
         };
-        let mut metadata = json!({"terminal_session":native,"launch_command_id":command.command_id,"boot_id":tower_pal::boot_id().map_err(internal)?});
+        let mut metadata = json!({
+            "terminal_session": native,
+            "launch_command_id": command.command_id,
+            "boot_id": tower_pal::boot_id().map_err(internal)?,
+        });
         let payload = state_payload(b, &metadata, "starting", false);
         journal.append_state(b, public(&payload)?)?;
         metadata["lifecycle"] = payload;
@@ -455,24 +464,43 @@ async fn run_inner(
     let mut observe_now = true;
     let mut unavailable_until = None;
     loop {
-        tokio::select! { biased;
+        tokio::select! {
+            biased;
             command = control.recv() => {
-                let Some(command) = command else { return Ok(()) };
+                let Some(command) = command else {
+                    return Ok(());
+                };
                 let (command, reason) = match command {
                     engine::Control::Command(command) => (Some(command), "stop_runtime".to_owned()),
                     engine::Control::Stop(reason) => (None, reason),
                 };
                 if let Some(c) = &command {
                     if let Err(e) = ctx.authority.check(b, c).await {
-                        journal.finish_dispatch(b, &c.command_id, false, None, Some(failure(&e.data.code, "dispatch", false)))?;
+                        journal.finish_dispatch(
+                            b,
+                            &c.command_id,
+                            false,
+                            None,
+                            Some(failure(&e.data.code, "dispatch", false)),
+                        )?;
                         continue;
                     }
-                    if !journal.begin_dispatch(b, &c.command_id)? { continue }
+                    if !journal.begin_dispatch(b, &c.command_id)? {
+                        continue;
+                    }
                 }
                 match stop(backend.clone(), native.clone()).await {
-                    Ok(observation) if observation.terminal.as_ref().is_some_and(|t| t.terminated) => {
+                    Ok(observation)
+                        if observation.terminal.as_ref().is_some_and(|t| t.terminated) =>
+                    {
                         if let Some(c) = &command {
-                            journal.finish_dispatch(b, &c.command_id, true, Some(result(b, "stopped")), None)?;
+                            journal.finish_dispatch(
+                                b,
+                                &c.command_id,
+                                true,
+                                Some(result(b, "stopped")),
+                                None,
+                            )?;
                         }
                         record(journal, b, observation, false)?;
                         journal.fence(b, &reason, "confirmed")?;
@@ -480,7 +508,13 @@ async fn run_inner(
                     }
                     _ => {
                         if let Some(c) = &command {
-                            journal.finish_dispatch(b, &c.command_id, false, None, Some(failure("dispatch_unknown", "execution", true)))?;
+                            journal.finish_dispatch(
+                                b,
+                                &c.command_id,
+                                false,
+                                None,
+                                Some(failure("dispatch_unknown", "execution", true)),
+                            )?;
                         }
                         journal.fence(b, "stop_unconfirmed", "unknown")?;
                     }
@@ -516,23 +550,40 @@ async fn run_inner(
                         match resume(paths, journal, b, backend.clone(), &native).await {
                             Ok(Some(next)) => native = next,
                             _ => {
-                                if record(journal, b, observation, false)? { return Ok(()) }
+                                if record(journal, b, observation, false)? {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                     Ok(observation) => {
-                        if !journal.state(b)?.1 && observation.terminal.as_ref().is_some_and(|t| t.running) {
-                            // Positive identity evidence can settle a lost create reply without resubmission.
+                        if !journal.state(b)?.1
+                            && observation.terminal.as_ref().is_some_and(|t| t.running)
+                        {
+                            // Positive identity evidence can settle a lost create reply
+                            // without resubmission.
                             let metadata = journal.metadata(b)?;
                             if let Some(id) = metadata["launch_command_id"].as_str() {
-                                journal.finish_dispatch(b, id, true, Some(result(b, "completed")), None)?;
+                                journal.finish_dispatch(
+                                    b,
+                                    id,
+                                    true,
+                                    Some(result(b, "completed")),
+                                    None,
+                                )?;
                             }
                         }
-                        if record(journal, b, observation, !recover && in_grace)? { return Ok(()) }
+                        if record(journal, b, observation, !recover && in_grace)? {
+                            return Ok(());
+                        }
                     }
-                    // The pool is briefly unreachable while it is replaced, and its return wakes this task.
+                    // The pool is briefly unreachable while it is replaced, and its return
+                    // wakes this task.
                     Err(_) => match unavailable {
-                        None => unavailable_until = Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+                        None => {
+                            unavailable_until =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
                         Some(at) if tokio::time::Instant::now() >= at => {
                             journal.fence(b, "terminal_unavailable", "unknown")?;
                         }
@@ -541,8 +592,13 @@ async fn run_inner(
                 }
             }
             command = normal.recv() => {
-                if command.is_none() { return Ok(()) }
-                return Err(error("runtime_conflict", "A terminal runtime already has its launch"));
+                if command.is_none() {
+                    return Ok(());
+                }
+                return Err(error(
+                    "runtime_conflict",
+                    "A terminal runtime already has its launch",
+                ));
             }
         }
     }
