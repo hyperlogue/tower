@@ -95,7 +95,9 @@ impl Fixture {
         serde_json::from_slice(&out.stdout).unwrap()
     }
     fn wait(&self, id: &str, status: &str) -> Value {
-        let until = Instant::now() + Duration::from_secs(10);
+        // Nine harnesses start their processes while the other test
+        // binaries run; the limit only matters to a test that fails.
+        let until = Instant::now() + Duration::from_secs(30);
         loop {
             let row = self.call(&["get", id]);
             if row["status"] == status {
