@@ -45,7 +45,7 @@ impl Service {
     /// Replaces the terminal pool and resumes its sessions. With
     /// `require_idle`, refuses while any terminal session is mid-turn.
     ///
-    /// The gate is held throughout, unlike for a session that stops: a
+    /// The lock is held throughout, unlike for a session that stops: a
     /// session started while its pool is replaced would end with the old one.
     pub(super) fn upgrade_pool(&self, require_idle: bool) -> std::result::Result<Value, RpcError> {
         let terminal = self

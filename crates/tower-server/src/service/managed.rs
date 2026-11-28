@@ -1,5 +1,26 @@
 use super::*;
-use tower_sessions::ManagedSession;
+use tower_sessions::{ManagedBackend, ManagedSession, Observation};
+
+/// A managed session that a request has claimed in order to stop it. Until
+/// this is dropped the session accepts no other lifecycle request and is not
+/// observed, so the request alone records how it ended.
+pub(super) struct Stop<'a> {
+    service: &'a Service,
+    backend: &'a dyn ManagedBackend,
+    session: ManagedSession,
+}
+impl Stop<'_> {
+    /// Stops the session. This waits for its processes to leave, so the
+    /// caller does not hold the mutation lock.
+    fn run(&self) -> tower_sessions::Result<Observation> {
+        self.backend.stop(&self.session)
+    }
+}
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.service.stopping().remove(&self.session.id);
+    }
+}
 
 impl Service {
     fn session_token(&self, id: &str) -> std::result::Result<Secret, RpcError> {
@@ -47,16 +68,21 @@ impl Service {
         }
         Ok(p)
     }
-    pub(super) fn session_restart(
+    /// `session.restart`: stops a running session and starts it again as
+    /// `session.resume` would. The lock is not held while the session stops,
+    /// so the caller and the session are checked again afterwards.
+    pub(super) fn restart(
         &self,
         request: &Request,
-        actor: Actor,
         peer: Peer,
-        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
-        let p = self.authorize_resume(&actor, request)?;
-        let (record, old, backend) = self.resumable(&p)?;
-        if !matches!(record.status.as_str(), "exited" | "lost") {
+        let stop = {
+            let _lock = self.lock()?;
+            let p = self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
+            let (record, old, backend) = self.resumable(&p)?;
+            if matches!(record.status.as_str(), "exited" | "lost") {
+                return self.managed_resume(p, None);
+            }
             if !record.caps.kill {
                 return Err(app(
                     "unsupported",
@@ -65,11 +91,12 @@ impl Service {
             }
             // A session that could not be started again is left running.
             backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref(), None)?;
-            self.stop_managed(backend, &old, gate)?;
-            // The gate was released meanwhile: the caller's authority is
-            // read again here, and the session's own state by the resume.
-            self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
-        }
+            self.claim_stop(backend, old)?
+        };
+        let stopped = stop.run();
+        let _lock = self.lock()?;
+        self.stop_finish(stop, stopped)?;
+        let p = self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
         self.managed_resume(p, None)
     }
     /// The session `p` names with its saved launch and its backend, once the
@@ -77,14 +104,7 @@ impl Service {
     fn resumable(
         &self,
         p: &SessionRestartParams,
-    ) -> std::result::Result<
-        (
-            AgentRecord,
-            ManagedSession,
-            &dyn tower_sessions::ManagedBackend,
-        ),
-        RpcError,
-    > {
+    ) -> std::result::Result<(AgentRecord, ManagedSession, &dyn ManagedBackend), RpcError> {
         self.sync_managed().map_err(storage)?;
         let record = self.resolve(&p.id)?.record;
         let directory = self
@@ -118,29 +138,48 @@ impl Service {
         }
         Ok((record, old, backend))
     }
-    /// Stops a running session and records that it ended. The gate is
-    /// released while the session stops.
-    fn stop_managed(
-        &self,
-        backend: &dyn tower_sessions::ManagedBackend,
-        session: &ManagedSession,
-        gate: &mut Gate<'_>,
-    ) -> std::result::Result<(), RpcError> {
+    /// Claims a running session for the caller to stop. Called with the lock
+    /// held.
+    fn claim_stop<'a>(
+        &'a self,
+        backend: &'a dyn ManagedBackend,
+        session: ManagedSession,
+    ) -> std::result::Result<Stop<'a>, RpcError> {
+        if !self.stopping().insert(session.id.clone()) {
+            return Err(app(
+                "session_busy",
+                "Another request is stopping this session",
+            ));
+        }
+        let stop = Stop {
+            service: self,
+            backend,
+            session,
+        };
         self.store
-            .disable_managed_recovery(&session.id)
+            .disable_managed_recovery(&stop.session.id)
             .map_err(storage)?;
-        let stopped = gate.stopping(vec![session.id.clone()], || backend.stop(session))??;
-        if stopped.id != session.id || stopped.status != "exited" {
+        Ok(stop)
+    }
+    /// Records that a claimed session ended. Called with the lock held, which
+    /// is where the claim ends.
+    fn stop_finish(
+        &self,
+        stop: Stop<'_>,
+        stopped: tower_sessions::Result<Observation>,
+    ) -> std::result::Result<(), RpcError> {
+        let stopped = stopped?;
+        if stopped.id != stop.session.id || stopped.status != "exited" {
             return Err(app(
                 "stop_unconfirmed",
                 "Backend did not confirm session termination",
             ));
         }
         self.store
-            .disable_managed_recovery(&session.id)
+            .disable_managed_recovery(&stop.session.id)
             .map_err(storage)?;
         self.store
-            .observe_managed(&session.protocol, stopped, now_ms())
+            .observe_managed(&stop.session.protocol, stopped, now_ms())
             .map_err(storage)
     }
     /// Starts a session that has ended again, under the identity it had.
@@ -473,59 +512,68 @@ impl Service {
             caps: Some(record.caps),
         })
     }
-    pub(super) fn session_kill(
+    /// `session.kill`. The lock is held before and after the session stops,
+    /// not while it does.
+    pub(super) fn kill(
         &self,
         request: &Request,
-        actor: &Actor,
-        gate: &mut Gate<'_>,
+        peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        require(actor, "admin")?;
-        #[derive(Deserialize)]
-        struct Kill {
-            id: String,
-            #[serde(default)]
-            confirm: bool,
-        }
-        let p: Kill = params(&request.params)?;
-        let record = self.resolve(&p.id)?.record;
-        if record.ownership == "registered" {
+        let stop = {
+            let _lock = self.lock()?;
+            let actor = self.actor(&request.context, peer)?;
+            require(&actor, "admin")?;
+            #[derive(Deserialize)]
+            struct Kill {
+                id: String,
+                #[serde(default)]
+                confirm: bool,
+            }
+            let p: Kill = params(&request.params)?;
+            let record = self.resolve(&p.id)?.record;
+            if record.ownership == "registered" {
+                if !record.caps.kill {
+                    return Err(app(
+                        "not_owned",
+                        "External session has no managed stop capability",
+                    ));
+                }
+                if !p.confirm {
+                    return Err(app(
+                        "confirmation_required",
+                        "Use --yes to stop an externally managed process",
+                    ));
+                }
+                let (Some(pid), Some(start)) = (record.pid, record.pid_start_time) else {
+                    return Err(app(
+                        "unsupported",
+                        "Target has no verified process identity",
+                    ));
+                };
+                tower_pal::terminate_process(pid, start).map_err(|_| {
+                    app("stop_unconfirmed", "Cannot signal this process incarnation")
+                })?;
+                self.store.expect_stop(&record.id).map_err(storage)?;
+                return value(serde_json::json!({"id":record.id,"state":"signal_sent"}));
+            }
+            self.sync_managed().map_err(storage)?;
+            let record = self.resolve(&p.id)?.record;
+            if record.ownership != "owned" {
+                return Err(app("not_owned", "Session lifecycle is externally managed"));
+            }
             if !record.caps.kill {
                 return Err(app(
-                    "not_owned",
-                    "External session has no managed stop capability",
-                ));
-            }
-            if !p.confirm {
-                return Err(app(
-                    "confirmation_required",
-                    "Use --yes to stop an externally managed process",
-                ));
-            }
-            let (Some(pid), Some(start)) = (record.pid, record.pid_start_time) else {
-                return Err(app(
                     "unsupported",
-                    "Target has no verified process identity",
+                    "This session does not currently support stopping",
                 ));
-            };
-            tower_pal::terminate_process(pid, start)
-                .map_err(|_| app("stop_unconfirmed", "Cannot signal this process incarnation"))?;
-            self.store.expect_stop(&record.id).map_err(storage)?;
-            return value(serde_json::json!({"id":record.id,"state":"signal_sent"}));
-        }
-        self.sync_managed().map_err(storage)?;
-        let record = self.resolve(&p.id)?.record;
-        if record.ownership != "owned" {
-            return Err(app("not_owned", "Session lifecycle is externally managed"));
-        }
-        if !record.caps.kill {
-            return Err(app(
-                "unsupported",
-                "This session does not currently support stopping",
-            ));
-        }
-        let session = self.store.managed_session(&record.id).map_err(storage)?;
-        let backend = self.backends.select(Some(&session.protocol))?;
-        self.stop_managed(backend, &session, gate)?;
+            }
+            let session = self.store.managed_session(&record.id).map_err(storage)?;
+            let backend = self.backends.select(Some(&session.protocol))?;
+            self.claim_stop(backend, session)?
+        };
+        let stopped = stop.run();
+        let _lock = self.lock()?;
+        self.stop_finish(stop, stopped)?;
         value(serde_json::json!({"stopped":true}))
     }
 }

@@ -65,8 +65,8 @@ impl ServiceWorker {
         .map_err(|_| Error::Other("service worker failed".into()))
     }
     /// Runs a request for which [`Service::stops`] holds beside whatever holds
-    /// the gate. The service takes the gate for it, except while a session
-    /// stops, so that one slow to leave does not hold up every other request.
+    /// the gate. The service locks only the steps before and after the stop,
+    /// so a session slow to leave does not hold up every other request.
     async fn stop<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Service) -> T + Send + 'static,

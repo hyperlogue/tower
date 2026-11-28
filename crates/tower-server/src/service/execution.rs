@@ -405,7 +405,6 @@ impl Service {
         request: &Request,
         actor: Actor,
         peer: Peer,
-        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
         require(&actor, "acp:control")?;
         let mut p: serde_json::Value =
@@ -435,32 +434,9 @@ impl Service {
                 "owner_id": b.owner_id,
             }));
         }
-        let namespace =
-            serde_json::to_string(&("local", "local")).map_err(|_| invalid("Invalid namespace"))?;
+        let (namespace, view) = self.local_acp(&p, &actor)?;
         let host = self.execution_host()?;
-        let view = host
-            .list(Some(&namespace))?
-            .into_iter()
-            .find(|v| {
-                v.binding.runtime_id == p["runtime_id"] && v.binding.generation == p["generation"]
-            })
-            .ok_or_else(|| app("not_found", "ACP connection is unavailable"))?;
         let b = &view.binding;
-        if b.protocol != "acp" {
-            return Err(app("acp_required", "This is not an ACP proxy"));
-        }
-        let cwd = self
-            .paths
-            .display_cwd(&b.cwd)
-            .map_err(|_| invalid("Invalid directory"))?;
-        self.session_policy(
-            &actor,
-            crate::policy::Subject {
-                id: &b.tower_session_id,
-                harness: Some(&b.harness),
-                cwd: Some(&cwd),
-            },
-        )?;
         let sequence = p["sequence"].as_u64().unwrap_or(0);
         match request.method.as_str() {
             "acp.send" => {
@@ -488,30 +464,111 @@ impl Service {
                     .collect::<Vec<_>>();
                 value(serde_json::json!({"frames":frames,"closed":view.fenced,"state":view.state}))
             }
-            "acp.close" => {
-                // Nothing is recorded here: the session is observed to end.
-                gate.stopping(Vec::new(), || host.stop(b))??;
-                value(serde_json::json!({"closed":true}))
-            }
             _ => Err(app("unsupported", "Unknown ACP operation")),
         }
+    }
+    /// The local ACP connection that `p` names, with its namespace, once
+    /// `actor` may use it.
+    fn local_acp(
+        &self,
+        p: &serde_json::Value,
+        actor: &Actor,
+    ) -> std::result::Result<(String, RuntimeView), RpcError> {
+        let namespace =
+            serde_json::to_string(&("local", "local")).map_err(|_| invalid("Invalid namespace"))?;
+        let view = self
+            .execution_host()?
+            .list(Some(&namespace))?
+            .into_iter()
+            .find(|v| {
+                v.binding.runtime_id == p["runtime_id"] && v.binding.generation == p["generation"]
+            })
+            .ok_or_else(|| app("not_found", "ACP connection is unavailable"))?;
+        let b = &view.binding;
+        if b.protocol != "acp" {
+            return Err(app("acp_required", "This is not an ACP proxy"));
+        }
+        let cwd = self
+            .paths
+            .display_cwd(&b.cwd)
+            .map_err(|_| invalid("Invalid directory"))?;
+        self.session_policy(
+            actor,
+            crate::policy::Subject {
+                id: &b.tower_session_id,
+                harness: Some(&b.harness),
+                cwd: Some(&cwd),
+            },
+        )?;
+        Ok((namespace, view))
+    }
+    /// `acp.close` from a local caller. The runtime stops without the lock
+    /// held. Nothing is recorded here: the session is observed to end.
+    pub(super) fn local_acp_close(
+        &self,
+        request: &Request,
+        peer: Peer,
+    ) -> std::result::Result<Value, RpcError> {
+        let binding = {
+            let _lock = self.lock()?;
+            let actor = self.actor(&request.context, peer)?;
+            require(&actor, "acp:control")?;
+            let p = serde_json::to_value(&request.params)
+                .map_err(|_| invalid("Invalid ACP request"))?;
+            self.local_acp(&p, &actor)?.1.binding
+        };
+        self.execution_host()?.stop(&binding)?;
+        value(serde_json::json!({"closed":true}))
+    }
+    /// The caller and the parameters of an ACP request from Allgather.
+    fn remote_acp_caller(
+        &self,
+        request: &Request,
+        epoch: u64,
+        protocols: crate::allgather::ExecutionProtocols,
+    ) -> std::result::Result<(Actor, serde_json::Value), RpcError> {
+        let actor = self.remote_actor(epoch)?;
+        require(&actor, "acp:control")?;
+        if !protocols.acp || !self.allgather_config.managed {
+            return Err(app("acp_required", "Negotiate acp-proxy.v1"));
+        }
+        let p =
+            serde_json::to_value(&request.params).map_err(|_| invalid("Invalid ACP request"))?;
+        Ok((actor, p))
+    }
+    /// The ACP connection that `p` names for Allgather, and the binding its
+    /// session has now.
+    fn remote_acp(
+        &self,
+        p: &serde_json::Value,
+    ) -> std::result::Result<(RuntimeBinding, RuntimeBinding), RpcError> {
+        let b = self
+            .execution_host()?
+            .list(Some(&self.execution_namespace()?))?
+            .into_iter()
+            .find(|v| {
+                v.binding.runtime_id == p["runtime_id"] && v.binding.generation == p["generation"]
+            })
+            .map(|v| v.binding)
+            .ok_or_else(|| app("not_found", "ACP connection is unavailable"))?;
+        if b.protocol != "acp" {
+            return Err(app("acp_required", "This is not an ACP proxy connection"));
+        }
+        let current = self
+            .store
+            .managed_session(&b.tower_session_id)
+            .map_err(storage)?;
+        let current = RuntimeBinding::from_session(&current)?
+            .ok_or_else(|| app("runtime_fenced", "ACP owner changed"))?;
+        Ok((b, current))
     }
     pub(super) fn acp_dispatch(
         &self,
         request: &Request,
         epoch: u64,
         protocols: crate::allgather::ExecutionProtocols,
-        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
-        let actor = self.remote_actor(epoch)?;
-        require(&actor, "acp:control")?;
-        if !protocols.acp || !self.allgather_config.managed {
-            return Err(app("acp_required", "Negotiate acp-proxy.v1"));
-        }
-        let p: serde_json::Value =
-            serde_json::to_value(&request.params).map_err(|_| invalid("Invalid ACP request"))?;
-        let namespace = self.execution_namespace()?;
-        let host = self.execution_host()?;
+        let (actor, p) = self.remote_acp_caller(request, epoch, protocols)?;
         if request.method == "acp.open" {
             let mut launch = request.clone();
             launch.method = "command.execute".into();
@@ -531,45 +588,25 @@ impl Service {
             }))?;
             self.execution_dispatch_inner(&launch, epoch, protocols, true)?;
         }
-        let b = host
-            .list(Some(&namespace))?
-            .into_iter()
-            .find(|v| {
-                v.binding.runtime_id == p["runtime_id"] && v.binding.generation == p["generation"]
-            })
-            .map(|v| v.binding)
-            .ok_or_else(|| app("not_found", "ACP connection is unavailable"))?;
-        if b.protocol != "acp" {
-            return Err(app("acp_required", "This is not an ACP proxy connection"));
-        }
-        let current = self
-            .store
-            .managed_session(&b.tower_session_id)
-            .map_err(storage)?;
-        let current = RuntimeBinding::from_session(&current)?
-            .ok_or_else(|| app("runtime_fenced", "ACP owner changed"))?;
-        if request.method != "acp.close"
-            && (current.runtime_id != b.runtime_id || current.generation != b.generation)
-        {
+        let (b, current) = self.remote_acp(&p)?;
+        if current.runtime_id != b.runtime_id || current.generation != b.generation {
             return Err(app("runtime_fenced", "ACP owner changed"));
         }
-        if request.method != "acp.close" {
-            if !self.policy_ready() {
-                return Err(app("denied", "ACP forwarding requires current policy"));
-            }
-            let cwd = self
-                .paths
-                .display_cwd(&b.cwd)
-                .map_err(|_| invalid("Invalid working directory"))?;
-            self.session_policy(
-                &actor,
-                crate::policy::Subject {
-                    id: &b.tower_session_id,
-                    harness: Some(&b.harness),
-                    cwd: Some(&cwd),
-                },
-            )?;
+        if !self.policy_ready() {
+            return Err(app("denied", "ACP forwarding requires current policy"));
         }
+        let cwd = self
+            .paths
+            .display_cwd(&b.cwd)
+            .map_err(|_| invalid("Invalid working directory"))?;
+        self.session_policy(
+            &actor,
+            crate::policy::Subject {
+                id: &b.tower_session_id,
+                harness: Some(&b.harness),
+                cwd: Some(&cwd),
+            },
+        )?;
         match request.method.as_str() {
             "acp.open" => value(serde_json::json!({
                 "runtime_id": b.runtime_id,
@@ -581,8 +618,8 @@ impl Service {
                 let sequence = p["sequence"]
                     .as_u64()
                     .ok_or_else(|| invalid("ACP sequence required"))?;
-                host.acp_send(
-                    &namespace,
+                self.execution_host()?.acp_send(
+                    &self.execution_namespace()?,
                     &b.runtime_id,
                     &b.generation,
                     sequence,
@@ -592,13 +629,24 @@ impl Service {
                 )?;
                 value(serde_json::json!({"sequence":sequence}))
             }
-            "acp.close" => {
-                // Nothing is recorded here: the session is observed to end.
-                gate.stopping(Vec::new(), || host.stop(&b))??;
-                value(serde_json::json!({"closed":true}))
-            }
             _ => Err(app("unsupported", "Unknown ACP transport operation")),
         }
+    }
+    /// `acp.close` from Allgather, which may close a connection whose session
+    /// has another owner by now. The runtime stops without the lock held.
+    pub(super) fn remote_acp_close(
+        &self,
+        request: &Request,
+        epoch: u64,
+        protocols: crate::allgather::ExecutionProtocols,
+    ) -> std::result::Result<Value, RpcError> {
+        let binding = {
+            let _lock = self.lock()?;
+            let (_, p) = self.remote_acp_caller(request, epoch, protocols)?;
+            self.remote_acp(&p)?.0
+        };
+        self.execution_host()?.stop(&binding)?;
+        value(serde_json::json!({"closed":true}))
     }
     fn reserve_execution(&self, b: &RuntimeBinding) -> std::result::Result<(), RpcError> {
         let session = ManagedSession {

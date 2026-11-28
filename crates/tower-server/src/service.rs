@@ -169,7 +169,7 @@ pub(super) struct Service {
     settled: std::sync::atomic::AtomicBool,
     /// Serialize identity resolution and writes, including filesystem credential publication.
     mutation: Mutex<()>,
-    /// Sessions a request is stopping with the gate released; see [`Gate::stopping`].
+    /// Sessions a request is stopping; see [`managed::Stop`].
     stopping: Mutex<BTreeSet<String>>,
     events: tokio::sync::broadcast::Sender<Arc<EventNotification>>,
     published: Mutex<events::Published>,
@@ -178,58 +178,6 @@ pub(super) struct Service {
     enrollment_pending: Arc<tokio::sync::Notify>,
     /// Advances after any state change that can alter a caller's authority.
     authority: tokio::sync::watch::Sender<u64>,
-}
-/// The mutation gate while one request holds it.
-pub(super) struct Gate<'a> {
-    service: &'a Service,
-    held: Option<std::sync::MutexGuard<'a, ()>>,
-}
-impl Gate<'_> {
-    /// Runs `stop`, which ends `sessions`, with the gate released. A stop
-    /// waits for processes to leave, which can take most of a minute, and
-    /// those processes and every other caller write meanwhile.
-    ///
-    /// Until `stop` returns the sessions are refused to other requests and
-    /// are not observed, so this request alone records how they ended.
-    /// Anything else read before this call may have changed after it.
-    pub(super) fn stopping<T>(
-        &mut self,
-        sessions: Vec<String>,
-        stop: impl FnOnce() -> T,
-    ) -> std::result::Result<T, RpcError> {
-        struct Claim<'a>(&'a Service, Vec<String>);
-        impl Drop for Claim<'_> {
-            fn drop(&mut self) {
-                let mut stopping = self.0.stopping();
-                for id in &self.1 {
-                    stopping.remove(id);
-                }
-            }
-        }
-        {
-            let mut stopping = self.service.stopping();
-            if sessions.iter().any(|id| stopping.contains(id)) {
-                return Err(app(
-                    "session_busy",
-                    "Another request is stopping this session",
-                ));
-            }
-            stopping.extend(sessions.iter().cloned());
-        }
-        let claim = Claim(self.service, sessions);
-        self.held = None;
-        let result = stop();
-        self.held = Some(
-            self.service
-                .mutation
-                .lock()
-                .map_err(|_| app("internal_error", "Mutation lock unavailable"))?,
-        );
-        // Released with the gate held, so the caller records the outcome
-        // before any other request sees the sessions again.
-        drop(claim);
-        Ok(result)
-    }
 }
 /// Next deadline in epoch milliseconds, and live `(pid, start_time)` incarnations.
 pub(crate) type MaintenancePlan = (Option<u64>, Vec<(u32, u64)>);
@@ -900,8 +848,13 @@ impl Service {
         request: &Request,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        let result = self.dispatch_inner(request, peer);
         let method = request.method.as_str();
+        let result = match method {
+            "session.kill" => self.kill(request, peer),
+            "session.restart" => self.restart(request, peer),
+            "acp.close" => self.local_acp_close(request, peer),
+            _ => self.dispatch_inner(request, peer),
+        };
         // These read the registry and change nothing.
         if result.is_err() || Self::reads(method) {
             return result;
@@ -952,32 +905,23 @@ impl Service {
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
         // Authentication and authorization are re-evaluated on every request, not cached per socket.
-        let mut gate = self.gate()?;
+        let _lock = self.lock()?;
         let actor = self.actor(&request.context, peer)?;
-        match request.method.as_str() {
-            "session.kill" => self.session_kill(request, &actor, &mut gate),
-            "session.restart" => self.session_restart(request, actor, peer, &mut gate),
-            "acp.open" | "acp.send" | "acp.poll" | "acp.ack" | "acp.close" => {
-                self.local_acp_dispatch(request, actor, peer, &mut gate)
-            }
-            _ => self.dispatch_actor(request, actor, peer),
-        }
+        self.dispatch_actor(request, actor, peer)
     }
-    /// Whether `method` may stop sessions, and so wait for their processes.
-    /// [`Self::dispatch`] holds the gate for such a request except while it
-    /// waits.
+    /// Whether `method` stops a session, and so waits for its processes.
+    /// [`Self::dispatch`] answers these without holding the lock throughout.
     pub(crate) fn stops(method: &str) -> bool {
         matches!(method, "session.kill" | "session.restart" | "acp.close")
     }
-    pub(super) fn gate(&self) -> std::result::Result<Gate<'_>, RpcError> {
-        Ok(Gate {
-            service: self,
-            held: Some(
-                self.mutation
-                    .lock()
-                    .map_err(|_| app("internal_error", "Mutation lock unavailable"))?,
-            ),
-        })
+    /// Takes the mutation lock. A request holds it while it reads and writes
+    /// the registry. It does not hold it while it waits for something slow in
+    /// another process, such as a session's processes leaving: it takes it
+    /// for the steps before and after, as [`Self::kill`] does.
+    pub(super) fn lock(&self) -> std::result::Result<std::sync::MutexGuard<'_, ()>, RpcError> {
+        self.mutation
+            .lock()
+            .map_err(|_| app("internal_error", "Mutation lock unavailable"))
     }
     fn stopping(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.stopping
@@ -990,6 +934,12 @@ impl Service {
         actor: Actor,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
+        if matches!(
+            request.method.as_str(),
+            "acp.open" | "acp.send" | "acp.poll" | "acp.ack"
+        ) {
+            return self.local_acp_dispatch(request, actor, peer);
+        }
         let now = now_ms();
         if matches!(
             request.method.as_str(),

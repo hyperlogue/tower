@@ -136,13 +136,13 @@ impl Service {
         epoch: u64,
         protocols: crate::allgather::ExecutionProtocols,
     ) -> std::result::Result<Value, RpcError> {
-        let mut gate = self.gate()?;
+        if request.method == "acp.close" {
+            return self.remote_acp_close(request, epoch, protocols);
+        }
+        let _lock = self.lock()?;
         let actor = self.remote_actor(epoch)?;
-        if matches!(
-            request.method.as_str(),
-            "acp.open" | "acp.send" | "acp.close"
-        ) {
-            return self.acp_dispatch(request, epoch, protocols, &mut gate);
+        if matches!(request.method.as_str(), "acp.open" | "acp.send") {
+            return self.acp_dispatch(request, epoch, protocols);
         }
         if matches!(
             request.method.as_str(),
