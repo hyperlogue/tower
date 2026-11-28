@@ -15,7 +15,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -169,6 +169,8 @@ pub(super) struct Service {
     settled: std::sync::atomic::AtomicBool,
     /// Serialize identity resolution and writes, including filesystem credential publication.
     mutation: Mutex<()>,
+    /// Sessions a request is stopping with the gate released; see [`Gate::stopping`].
+    stopping: Mutex<BTreeSet<String>>,
     events: tokio::sync::broadcast::Sender<Arc<EventNotification>>,
     published: Mutex<events::Published>,
     wake: Arc<Wake>,
@@ -176,6 +178,58 @@ pub(super) struct Service {
     enrollment_pending: Arc<tokio::sync::Notify>,
     /// Advances after any state change that can alter a caller's authority.
     authority: tokio::sync::watch::Sender<u64>,
+}
+/// The mutation gate while one request holds it.
+pub(super) struct Gate<'a> {
+    service: &'a Service,
+    held: Option<std::sync::MutexGuard<'a, ()>>,
+}
+impl Gate<'_> {
+    /// Runs `stop`, which ends `sessions`, with the gate released. A stop
+    /// waits for processes to leave, which can take most of a minute, and
+    /// those processes and every other caller write meanwhile.
+    ///
+    /// Until `stop` returns the sessions are refused to other requests and
+    /// are not observed, so this request alone records how they ended.
+    /// Anything else read before this call may have changed after it.
+    pub(super) fn stopping<T>(
+        &mut self,
+        sessions: Vec<String>,
+        stop: impl FnOnce() -> T,
+    ) -> std::result::Result<T, RpcError> {
+        struct Claim<'a>(&'a Service, Vec<String>);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                let mut stopping = self.0.stopping();
+                for id in &self.1 {
+                    stopping.remove(id);
+                }
+            }
+        }
+        {
+            let mut stopping = self.service.stopping();
+            if sessions.iter().any(|id| stopping.contains(id)) {
+                return Err(app(
+                    "session_busy",
+                    "Another request is stopping this session",
+                ));
+            }
+            stopping.extend(sessions.iter().cloned());
+        }
+        let claim = Claim(self.service, sessions);
+        self.held = None;
+        let result = stop();
+        self.held = Some(
+            self.service
+                .mutation
+                .lock()
+                .map_err(|_| app("internal_error", "Mutation lock unavailable"))?,
+        );
+        // Released with the gate held, so the caller records the outcome
+        // before any other request sees the sessions again.
+        drop(claim);
+        Ok(result)
+    }
 }
 /// Next deadline in epoch milliseconds, and live `(pid, start_time)` incarnations.
 pub(crate) type MaintenancePlan = (Option<u64>, Vec<(u32, u64)>);
@@ -270,6 +324,7 @@ impl Service {
             scanned: Default::default(),
             settled: Default::default(),
             mutation: Mutex::new(()),
+            stopping: Mutex::default(),
             events: tokio::sync::broadcast::channel(256).0,
             published: Mutex::new(events::Published::default()),
             wake: Arc::default(),
@@ -897,12 +952,37 @@ impl Service {
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
         // Authentication and authorization are re-evaluated on every request, not cached per socket.
-        let _guard = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let mut gate = self.gate()?;
         let actor = self.actor(&request.context, peer)?;
-        self.dispatch_actor(request, actor, peer)
+        match request.method.as_str() {
+            "session.kill" => self.session_kill(request, &actor, &mut gate),
+            "session.restart" => self.session_restart(request, actor, peer, &mut gate),
+            "acp.open" | "acp.send" | "acp.poll" | "acp.ack" | "acp.close" => {
+                self.local_acp_dispatch(request, actor, peer, &mut gate)
+            }
+            _ => self.dispatch_actor(request, actor, peer),
+        }
+    }
+    /// Whether `method` may stop sessions, and so wait for their processes.
+    /// [`Self::dispatch`] holds the gate for such a request except while it
+    /// waits.
+    pub(crate) fn stops(method: &str) -> bool {
+        matches!(method, "session.kill" | "session.restart" | "acp.close")
+    }
+    pub(super) fn gate(&self) -> std::result::Result<Gate<'_>, RpcError> {
+        Ok(Gate {
+            service: self,
+            held: Some(
+                self.mutation
+                    .lock()
+                    .map_err(|_| app("internal_error", "Mutation lock unavailable"))?,
+            ),
+        })
+    }
+    fn stopping(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.stopping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     fn dispatch_actor(
         &self,
@@ -910,12 +990,6 @@ impl Service {
         actor: Actor,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        if matches!(
-            request.method.as_str(),
-            "acp.open" | "acp.send" | "acp.poll" | "acp.ack" | "acp.close"
-        ) {
-            return self.local_acp_dispatch(request, actor, peer);
-        }
         let now = now_ms();
         if matches!(
             request.method.as_str(),
@@ -1037,31 +1111,9 @@ impl Service {
                 )?;
                 self.managed_open(&actor, p)
             }
-            "session.restart" | "session.resume" => {
-                require(&actor, "admin")?;
-                let p: SessionRestartParams = params(&request.params)?;
-                let record = self.resolve(&p.id)?.record;
-                self.session_policy(
-                    &actor,
-                    crate::policy::Subject {
-                        id: &record.id,
-                        harness: Some(&record.harness),
-                        cwd: Some(&record.cwd),
-                    },
-                )?;
-                if self.store.host().map_err(storage)?.mode == "allgather"
-                    && !self.policy_ready()
-                    && (p.args.is_some()
-                        || p.mode
-                            .as_ref()
-                            .is_some_and(|m| Some(m) != record.mode.as_ref()))
-                {
-                    return Err(app(
-                        "denied",
-                        "Reconnect to Allgather before changing launch settings",
-                    ));
-                }
-                self.managed_restart(p, request.method == "session.restart", None)
+            "session.resume" => {
+                let p = self.authorize_resume(&actor, request)?;
+                self.managed_resume(p, None)
             }
             "session.tags.patch" => {
                 require(&actor, "admin")?;
@@ -1086,44 +1138,6 @@ impl Service {
             "session.attach_info" => {
                 require(&actor, "admin")?;
                 self.clipboard_attach_info(&request.params)
-            }
-            "session.kill" => {
-                require(&actor, "admin")?;
-                #[derive(Deserialize)]
-                struct Kill {
-                    id: String,
-                    #[serde(default)]
-                    confirm: bool,
-                }
-                let p: Kill = params(&request.params)?;
-                let record = self.resolve(&p.id)?.record;
-                if record.ownership == "registered" {
-                    if !record.caps.kill {
-                        return Err(app(
-                            "not_owned",
-                            "External session has no managed stop capability",
-                        ));
-                    }
-                    if !p.confirm {
-                        return Err(app(
-                            "confirmation_required",
-                            "Use --yes to stop an externally managed process",
-                        ));
-                    }
-                    let (Some(pid), Some(start)) = (record.pid, record.pid_start_time) else {
-                        return Err(app(
-                            "unsupported",
-                            "Target has no verified process identity",
-                        ));
-                    };
-                    tower_pal::terminate_process(pid, start).map_err(|_| {
-                        app("stop_unconfirmed", "Cannot signal this process incarnation")
-                    })?;
-                    self.store.expect_stop(&record.id).map_err(storage)?;
-                    value(serde_json::json!({"id":record.id,"state":"signal_sent"}))
-                } else {
-                    self.managed_kill(&p.id)
-                }
             }
             "pool.upgrade" => {
                 require(&actor, "admin")?;

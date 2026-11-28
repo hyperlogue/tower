@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
+};
 use tower_sessions::{Backends, ManagedBackend, ManagedSession, Observation, PreparedSession};
 
 struct TestBackend {
@@ -10,6 +13,9 @@ struct TestBackend {
     allow_stop: AtomicBool,
     injected_id: Mutex<Option<String>>,
     pool_restarts: AtomicUsize,
+    resumes: AtomicBool,
+    starts: AtomicUsize,
+    held: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 impl TestBackend {
     fn new(protocol: &str, store: Arc<Store>) -> Self {
@@ -21,6 +27,24 @@ impl TestBackend {
             allow_stop: AtomicBool::new(true),
             injected_id: Mutex::new(None),
             pool_restarts: AtomicUsize::new(0),
+            resumes: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            held: Mutex::new(None),
+        }
+    }
+    /// Makes the next stop wait. The first channel tells that it began and
+    /// the second lets it finish.
+    fn hold(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (began, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self.held.lock().unwrap() = Some((began, released));
+        (entered, release)
+    }
+    fn pause(&self) {
+        let held = self.held.lock().unwrap().take();
+        if let Some((began, released)) = held {
+            began.send(()).unwrap();
+            released.recv().unwrap();
         }
     }
     fn observation(&self, id: &str, status: &str) -> Observation {
@@ -33,6 +57,7 @@ impl TestBackend {
             pid_start_time: None,
             caps: Capabilities {
                 kill: status != "exited" && self.allow_stop.load(Ordering::Relaxed),
+                resume: self.resumes.load(Ordering::Relaxed),
                 ..Capabilities::unavailable("not_implemented")
             },
             terminal: None,
@@ -67,6 +92,7 @@ impl ManagedBackend for TestBackend {
         assert_eq!(saved.binding, s.binding);
         assert_eq!(self.store.agent(&s.id).unwrap().token_hash, hash(token));
         assert_eq!(s.protocol, self.protocol);
+        self.starts.fetch_add(1, Ordering::Relaxed);
         self.states
             .lock()
             .unwrap()
@@ -107,7 +133,29 @@ impl ManagedBackend for TestBackend {
             .lock()
             .unwrap()
             .insert(s.id.clone(), "exited".into());
+        self.pause();
         Ok(self.observation(&s.id, "exited"))
+    }
+    fn prepare_resume(
+        &self,
+        s: &ManagedSession,
+        _: Option<&str>,
+        _: Option<&[String]>,
+        _: Option<&TerminalOptions>,
+    ) -> tower_sessions::Result<PreparedSession> {
+        if !self.resumes.load(Ordering::Relaxed) {
+            return Err(app("resume_unavailable", "test backend"));
+        }
+        Ok(PreparedSession {
+            cwd: "~/work".into(),
+            native_session_id: None,
+            harness: "test-agent".into(),
+            binding: value(serde_json::json!({"conversation":format!("resumed:{}", s.id)}))?,
+            launch: value(serde_json::json!({"prepared":true}))?,
+            mode: None,
+            caps: self.observation(&s.id, "starting").caps,
+            terminal: None,
+        })
     }
     fn terminal(&self) -> Option<&dyn tower_sessions::terminal::TerminalAccess> {
         (self.protocol == "terminal").then_some(self)
@@ -349,6 +397,161 @@ fn pool_upgrade_can_require_idle_terminal_sessions() {
     set("waiting_approval");
     upgrade(true).unwrap();
     assert_eq!(terminal.pool_restarts.load(Ordering::Relaxed), 2);
+}
+
+fn code(result: std::result::Result<serde_json::Value, RpcError>) -> String {
+    result.unwrap_err().data.code
+}
+#[test]
+fn a_session_that_is_slow_to_stop_holds_up_no_other_request() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("terminal", store.clone()));
+    backend.resumes.store(true, Ordering::Relaxed);
+    install(&mut s, "terminal", vec![backend.clone()]);
+    let (slow, other) = (open(&s, None), open(&s, None));
+    s.maintain().unwrap();
+    let id = |id: &str| serde_json::json!({"id":id});
+    let (entered, release) = backend.hold();
+    std::thread::scope(|scope| {
+        let kill = scope.spawn(|| call(&s, "session.kill", id(&slow), human()));
+        entered.recv().unwrap();
+        // Other requests and maintenance are served while it stops.
+        call(
+            &s,
+            "session.tags.patch",
+            serde_json::json!({"id":other,"add":["kept"]}),
+            human(),
+        )
+        .unwrap();
+        s.maintain().unwrap();
+        call(&s, "session.kill", id(&other), human()).unwrap();
+        // The session itself is left to the request that is stopping it:
+        // the backend already reports it ended, and that is not recorded.
+        assert_eq!(store.agent(&slow).unwrap().record.status, "idle");
+        for method in ["session.kill", "session.restart", "session.resume"] {
+            assert_eq!(code(call(&s, method, id(&slow), human())), "session_busy");
+        }
+        assert_eq!(
+            code(call(&s, "pool.upgrade", serde_json::json!({}), human())),
+            "session_busy"
+        );
+        release.send(()).unwrap();
+        kill.join().unwrap().unwrap();
+    });
+    assert_eq!(store.agent(&slow).unwrap().record.status, "exited");
+    assert_eq!(store.agent(&other).unwrap().record.status, "exited");
+    assert_eq!(
+        code(call(&s, "session.kill", id(&slow), human())),
+        "unsupported"
+    );
+}
+#[test]
+fn restart_checks_its_caller_again_once_the_session_has_stopped() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("acp", store.clone()));
+    install(&mut s, "acp", vec![backend.clone()]);
+    let session = open(&s, None);
+    s.maintain().unwrap();
+    let id = serde_json::json!({"id":session});
+    let status = || store.agent(&session).unwrap().record.status;
+    // A session that cannot be started again is not stopped.
+    assert_eq!(
+        code(call(&s, "session.restart", id.clone(), human())),
+        "resume_unavailable"
+    );
+    assert_eq!(status(), "idle");
+    backend.resumes.store(true, Ordering::Relaxed);
+    s.maintain().unwrap();
+    call(&s, "session.restart", id.clone(), human()).unwrap();
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 2);
+    s.maintain().unwrap();
+    assert_eq!(status(), "idle");
+    assert_eq!(
+        code(call(&s, "session.resume", id.clone(), human())),
+        "already_running"
+    );
+
+    let issued = call(
+        &s,
+        "token.issue",
+        serde_json::json!({"name":"operator","scope":["admin"],"expires":"30d"}),
+        human(),
+    )
+    .unwrap();
+    let operator = CallerContext {
+        bearer_token: Some(Secret(issued["token"].as_str().unwrap().into())),
+        ..Default::default()
+    };
+    let (entered, release) = backend.hold();
+    std::thread::scope(|scope| {
+        let restart = scope.spawn(|| call(&s, "session.restart", id.clone(), operator));
+        entered.recv().unwrap();
+        call(
+            &s,
+            "token.revoke",
+            serde_json::json!({"name":"operator"}),
+            human(),
+        )
+        .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(code(restart.join().unwrap()), "unauthorized");
+    });
+    // The stop it was allowed to ask for stands; the start does not happen.
+    assert_eq!(status(), "exited");
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 2);
+    call(&s, "session.resume", id, human()).unwrap();
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 3);
+}
+#[tokio::test]
+async fn the_worker_serves_requests_while_a_session_stops_and_drains_after_it() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("acp", store.clone()));
+    install(&mut s, "acp", vec![backend.clone()]);
+    let session = open(&s, None);
+    s.maintain().unwrap();
+    let worker = crate::worker::ServiceWorker::new(s);
+    let request = |method: &str, p: serde_json::Value| Request {
+        jsonrpc: "2.0".into(),
+        id: Some(RequestId::String("test".into())),
+        method: method.into(),
+        params: serde_json::from_value(p).unwrap(),
+        context: human(),
+    };
+    let peer = Peer {
+        uid: tower_pal::uid(),
+        pid: None,
+    };
+    let limit = std::time::Duration::from_secs(5);
+    let (entered, release) = backend.hold();
+    let kill = tokio::spawn({
+        let worker = worker.clone();
+        let request = request("session.kill", serde_json::json!({"id":session}));
+        async move { worker.request(request, peer).await }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    let patch = request(
+        "session.tags.patch",
+        serde_json::json!({"id":session,"add":["kept"]}),
+    );
+    tokio::time::timeout(limit, worker.request(patch, peer))
+        .await
+        .unwrap()
+        .unwrap();
+    // A daemon that is leaving waits for the stop it began.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), worker.drain())
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    kill.await.unwrap().unwrap();
+    tokio::time::timeout(limit, worker.drain())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.agent(&session).unwrap().record.status, "exited");
 }
 
 #[test]

@@ -405,6 +405,7 @@ impl Service {
         request: &Request,
         actor: Actor,
         peer: Peer,
+        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
         require(&actor, "acp:control")?;
         let mut p: serde_json::Value =
@@ -488,7 +489,8 @@ impl Service {
                 value(serde_json::json!({"frames":frames,"closed":view.fenced,"state":view.state}))
             }
             "acp.close" => {
-                host.stop(b)?;
+                // Nothing is recorded here: the session is observed to end.
+                gate.stopping(Vec::new(), || host.stop(b))??;
                 value(serde_json::json!({"closed":true}))
             }
             _ => Err(app("unsupported", "Unknown ACP operation")),
@@ -499,6 +501,7 @@ impl Service {
         request: &Request,
         epoch: u64,
         protocols: crate::allgather::ExecutionProtocols,
+        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
         let actor = self.remote_actor(epoch)?;
         require(&actor, "acp:control")?;
@@ -590,7 +593,8 @@ impl Service {
                 value(serde_json::json!({"sequence":sequence}))
             }
             "acp.close" => {
-                host.stop(&b)?;
+                // Nothing is recorded here: the session is observed to end.
+                gate.stopping(Vec::new(), || host.stop(&b))??;
                 value(serde_json::json!({"closed":true}))
             }
             _ => Err(app("unsupported", "Unknown ACP transport operation")),

@@ -14,6 +14,7 @@ pub(super) struct ServiceWorker {
     inventory_gate: Arc<Semaphore>,
     delivery_gate: Arc<Semaphore>,
     enrollment_gate: Arc<Semaphore>,
+    stop_gate: Arc<Semaphore>,
 }
 impl ServiceWorker {
     pub(crate) fn vcs(&self) -> Arc<crate::vcs::Vcs> {
@@ -44,6 +45,7 @@ impl ServiceWorker {
             inventory_gate: Arc::new(Semaphore::new(2)),
             delivery_gate: Arc::new(Semaphore::new(16)),
             enrollment_gate: Arc::new(Semaphore::new(4)),
+            stop_gate: Arc::new(Semaphore::new(8)),
         }
     }
     pub(crate) async fn execute<T: Send + 'static>(
@@ -51,6 +53,25 @@ impl ServiceWorker {
         operation: impl FnOnce(&Service) -> T + Send + 'static,
     ) -> Result<T> {
         let permit = Arc::clone(&self.gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Other("service worker closed".into()))?;
+        let service = Arc::clone(&self.service);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(&service)
+        })
+        .await
+        .map_err(|_| Error::Other("service worker failed".into()))
+    }
+    /// Runs a request for which [`Service::stops`] holds beside whatever holds
+    /// the gate. The service takes the gate for it, except while a session
+    /// stops, so that one slow to leave does not hold up every other request.
+    async fn stop<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Service) -> T + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(&self.stop_gate)
             .acquire_owned()
             .await
             .map_err(|_| Error::Other("service worker closed".into()))?;
@@ -105,6 +126,9 @@ impl ServiceWorker {
             "allgather.enrollment.begin" => self.enroll(request, peer).await,
             method if Service::reads(method) && self.service.settled() => {
                 self.read(request, peer).await
+            }
+            method if Service::stops(method) => {
+                self.stop(move |s| s.dispatch(&request, peer)).await
             }
             _ => self.execute(move |s| s.dispatch(&request, peer)).await,
         };
@@ -322,6 +346,9 @@ impl ServiceWorker {
             })
             .await
             .map_err(|_| Error::Other("delivery worker failed".into()))
+        } else if Service::stops(&request.method) {
+            self.stop(move |s| s.remote_dispatch(&request, epoch, protocols))
+                .await
         } else {
             self.execute(move |s| s.remote_dispatch(&request, epoch, protocols))
                 .await
@@ -441,6 +468,11 @@ impl ServiceWorker {
             .acquire_many(2)
             .await
             .map_err(|_| Error::Other("inventory worker closed".into()))?;
+        let _stops = self
+            .stop_gate
+            .acquire_many(8)
+            .await
+            .map_err(|_| Error::Other("service worker closed".into()))?;
         let _permit = self
             .gate
             .acquire()

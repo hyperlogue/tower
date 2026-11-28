@@ -15,12 +15,76 @@ impl Service {
             .map_err(|_| app("unauthorized", "Invalid session credential"))?,
         ))
     }
-    pub(super) fn managed_restart(
+    /// The parameters of a `session.restart` or `session.resume` whose
+    /// caller may ask for it.
+    pub(super) fn authorize_resume(
         &self,
-        p: SessionRestartParams,
-        restart: bool,
-        terminal: Option<&TerminalOptions>,
+        actor: &Actor,
+        request: &Request,
+    ) -> std::result::Result<SessionRestartParams, RpcError> {
+        require(actor, "admin")?;
+        let p: SessionRestartParams = params(&request.params)?;
+        let record = self.resolve(&p.id)?.record;
+        self.session_policy(
+            actor,
+            crate::policy::Subject {
+                id: &record.id,
+                harness: Some(&record.harness),
+                cwd: Some(&record.cwd),
+            },
+        )?;
+        if self.store.host().map_err(storage)?.mode == "allgather"
+            && !self.policy_ready()
+            && (p.args.is_some()
+                || p.mode
+                    .as_ref()
+                    .is_some_and(|m| Some(m) != record.mode.as_ref()))
+        {
+            return Err(app(
+                "denied",
+                "Reconnect to Allgather before changing launch settings",
+            ));
+        }
+        Ok(p)
+    }
+    pub(super) fn session_restart(
+        &self,
+        request: &Request,
+        actor: Actor,
+        peer: Peer,
+        gate: &mut Gate<'_>,
     ) -> std::result::Result<Value, RpcError> {
+        let p = self.authorize_resume(&actor, request)?;
+        let (record, old, backend) = self.resumable(&p)?;
+        if !matches!(record.status.as_str(), "exited" | "lost") {
+            if !record.caps.kill {
+                return Err(app(
+                    "unsupported",
+                    "This session cannot currently be stopped",
+                ));
+            }
+            // A session that could not be started again is left running.
+            backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref(), None)?;
+            self.stop_managed(backend, &old, gate)?;
+            // The gate was released meanwhile: the caller's authority is
+            // read again here, and the session's own state by the resume.
+            self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
+        }
+        self.managed_resume(p, None)
+    }
+    /// The session `p` names with its saved launch and its backend, once the
+    /// session is known to be one that may be started again.
+    fn resumable(
+        &self,
+        p: &SessionRestartParams,
+    ) -> std::result::Result<
+        (
+            AgentRecord,
+            ManagedSession,
+            &dyn tower_sessions::ManagedBackend,
+        ),
+        RpcError,
+    > {
         self.sync_managed().map_err(storage)?;
         let record = self.resolve(&p.id)?.record;
         let directory = self
@@ -38,14 +102,10 @@ impl Service {
                 "This session does not currently have a recoverable conversation",
             ));
         }
-        let active = !matches!(record.status.as_str(), "exited" | "lost");
-        if !restart && active {
-            return Err(app("already_running", "Session is already running"));
-        }
-        if restart && active && !record.caps.kill {
+        if self.stopping().contains(&record.id) {
             return Err(app(
-                "unsupported",
-                "This session cannot currently be stopped",
+                "session_busy",
+                "Another request is stopping this session",
             ));
         }
         let old = self.store.managed_session(&record.id).map_err(storage)?;
@@ -56,23 +116,45 @@ impl Service {
                 "This backend cannot replace resume arguments",
             ));
         }
+        Ok((record, old, backend))
+    }
+    /// Stops a running session and records that it ended. The gate is
+    /// released while the session stops.
+    fn stop_managed(
+        &self,
+        backend: &dyn tower_sessions::ManagedBackend,
+        session: &ManagedSession,
+        gate: &mut Gate<'_>,
+    ) -> std::result::Result<(), RpcError> {
+        self.store
+            .disable_managed_recovery(&session.id)
+            .map_err(storage)?;
+        let stopped = gate.stopping(vec![session.id.clone()], || backend.stop(session))??;
+        if stopped.id != session.id || stopped.status != "exited" {
+            return Err(app(
+                "stop_unconfirmed",
+                "Backend did not confirm session termination",
+            ));
+        }
+        self.store
+            .disable_managed_recovery(&session.id)
+            .map_err(storage)?;
+        self.store
+            .observe_managed(&session.protocol, stopped, now_ms())
+            .map_err(storage)
+    }
+    /// Starts a session that has ended again, under the identity it had.
+    pub(super) fn managed_resume(
+        &self,
+        p: SessionRestartParams,
+        terminal: Option<&TerminalOptions>,
+    ) -> std::result::Result<Value, RpcError> {
+        let (record, old, backend) = self.resumable(&p)?;
+        if !matches!(record.status.as_str(), "exited" | "lost") {
+            return Err(app("already_running", "Session is already running"));
+        }
         let prepared =
             backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref(), terminal)?;
-        if active {
-            self.store
-                .disable_managed_recovery(&record.id)
-                .map_err(storage)?;
-            let stopped = backend.stop(&old)?;
-            if stopped.id != old.id || stopped.status != "exited" {
-                return Err(app(
-                    "stop_unconfirmed",
-                    "Backend did not confirm termination",
-                ));
-            }
-            self.store
-                .observe_managed(&old.protocol, stopped, now_ms())
-                .map_err(storage)?;
-        }
         let next = ManagedSession {
             id: old.id.clone(),
             protocol: old.protocol,
@@ -96,7 +178,10 @@ impl Service {
         })
     }
     pub(super) fn sync_managed(&self) -> tower_store::Result<()> {
-        let sessions = self.store.managed_sessions()?;
+        // A request that is stopping a session records how it ended.
+        let stopping = self.stopping().clone();
+        let mut sessions = self.store.managed_sessions()?;
+        sessions.retain(|s| !stopping.contains(&s.id));
         for backend in self.backends.iter() {
             let selected: Vec<_> = sessions
                 .iter()
@@ -275,13 +360,12 @@ impl Service {
                                 cwd: Some(&record.cwd),
                             },
                         )?;
-                        return self.managed_restart(
+                        return self.managed_resume(
                             SessionRestartParams {
                                 id: record.id,
                                 mode: None,
                                 args: None,
                             },
-                            false,
                             p.terminal.as_ref(),
                         );
                     }
@@ -389,9 +473,47 @@ impl Service {
             caps: Some(record.caps),
         })
     }
-    pub(super) fn managed_kill(&self, id: &str) -> std::result::Result<Value, RpcError> {
+    pub(super) fn session_kill(
+        &self,
+        request: &Request,
+        actor: &Actor,
+        gate: &mut Gate<'_>,
+    ) -> std::result::Result<Value, RpcError> {
+        require(actor, "admin")?;
+        #[derive(Deserialize)]
+        struct Kill {
+            id: String,
+            #[serde(default)]
+            confirm: bool,
+        }
+        let p: Kill = params(&request.params)?;
+        let record = self.resolve(&p.id)?.record;
+        if record.ownership == "registered" {
+            if !record.caps.kill {
+                return Err(app(
+                    "not_owned",
+                    "External session has no managed stop capability",
+                ));
+            }
+            if !p.confirm {
+                return Err(app(
+                    "confirmation_required",
+                    "Use --yes to stop an externally managed process",
+                ));
+            }
+            let (Some(pid), Some(start)) = (record.pid, record.pid_start_time) else {
+                return Err(app(
+                    "unsupported",
+                    "Target has no verified process identity",
+                ));
+            };
+            tower_pal::terminate_process(pid, start)
+                .map_err(|_| app("stop_unconfirmed", "Cannot signal this process incarnation"))?;
+            self.store.expect_stop(&record.id).map_err(storage)?;
+            return value(serde_json::json!({"id":record.id,"state":"signal_sent"}));
+        }
         self.sync_managed().map_err(storage)?;
-        let record = self.resolve(id)?.record;
+        let record = self.resolve(&p.id)?.record;
         if record.ownership != "owned" {
             return Err(app("not_owned", "Session lifecycle is externally managed"));
         }
@@ -403,22 +525,7 @@ impl Service {
         }
         let session = self.store.managed_session(&record.id).map_err(storage)?;
         let backend = self.backends.select(Some(&session.protocol))?;
-        self.store
-            .disable_managed_recovery(&record.id)
-            .map_err(storage)?;
-        let observation = backend.stop(&session)?;
-        if observation.id != session.id || observation.status != "exited" {
-            return Err(app(
-                "stop_unconfirmed",
-                "Backend did not confirm session termination",
-            ));
-        }
-        self.store
-            .disable_managed_recovery(&record.id)
-            .map_err(storage)?;
-        self.store
-            .observe_managed(backend.protocol(), observation, now_ms())
-            .map_err(storage)?;
+        self.stop_managed(backend, &session, gate)?;
         value(serde_json::json!({"stopped":true}))
     }
 }

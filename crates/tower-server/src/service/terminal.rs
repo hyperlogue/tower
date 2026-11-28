@@ -44,28 +44,35 @@ impl Service {
     }
     /// Replaces the terminal pool and resumes its sessions. With
     /// `require_idle`, refuses while any terminal session is mid-turn.
+    ///
+    /// The gate is held throughout, unlike for a session that stops: a
+    /// session started while its pool is replaced would end with the old one.
     pub(super) fn upgrade_pool(&self, require_idle: bool) -> std::result::Result<Value, RpcError> {
         let terminal = self
             .backends
             .iter()
             .find_map(|b| b.terminal())
             .ok_or_else(|| app("unsupported", "No terminal pool is configured"))?;
-        if require_idle {
-            for session in self.store.managed_sessions().map_err(storage)? {
-                if session.protocol != "terminal" {
-                    continue;
-                }
-                let status = self
-                    .store
-                    .agent(&session.id)
-                    .map_err(storage)?
-                    .record
-                    .status;
-                // Sessions waiting for input or approval never become idle on
-                // their own.
-                if matches!(status.as_str(), "starting" | "working") {
-                    return Err(app("sessions_busy", "A terminal session is not idle"));
-                }
+        for session in self.store.managed_sessions().map_err(storage)? {
+            if session.protocol != "terminal" {
+                continue;
+            }
+            if self.stopping().contains(&session.id) {
+                return Err(app(
+                    "session_busy",
+                    "Another request is stopping a terminal session",
+                ));
+            }
+            let status = self
+                .store
+                .agent(&session.id)
+                .map_err(storage)?
+                .record
+                .status;
+            // Sessions waiting for input or approval never become idle on
+            // their own.
+            if require_idle && matches!(status.as_str(), "starting" | "working") {
+                return Err(app("sessions_busy", "A terminal session is not idle"));
             }
         }
         terminal.restart_pool()?;
