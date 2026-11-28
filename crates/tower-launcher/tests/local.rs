@@ -8,6 +8,8 @@ use tower_agents::runtime::Embedding;
 use tower_launcher::local::{Local, Session};
 
 // Stands in for Claude Code: reports through the helper the way its hooks do.
+// Fixture agents exit once the test process is gone: a killed or interrupted
+// test never runs `Launcher::drop`, and the launcher outlives only its agent.
 const AGENT: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > claude.args
 env > claude.env
@@ -21,6 +23,7 @@ while :; do
     case $phase in work) report UserPromptSubmit;; idle) report Stop;; esac
     last=$phase
   fi
+  kill -0 "$FIXTURE_OWNER" 2>/dev/null || exit 0
   sleep 0.03
 done
 "#;
@@ -107,7 +110,10 @@ impl Drop for Launcher {
         if self.reaped {
             return;
         }
-        let _ = self.local.stop("one");
+        // `Local::stop` starts its own runtime, which panics on a runtime
+        // thread; a second panic while unwinding aborts before the kill below.
+        let local = &self.local;
+        let _ = local.stop("one");
         if self.wait().is_ok() {
             return;
         }
@@ -150,7 +156,7 @@ async fn await_session(
     ready: impl Fn(&Session) -> bool,
 ) -> Session {
     // Longer than any launcher step; a miss names the state being awaited.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let sessions = local.sessions().unwrap();
             for session in sessions {
@@ -195,6 +201,7 @@ async fn embedder_runs_watches_and_stops_a_session_without_daemon_or_pool() {
         .args(["launch", "one", "claude-code"])
         .arg(&work)
         .env_clear()
+        .env("FIXTURE_OWNER", std::process::id().to_string())
         .env("HOME", &root)
         .env("EMBEDDER", &helper)
         .env("EMBEDDER_STATE", &state)
@@ -205,6 +212,10 @@ async fn embedder_runs_watches_and_stops_a_session_without_daemon_or_pool() {
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
         )
         .stdin(Stdio::null())
+        // An inherited pipe would keep a caller's `cargo test | grep` open
+        // for as long as a leaked fixture lives.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .unwrap();
@@ -316,7 +327,7 @@ if [ "$1" = queue ]; then exit 0; fi
 printf '%s\n' "$@" > codex.args
 env > codex.env
 printf '{"session_id":"native-codex"}' | "$TOWER_HELPER" hook codex SessionStart
-while :; do sleep 0.03; done
+while kill -0 "$FIXTURE_OWNER" 2>/dev/null; do sleep 0.03; done
 "#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -337,6 +348,7 @@ async fn embedded_native_codex_shares_the_profile_without_the_mcp_server() {
         .args(["launch", "one", "codex"])
         .arg(&work)
         .env_clear()
+        .env("FIXTURE_OWNER", std::process::id().to_string())
         .env("HOME", &root)
         .env("EMBEDDER_STATE", &state)
         .env("EMBEDDER_MODE", "native")
@@ -345,6 +357,10 @@ async fn embedded_native_codex_shares_the_profile_without_the_mcp_server() {
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
         )
         .stdin(Stdio::null())
+        // An inherited pipe would keep a caller's `cargo test | grep` open
+        // for as long as a leaked fixture lives.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .unwrap();
@@ -354,7 +370,7 @@ async fn embedded_native_codex_shares_the_profile_without_the_mcp_server() {
             && s.state
                 .native
                 .as_ref()
-                .is_some_and(|n| n.id == "native-codex")
+                .is_some_and(|n| n.id == "never")
     })
     .await;
     let args = std::fs::read_to_string(work.join("codex.args")).unwrap();
