@@ -1,4 +1,4 @@
-use crate::{input::Input, terminal::Terminal};
+use crate::{input::Input, outbox, terminal::Terminal};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -10,10 +10,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tower_pal::PtyProcess;
 use tower_pool_proto::{Launch, Reply, Session, Size};
 const MAX_INPUT: usize = 1024 * 1024;
-pub(crate) enum Out {
-    Data(Arc<[u8]>),
-    Control(Reply),
-}
 pub(crate) struct Snapshot {
     pub size: Size,
     pub truncated: bool,
@@ -39,8 +35,12 @@ pub(crate) enum Command {
     Attach {
         size: Size,
         term: String,
-        out: mpsc::Sender<Out>,
+        out: outbox::Sender,
         reply: oneshot::Sender<Result<u64, String>>,
+    },
+    /// A client that fell behind has caught up and needs the screen.
+    Redraw {
+        id: u64,
     },
     Input {
         id: u64,
@@ -66,7 +66,7 @@ pub(crate) struct Handle {
 struct Client {
     size: Size,
     input: Input,
-    out: mpsc::Sender<Out>,
+    out: outbox::Sender,
 }
 struct Submission {
     reply: oneshot::Sender<Result<(), String>>,
@@ -185,7 +185,7 @@ impl Actor {
             }
             crate::clipboard::Action::Finished { id, code, input } => {
                 if let Some(c) = self.clients.get(&id) {
-                    let _ = c.out.try_send(Out::Control(Reply::Clipboard {
+                    c.out.notice(Reply::Clipboard {
                         state: if code.is_some() {
                             "failed"
                         } else {
@@ -193,7 +193,7 @@ impl Actor {
                         }
                         .into(),
                         code,
-                    }));
+                    });
                 }
                 if !self.enqueue(input) {
                     self.remove_client(id);
@@ -321,9 +321,8 @@ impl Actor {
         let before = self.clients.len();
         let gone = self
             .clients
-            .iter()
-            .filter(|(_, c)| c.out.try_send(Out::Data(Arc::clone(&bytes))).is_err())
-            .map(|(id, _)| *id)
+            .iter_mut()
+            .filter_map(|(id, c)| (!c.out.output(&bytes)).then_some(*id))
             .collect::<Vec<_>>();
         for id in gone {
             self.remove_client(id);
@@ -370,11 +369,17 @@ impl Actor {
         self.info.exit_code = Some(code);
         self.info.attach_count = 0;
         self.publish();
-        for c in self.clients.values() {
-            let _ = c.out.try_send(Out::Control(Reply::Exited {
+        // A client that fell behind still ends on the final screen.
+        let mut screen = None::<Arc<[u8]>>;
+        for c in self.clients.values_mut() {
+            if c.out.lagging() {
+                let screen = screen.get_or_insert_with(|| self.terminal.restore().into());
+                c.out.screen(Arc::clone(screen));
+            }
+            c.out.control(Reply::Exited {
                 name: self.info.name.clone(),
                 code,
-            }));
+            });
         }
         self.clients.clear();
         self.clipboard.clear();
@@ -701,24 +706,19 @@ impl Actor {
                 }
                 self.next += 1;
                 let id = self.next;
-                self.clients.insert(
-                    id,
-                    Client {
-                        size,
-                        input: Input::default(),
-                        out: out.clone(),
-                    },
-                );
+                let input = Input::default();
+                self.clients.insert(id, Client { size, input, out });
                 self.resize();
-                let restored = self.terminal.restore();
-                if out
-                    .try_send(Out::Control(Reply::Attached {
-                        client_id: id,
-                        size: self.info.size,
-                    }))
-                    .is_err()
-                    || out.try_send(Out::Data(restored.into())).is_err()
-                {
+                let attached = Reply::Attached {
+                    client_id: id,
+                    size: self.info.size,
+                };
+                let screen = self.terminal.restore().into();
+                let sent = self
+                    .clients
+                    .get_mut(&id)
+                    .is_some_and(|c| c.out.control(attached) && c.out.screen(screen));
+                if !sent {
                     self.remove_client(id);
                     self.resize();
                     let _ = reply.send(Err("client disconnected".into()));
@@ -751,10 +751,10 @@ impl Actor {
                                 }
                                 Err(code) => {
                                     if let Some(c) = self.clients.get(&id) {
-                                        let _ = c.out.try_send(Out::Control(Reply::Clipboard {
+                                        c.out.notice(Reply::Clipboard {
                                             state: "failed".into(),
                                             code: Some(code.clone()),
-                                        }));
+                                        });
                                     }
                                     if code == "input_overflow" {
                                         self.remove_client(id);
@@ -775,6 +775,13 @@ impl Actor {
             Command::Detach { id } => {
                 self.remove_client(id);
                 self.resize();
+            }
+            Command::Redraw { id } => {
+                if let Some(client) = self.clients.get_mut(&id)
+                    && client.out.lagging()
+                {
+                    client.out.screen(self.terminal.restore().into());
+                }
             }
             Command::Snapshot(reply) => {
                 let _ = reply.send(Snapshot {

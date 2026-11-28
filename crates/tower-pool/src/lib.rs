@@ -1,16 +1,18 @@
 mod clipboard;
 mod input;
+mod outbox;
 mod preferences;
 mod session;
 mod terminal;
-use session::{Command, Handle, Out};
+use outbox::Out;
+use session::{Command, Handle};
 use std::{
     collections::BTreeMap,
     io,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tower_pal::{IpcStream, Paths, SingletonLock};
 use tower_pool_proto::{self as wire, Frame, Launch, Reply, Request};
 
@@ -313,7 +315,7 @@ async fn connection(
             let Some(handle) = find(&sessions, &name) else {
                 return reply(&mut stream, &Reply::error("not_found", "session not found")).await;
             };
-            let (tx, mut output) = mpsc::channel(32);
+            let (tx, mut output) = outbox::channel();
             let (answer, wait) = oneshot::channel();
             handle
                 .tx
@@ -403,15 +405,22 @@ async fn connection(
                     }
                 }
             };
+            // Writes here have no time limit: a client that stops reading
+            // stays attached, and is sent the screen when it reads again.
             let writer = async {
                 while let Some(item) = output.recv().await {
-                    let ended = matches!(item, Out::Control(Reply::Exited { .. }));
                     match item {
-                        Out::Control(r) => timed(wire::write(&mut write, &r)).await?,
-                        Out::Data(bytes) => data(&mut write, &bytes).await?,
-                    }
-                    if ended {
-                        break;
+                        Out::Data(bytes) => wire::data(&mut write, &bytes).await?,
+                        Out::Control(reply) => {
+                            wire::write(&mut write, &reply).await?;
+                            if matches!(reply, Reply::Exited { .. }) {
+                                break;
+                            }
+                        }
+                        // A session that has ended sends its last screen unasked.
+                        Out::Lagged => {
+                            let _ = handle.tx.send(Command::Redraw { id }).await;
+                        }
                     }
                 }
                 Ok::<_, io::Error>(())

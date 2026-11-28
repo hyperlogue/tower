@@ -400,8 +400,11 @@ fn a_stalled_reader_does_not_block_output_or_control_for_other_clients() {
         fast
     });
     let fast = reader.join().unwrap();
-    wait(|| p.list()[0].attach_count == 1);
+    // The stalled client is still attached. Its output was dropped rather
+    // than queued, so it now reads the current screen, not the 4 MiB.
+    assert_eq!(p.list()[0].attach_count, 2);
     assert_eq!(p.list()[0].state, "running");
+    until(&mut slow, b"FINISHED");
     let (header, buffer) = p.snapshot("output");
     assert!(matches!(
         header,
