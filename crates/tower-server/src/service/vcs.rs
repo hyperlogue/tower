@@ -93,10 +93,7 @@ impl Service {
         paths: &[PathBuf],
         operation: &str,
     ) -> std::result::Result<(), RpcError> {
-        let _lock = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _lock = self.lock()?;
         let actor = self.actor(&r.context, peer)?;
         let params: VcsPlanParams = params(&r.params)?;
         let op = self.vcs.operation(&params.plan_id)?;
@@ -194,10 +191,7 @@ impl Service {
         RpcError,
     > {
         let id = &p.plan_id;
-        let _lock = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _lock = self.lock()?;
         let actor = self.actor(&r.context, peer)?;
         self.vcs_write_policy(&actor, None)?;
         let op = self.vcs.operation(id)?;
@@ -300,10 +294,7 @@ impl Service {
         Ok(())
     }
     pub(crate) fn forget_checkout(&self, id: &str) -> std::result::Result<(), RpcError> {
-        let _lock = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _lock = self.lock()?;
         let c = self.vcs.checkout(id)?;
         if c.record.available {
             return Err(app(

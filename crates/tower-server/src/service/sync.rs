@@ -176,10 +176,7 @@ impl Service {
         key: &Secret,
         node: &str,
     ) -> std::result::Result<u64, RpcError> {
-        let _guard = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _guard = self.lock()?;
         if tower_pal::read_private(&self.paths.state.join("allgather.key"))
             .ok()
             .as_deref()

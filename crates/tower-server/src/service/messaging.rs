@@ -328,10 +328,7 @@ impl Service {
         }
         let digest = Sha256::digest(p.body.as_bytes()).to_vec();
         let (id, from, target, managed, endpoint, text, approval) = {
-            let _guard = self
-                .mutation
-                .lock()
-                .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+            let _guard = self.lock()?;
             let actor = if let Some(epoch) = remote {
                 self.remote_actor(epoch)?
             } else {
@@ -549,10 +546,7 @@ impl Service {
             Err(e) if e.data.code == "delivery_unknown" => Some(false),
             _ => None,
         };
-        let _guard = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _guard = self.lock()?;
         self.traffic
             .lock()
             .map_err(|_| app("internal_error", "Traffic state unavailable"))?

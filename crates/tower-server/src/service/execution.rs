@@ -140,10 +140,7 @@ impl Service {
         &self,
         p: &tower_sessions::execution::Authorization,
     ) -> std::result::Result<(), RpcError> {
-        let _guard = self
-            .mutation
-            .lock()
-            .map_err(|_| app("internal_error", "Mutation lock unavailable"))?;
+        let _guard = self.lock()?;
         if p.command_id.is_empty() {
             return Err(invalid("Command identity required"));
         }
