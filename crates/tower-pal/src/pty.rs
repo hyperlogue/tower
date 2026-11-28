@@ -84,14 +84,28 @@ impl PtyProcess {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+    /// Reads what the process has written, as much of it as is waiting and
+    /// fits: one read returns no more than the kernel hands over at a time.
     pub async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.io.readable().await?;
-            match guard.try_io(|fd| {
-                let mut file = fd.get_ref();
-                file.read(bytes)
-            }) {
+            let mut file = guard.get_inner();
+            match guard.try_io(|_| file.read(bytes)) {
                 Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => return Ok(0),
+                Ok(Ok(mut total)) if total > 0 => {
+                    while total < bytes.len() {
+                        match file.read(&mut bytes[total..]) {
+                            Ok(more @ 1..) => total += more,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            // The end, or an error, is met again by the next call.
+                            _ => break,
+                        }
+                    }
+                    return Ok(total);
+                }
                 Ok(result) => return result,
                 Err(_) => continue,
             }
