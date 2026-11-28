@@ -19,29 +19,45 @@ pub(crate) struct Preferences {
     profile: Profile,
 }
 impl Preferences {
-    pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
-        let profile: Profile = match tower_pal::read_private(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Profile::default(),
-            Err(e) => return Err(e),
+    /// Preferences only make new sessions more convenient, so a file that
+    /// cannot be read or saved never stops the pool or an attach.
+    pub(crate) fn open(path: PathBuf) -> Self {
+        let saved = match tower_pal::read_private(&path) {
+            Ok(bytes) => serde_json::from_slice::<Profile>(&bytes)
+                .map_err(io::Error::other)
+                .and_then(|profile| {
+                    let valid = valid_term(&profile.term)
+                        && profile.size.rows > 0
+                        && profile.size.cols > 0
+                        && profile.size.bounded().is_ok();
+                    valid
+                        .then_some(profile)
+                        .ok_or_else(|| io::Error::other("invalid saved terminal preferences"))
+                }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Profile::default()),
+            Err(e) => Err(e),
         };
-        if !valid_term(&profile.term) || profile.size.rows == 0 || profile.size.cols == 0 {
-            return Err(io::Error::other("invalid saved terminal preferences"));
-        }
-        profile.size.bounded()?;
-        Ok(Self { path, profile })
+        let profile = saved.unwrap_or_else(|error| {
+            eprintln!("tower-terminal-pool: terminal preferences were not read: {error}");
+            Profile::default()
+        });
+        Self { path, profile }
     }
     pub(crate) fn current(&self) -> Profile {
         self.profile.clone()
     }
-    pub(crate) fn remember(&mut self, term: String, size: Size) -> io::Result<()> {
+    pub(crate) fn remember(&mut self, term: String, size: Size) {
         let profile = Profile { term, size };
         // Most attaches come from the same terminal as the one before.
         if profile == self.profile {
-            return Ok(());
+            return;
         }
-        tower_pal::write_private(&self.path, &serde_json::to_vec(&profile)?)?;
+        let saved = serde_json::to_vec(&profile)
+            .map_err(io::Error::other)
+            .and_then(|bytes| tower_pal::write_private(&self.path, &bytes));
+        if let Err(error) = saved {
+            eprintln!("tower-terminal-pool: terminal preferences were not saved: {error}");
+        }
         self.profile = profile;
-        Ok(())
     }
 }

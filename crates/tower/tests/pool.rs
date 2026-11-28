@@ -21,23 +21,37 @@ impl Pool {
             .prefix("tp-")
             .tempdir_in("/tmp")
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
+        let child = Self::spawn(dir.path());
+        let p = Self { dir, child };
+        p.ready();
+        p
+    }
+    fn spawn(home: &std::path::Path) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
             .args(["run"])
-            .env("HOME", dir.path())
-            .env("XDG_STATE_HOME", dir.path())
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", home)
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("TOWER_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
-        let p = Self { dir, child };
+            .unwrap()
+    }
+    fn ready(&self) {
         wait(|| {
-            tower_pal::connect_blocking(&p.socket())
+            tower_pal::connect_blocking(&self.socket())
                 .is_ok_and(|mut stream| wire::hello_sync(&mut stream).is_ok())
         });
-        p
+    }
+    /// Stops the pool, lets `between` change its files, and starts it again.
+    fn restart(&mut self, between: impl FnOnce(&std::path::Path)) {
+        self.call(Request::Shutdown);
+        self.child.wait().unwrap();
+        between(self.dir.path());
+        self.child = Self::spawn(self.dir.path());
+        self.ready();
     }
     fn socket(&self) -> PathBuf {
         self.dir.path().join("tower/run/pool.sock")
@@ -644,27 +658,30 @@ fn deferred_launch_takes_the_first_attach_term_and_preferences_survive_pool_rest
     let bytes = until(&mut attached, b"READY");
     assert!(String::from_utf8_lossy(&bytes).contains("TERM=xterm-kitty 29 99"));
     drop(attached);
-    p.call(Request::Shutdown);
-    p.child.wait().unwrap();
-    p.child = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
-        .arg("run")
-        .env("HOME", p.dir.path())
-        .env("XDG_STATE_HOME", p.dir.path())
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env_remove("TOWER_SOCKET")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    wait(|| {
-        tower_pal::connect_blocking(&p.socket()).is_ok_and(|mut s| wire::hello_sync(&mut s).is_ok())
-    });
+    p.restart(|_| {});
     p.call(Request::Create {
         launch: terminal_launch(&p, "restored"),
     });
     wait(|| p.snapshot("restored").1.windows(5).any(|v| v == b"READY"));
     let text = String::from_utf8_lossy(&p.snapshot("restored").1).into_owned();
+    assert!(text.contains("TERM=xterm-kitty 29 99"), "{text}");
+}
+#[test]
+fn preferences_that_cannot_be_read_or_saved_stop_neither_the_pool_nor_an_attach() {
+    let mut p = Pool::new();
+    // A directory in the file's place can be neither read nor replaced.
+    p.restart(|home| std::fs::create_dir_all(home.join("tower/terminal.json/occupied")).unwrap());
+    let mut deferred = terminal_launch(&p, "deferred");
+    deferred.defer = true;
+    p.call(Request::Create { launch: deferred });
+    let mut attached = p.attach_term("deferred", Size { rows: 29, cols: 99 }, "xterm-kitty");
+    until(&mut attached, b"READY");
+    // The running pool still starts the next session for that terminal.
+    p.call(Request::Create {
+        launch: terminal_launch(&p, "next"),
+    });
+    wait(|| p.snapshot("next").1.windows(5).any(|v| v == b"READY"));
+    let text = String::from_utf8_lossy(&p.snapshot("next").1).into_owned();
     assert!(text.contains("TERM=xterm-kitty 29 99"), "{text}");
 }
 #[test]

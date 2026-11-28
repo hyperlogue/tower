@@ -27,7 +27,7 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     let shutdown = Arc::new(Notify::new());
     let preferences = Arc::new(Mutex::new(preferences::Preferences::open(
         paths.state.join("terminal.json"),
-    )?));
+    )));
     let mut clients = tokio::task::JoinSet::new();
     let signals = tower_pal::shutdown_signal();
     tokio::pin!(signals);
@@ -368,15 +368,7 @@ async fn connection(
                     }
                 }
             }
-            let remembered = preferences.lock().unwrap().remember(term, size);
-            if let Err(error) = remembered {
-                let _ = handle.tx.send(Command::Detach { id }).await;
-                return reply(
-                    &mut stream,
-                    &Reply::error("preferences_unavailable", error.to_string()),
-                )
-                .await;
-            }
+            preferences.lock().unwrap().remember(term, size);
             let (read, mut write) = stream.split();
             let mut read = read;
             let reader = async {
