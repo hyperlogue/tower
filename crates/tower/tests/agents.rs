@@ -21,10 +21,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-ag-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-ag-");
         std::fs::create_dir(root.path().join("bin")).unwrap();
         for bin in [
             "claude", "codex", "reasonix", "kimi", "grok", "opencode", "pi", "agy", "omp",

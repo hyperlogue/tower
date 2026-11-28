@@ -11,10 +11,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-vcs-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-vcs-");
         let config = root.path().join("config/tower");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "[scan]\nenabled=false\n").unwrap();

@@ -12,10 +12,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-acp-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-acp-");
         let config = root.path().join("config/tower");
         std::fs::create_dir_all(&config).unwrap();
         let agent = root.path().join("agent.mjs");

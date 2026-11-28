@@ -12,10 +12,7 @@ struct Pool {
 }
 impl Pool {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-clean-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-clean-");
         let child = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
             .arg("run")
             .env("HOME", root.path())
@@ -86,4 +83,50 @@ fn confirmed_shutdown_allows_fixture_removal() {
     cleanup::finish(&mut root, "state", None);
     drop(root);
     assert!(!saved.exists());
+}
+
+#[test]
+fn killed_test_process_leaves_no_fixture_behind() {
+    let mut test = Command::new(std::env::current_exe().unwrap())
+        .args(["leaking_test_body", "--exact", "--nocapture", "-q"])
+        .env("TOWER_TEST_LEAK", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let report = std::io::BufRead::lines(std::io::BufReader::new(test.stdout.take().unwrap()))
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("fixture ").map(str::to_owned))
+        .expect("fixture report");
+    let (pid, root) = report.split_once(' ').unwrap();
+    let pid: u32 = pid.parse().unwrap();
+    let start = tower_pal::process_identity(pid).unwrap().start_time;
+    test.kill().unwrap();
+    test.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tower_pal::process_identity(pid).is_ok_and(|p| p.start_time == start)
+        || std::path::Path::new(root).exists()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "a killed test leaked fixture process {pid} or {root}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn leaking_test_body() {
+    if std::env::var_os("TOWER_TEST_LEAK").is_none() {
+        return;
+    }
+    let root = cleanup::fixture_root("tw-leak-");
+    // Detached like a fixture daemon: neither a child to reap nor in our group.
+    let daemon = Command::new("/bin/sh")
+        .args(["-c", "sleep 300 >/dev/null 2>&1 & echo $!"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let pid = String::from_utf8(daemon.stdout).unwrap();
+    println!("fixture {} {}", pid.trim(), root.path().display());
+    std::thread::sleep(Duration::from_secs(300));
 }

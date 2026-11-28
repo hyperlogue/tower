@@ -21,10 +21,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-cli-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-cli-");
         let path = root.path();
         tower_pal::private_dir(path).unwrap();
         let env = [

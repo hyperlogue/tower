@@ -1,3 +1,8 @@
+// Shares tower's fixture watchdog; `finish` is unused here.
+#[allow(dead_code)]
+#[path = "../../tower/tests/support/cleanup.rs"]
+mod cleanup;
+
 use std::{
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -40,10 +45,7 @@ fn embedder() -> PathBuf {
 fn fixture_root() -> tempfile::TempDir {
     // Canonical macOS TMPDIR paths exceed sockaddr_un once the control
     // socket's state/run/agents suffix is appended.
-    tempfile::Builder::new()
-        .prefix("tw-embed-")
-        .tempdir_in("/tmp")
-        .unwrap()
+    cleanup::fixture_root("tw-embed-")
 }
 
 #[tokio::test]
@@ -136,6 +138,7 @@ fn embedded_launcher_cleanup_reports_forced_shutdown_and_reaps() {
     let root = fixture_root();
     let child = Command::new("/bin/sh")
         .args(["-c", "exec sleep 60"])
+        .current_dir(root.path())
         .process_group(0)
         .spawn()
         .unwrap();

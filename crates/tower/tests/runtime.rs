@@ -300,10 +300,7 @@ impl Fixture {
     fn new() -> Self {
         let fixture = Self {
             // Keep the socket below the macOS Unix path limit.
-            dir: tempfile::Builder::new()
-                .prefix("tw-")
-                .tempdir_in("/tmp")
-                .unwrap(),
+            dir: cleanup::fixture_root("tw-"),
             child: None,
             binary: env!("CARGO_BIN_EXE_tower-cli").into(),
         };
@@ -1363,10 +1360,7 @@ fn missing_server_companion_does_not_fall_back_to_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_retries_only_the_handshake_not_an_uncertain_mutation() {
-    let root = tempfile::Builder::new()
-        .prefix("tw-hello-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let root = cleanup::fixture_root("tw-hello-");
     let paths = tower_pal::Paths {
         state: root.path().into(),
         run: root.path().join("run"),

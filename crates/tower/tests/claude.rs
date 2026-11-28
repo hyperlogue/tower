@@ -144,10 +144,7 @@ async fn exercise_claude(native_delivery: bool) {
             });
         }
     });
-    let root = tempfile::Builder::new()
-        .prefix("tw-claude-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let root = cleanup::fixture_root("tw-claude-");
     let path = root.path();
     let env = [
         ("HOME".into(), path.to_string_lossy().into_owned()),

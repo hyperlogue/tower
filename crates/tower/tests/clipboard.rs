@@ -18,10 +18,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tw-clip-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = cleanup::fixture_root("tw-clip-");
         let path = root.path();
         let config = path.join("c/tower");
         std::fs::create_dir_all(&config).unwrap();

@@ -17,10 +17,7 @@ struct Pool {
 }
 impl Pool {
     fn new() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("tp-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = cleanup::fixture_root("tp-");
         let child = Self::spawn(dir.path());
         let p = Self { dir, child };
         p.ready();
