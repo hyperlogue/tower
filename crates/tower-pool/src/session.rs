@@ -118,6 +118,15 @@ pub(crate) fn reserve(
     defaults: crate::preferences::Profile,
     changes: Changes,
 ) -> Handle {
+    let (actor, handle) = actor(launch, defaults, changes);
+    tokio::spawn(actor.run());
+    handle
+}
+fn actor(
+    launch: Launch,
+    defaults: crate::preferences::Profile,
+    changes: Changes,
+) -> (Actor, Handle) {
     let size = launch.size.unwrap_or(defaults.size);
     let info = Session {
         name: launch.name.clone(),
@@ -156,12 +165,12 @@ pub(crate) fn reserve(
         last_input: None,
         consumed_idle: None,
     };
-    tokio::spawn(actor.run());
-    Handle {
+    let handle = Handle {
         tx,
         info: receiver,
         launch,
-    }
+    };
+    (actor, handle)
 }
 impl Actor {
     fn remove_client(&mut self, id: u64) {
@@ -448,19 +457,7 @@ impl Actor {
                 None => exit = None,
                 _ => {}
             }
-            if self.offset == 0
-                && let Some(proof) = self.input.front().and_then(|u| match &u.origin {
-                    InputOrigin::Message(m) => Some(&m.proof),
-                    _ => None,
-                })
-                && let Err(error) = self.input_gate(proof)
-            {
-                if let Some(unit) = self.input.pop_front() {
-                    self.input_bytes -= unit.bytes.len();
-                    if let InputOrigin::Message(message) = unit.origin {
-                        let _ = message.reply.send(Err(error.into()));
-                    }
-                }
+            if self.refuse_message() {
                 continue;
             }
             // A paste whose client left before it was written is dropped.
@@ -563,6 +560,31 @@ impl Actor {
                 }
             }
         }
+    }
+    /// Drops a submission at the front of the queue that the session no
+    /// longer admits, before any of it is written. The idle period it relied
+    /// on is then unused, and another submission may rely on it.
+    fn refuse_message(&mut self) -> bool {
+        if self.offset > 0 {
+            return false;
+        }
+        let Some(InputOrigin::Message(message)) = self.input.front().map(|unit| &unit.origin)
+        else {
+            return false;
+        };
+        let Err(error) = self.input_gate(&message.proof) else {
+            return false;
+        };
+        if self.consumed_idle == Some(message.proof.idle_since) {
+            self.consumed_idle = None;
+        }
+        if let Some(unit) = self.input.pop_front() {
+            self.input_bytes -= unit.bytes.len();
+            if let InputOrigin::Message(message) = unit.origin {
+                let _ = message.reply.send(Err(error.into()));
+            }
+        }
+        true
     }
     /// Handles the deadlines that have passed: input sequences left
     /// incomplete are written as they are, and a kill that was not obeyed is
@@ -822,5 +844,60 @@ impl Actor {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_submission_dropped_before_it_is_written_leaves_its_idle_period_unused() {
+        let launch = Launch {
+            term: None,
+            defer: true,
+            name: "session".into(),
+            argv: vec!["true".into()],
+            cwd: "/".into(),
+            env: BTreeMap::new(),
+            size: None,
+            clipboard: None,
+            scrollback: None,
+        };
+        let changes = Arc::new(watch::channel(0).0);
+        let (mut actor, _handle) = actor(launch, Default::default(), changes);
+        actor.info.state = "running".into();
+        actor.info.pid = Some(1);
+        actor.info.pid_start_time = Some(1);
+        actor.terminal.process(b"\x1b[?2004h");
+        let now = tower_pal::monotonic_ms();
+        let submit = |text: &str| {
+            let (reply, outcome) = oneshot::channel();
+            let proof = tower_pool_proto::InputProof {
+                pid: 1,
+                pid_start_time: 1,
+                idle_since: now - 1,
+                checked_at: now,
+            };
+            let text = text.into();
+            (Command::Inject { proof, text, reply }, outcome)
+        };
+        let (first, outcome) = submit("one");
+        assert!(actor.command(first).await);
+        assert_eq!(actor.input.len(), 1);
+        // The program stops taking pastes before the text is written.
+        actor.terminal.process(b"\x1b[?2004l");
+        assert!(actor.refuse_message());
+        assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
+        assert!(actor.input.is_empty() && actor.input_bytes == 0);
+        // The same idle period admits another submission, and only one.
+        actor.terminal.process(b"\x1b[?2004h");
+        let (second, _queued) = submit("two");
+        assert!(actor.command(second).await);
+        assert_eq!(actor.input.len(), 1);
+        assert!(!actor.refuse_message());
+        let (third, outcome) = submit("three");
+        assert!(actor.command(third).await);
+        assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
     }
 }
