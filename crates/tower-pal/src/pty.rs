@@ -138,18 +138,21 @@ impl PtyProcess {
         Ok(())
     }
     pub fn signal(&self, force: bool) -> io::Result<()> {
+        self.kill(if force {
+            Signal::SIGKILL
+        } else {
+            Signal::SIGTERM
+        })
+    }
+    /// Tells the process group that its terminal is going away.
+    pub fn hangup(&self) -> io::Result<()> {
+        self.kill(Signal::SIGHUP)
+    }
+    fn kill(&self, signal: Signal) -> io::Result<()> {
         if self.reaped {
             return Ok(());
         }
-        killpg(
-            Pid::from_raw(self.child.id() as i32),
-            if force {
-                Signal::SIGKILL
-            } else {
-                Signal::SIGTERM
-            },
-        )
-        .or_else(|e| {
+        killpg(Pid::from_raw(self.child.id() as i32), signal).or_else(|e| {
             if e == nix::errno::Errno::ESRCH {
                 Ok(())
             } else {

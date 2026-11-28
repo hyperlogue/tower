@@ -56,6 +56,9 @@ pub(crate) enum Command {
     },
     Snapshot(oneshot::Sender<Snapshot>),
     Kill(oneshot::Sender<()>),
+    /// The pool is going away: the session is not asked to end, so it may
+    /// be started again, but it is given the same time to leave.
+    Hangup(oneshot::Sender<()>),
     Stop(oneshot::Sender<()>),
 }
 #[derive(Clone)]
@@ -649,6 +652,26 @@ impl Actor {
             }
         }
     }
+    /// Signals the session's processes to leave, by force a second later,
+    /// and answers once they have.
+    fn end(&mut self, hangup: bool, reply: oneshot::Sender<()>) {
+        // Input backpressure must not prevent reading the final output
+        // and EOF after termination. No queued input can be useful now.
+        self.clear_input();
+        if let Some(p) = &self.pty {
+            let _ = if hangup { p.hangup() } else { p.signal(false) };
+            self.killing
+                .get_or_insert(Instant::now() + Duration::from_secs(1));
+            self.kill_replies.push(reply);
+        } else {
+            // Never started: there is no process to end. A session
+            // that has exited keeps the code it exited with.
+            if self.info.state != "exited" {
+                self.exited(0);
+            }
+            let _ = reply.send(());
+        }
+    }
     fn input_gate(&self, proof: &tower_pool_proto::InputProof) -> Result<(), &'static str> {
         if self.info.pid != Some(proof.pid)
             || self.info.pid_start_time != Some(proof.pid_start_time)
@@ -837,24 +860,8 @@ impl Actor {
                     buffer: self.terminal.snapshot(),
                 });
             }
-            Command::Kill(reply) => {
-                // Input backpressure must not prevent reading the final output
-                // and EOF after termination. No queued input can be useful now.
-                self.clear_input();
-                if let Some(p) = &self.pty {
-                    let _ = p.signal(false);
-                    self.killing
-                        .get_or_insert(Instant::now() + Duration::from_secs(1));
-                    self.kill_replies.push(reply);
-                } else {
-                    // Never started: there is no process to end. A session
-                    // that has exited keeps the code it exited with.
-                    if self.info.state != "exited" {
-                        self.exited(0);
-                    }
-                    let _ = reply.send(());
-                }
-            }
+            Command::Kill(reply) => self.end(false, reply),
+            Command::Hangup(reply) => self.end(true, reply),
             Command::Stop(reply) => {
                 if self.info.state != "exited" {
                     self.exited(137);

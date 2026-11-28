@@ -469,15 +469,15 @@ fn a_child_that_does_not_read_input_cannot_block_kill_or_other_clients() {
 }
 
 #[test]
-fn shutdown_asks_sessions_to_end_before_it_kills_them() {
+fn shutdown_hangs_up_on_sessions_before_it_kills_them() {
     let mut p = Pool::new();
     let marker = p.dir.path().join("ended");
     let graceful = format!(
-        "trap 'echo saved > {}; exit 7' TERM; printf READY; while :; do sleep 0.05; done",
+        "trap 'echo saved > {}; exit 7' HUP; printf READY; while :; do sleep 0.05; done",
         marker.display()
     );
     p.launch("graceful", &graceful, true);
-    let stubborn = "trap '' TERM; printf READY; while :; do sleep 0.05; done";
+    let stubborn = "trap '' HUP; printf READY; while :; do sleep 0.05; done";
     p.launch("stubborn", stubborn, true);
     let mut attached = p.attach("graceful", Size::default());
     until(&mut attached, b"READY");
@@ -495,7 +495,7 @@ fn shutdown_asks_sessions_to_end_before_it_kills_them() {
     assert_eq!(code, 7);
     p.child.wait().unwrap();
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "saved\n");
-    // One that ignores the request is killed after a second.
+    // One that ignores the hangup is killed after a second.
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 

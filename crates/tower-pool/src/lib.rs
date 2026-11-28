@@ -52,14 +52,16 @@ pub async fn run(paths: Paths) -> io::Result<()> {
         }
     };
     drop(listener);
-    // Every session is asked to end, all at once, and one that does not is
-    // killed a second later. Attached clients stay connected meanwhile, so
-    // they receive the last output and the exit.
+    // Every session is told that its terminal is going away, all at once,
+    // and what is left of it is killed a second later. A hangup, unlike a
+    // request to end, leaves no record that the session finished, so it can
+    // be started again. Attached clients stay connected meanwhile and
+    // receive the last output and the exit.
     let handles: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
     let mut ending = Vec::new();
     for h in &handles {
         let (tx, rx) = oneshot::channel();
-        if h.tx.send(Command::Kill(tx)).await.is_ok() {
+        if h.tx.send(Command::Hangup(tx)).await.is_ok() {
             ending.push(rx);
         }
     }
