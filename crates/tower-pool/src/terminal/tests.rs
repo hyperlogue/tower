@@ -768,3 +768,26 @@ fn colour_queries_are_answered_with_the_colours_a_client_reported() {
         "\x1b]10;rgb:dddd/dddd/dddd\x1b\\\x1b]11;rgb:ffff/00ff/0000\x1b\\"
     );
 }
+#[test]
+fn a_terminal_with_more_rows_shows_the_restored_session_at_its_top() {
+    for history in [0, 2, 10] {
+        let mut t = terminal();
+        for n in 0..history {
+            t.process(format!("old{n}\r\n").as_bytes());
+        }
+        t.process(b"one\r\ntwo\r\nthree\r\n$ ");
+        let mut client = Terminal::new(Size { rows: 8, cols: 20 }, Scrollback::default());
+        client.process(&t.restore_for(8));
+        let shown = text(&client);
+        for (session, client) in text(&t).lines().zip(shown.lines()) {
+            assert_eq!(session, &client[..12], "{history}");
+        }
+        assert!(shown.lines().skip(4).all(|line| line.trim().is_empty()));
+        // The history is above the screen, and the cursor where it is.
+        assert_eq!(client.screens[0].history(), history);
+        assert_eq!(
+            (client.screens[0].row, client.screens[0].col),
+            (t.screens[0].row, t.screens[0].col)
+        );
+    }
+}

@@ -291,6 +291,12 @@ impl Actor {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
     fn resize(&mut self) {
+        self.resized_by(None);
+    }
+    /// Fits the session to its clients. A change of size rearranges the
+    /// screen, so the clients are sent it again, except `cause`: its own
+    /// terminal made the change, or it is about to be sent the screen.
+    fn resized_by(&mut self, cause: Option<u64>) {
         let size = if self.clients.is_empty() {
             self.info.size
         } else {
@@ -318,6 +324,13 @@ impl Actor {
         if resized {
             self.info.size = size;
             self.terminal.resize(size);
+            for (_, client) in self
+                .clients
+                .iter_mut()
+                .filter(|(id, _)| Some(**id) != cause)
+            {
+                client.out.resync();
+            }
         }
         // Watchers list every session again on each change.
         if resized || attached != self.info.attach_count {
@@ -382,11 +395,10 @@ impl Actor {
         self.info.attach_count = 0;
         self.publish();
         // A client that fell behind still ends on the final screen.
-        let mut screen = None::<Arc<[u8]>>;
         for c in self.clients.values_mut() {
             if c.out.lagging() {
-                let screen = screen.get_or_insert_with(|| self.terminal.restore().into());
-                c.out.screen(Arc::clone(screen));
+                let screen = self.terminal.restore_for(c.size.rows);
+                c.out.screen(screen.into());
             }
             c.out.control(Reply::Exited {
                 name: self.info.name.clone(),
@@ -733,12 +745,12 @@ impl Actor {
                 let id = self.next;
                 let input = Input::default();
                 self.clients.insert(id, Client { size, input, out });
-                self.resize();
+                self.resized_by(Some(id));
                 let attached = Reply::Attached {
                     client_id: id,
                     size: self.info.size,
                 };
-                let screen = self.terminal.restore().into();
+                let screen = self.terminal.restore_for(size.rows).into();
                 let sent = self
                     .clients
                     .get_mut(&id)
@@ -794,7 +806,14 @@ impl Actor {
             Command::Resize { id, size } => {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.size = size;
-                    self.resize();
+                    self.resized_by(Some(id));
+                }
+                // A terminal larger than the session shows the session in
+                // one corner, and rearranged that on its own.
+                if size != self.info.size
+                    && let Some(client) = self.clients.get_mut(&id)
+                {
+                    client.out.resync();
                 }
             }
             Command::Colors(colors) => self.terminal.set_colors(colors),
@@ -806,7 +825,8 @@ impl Actor {
                 if let Some(client) = self.clients.get_mut(&id)
                     && client.out.lagging()
                 {
-                    client.out.screen(self.terminal.restore().into());
+                    let screen = self.terminal.restore_for(client.size.rows);
+                    client.out.screen(screen.into());
                 }
             }
             Command::Snapshot(reply) => {

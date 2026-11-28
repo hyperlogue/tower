@@ -716,6 +716,46 @@ fn preferences_that_cannot_be_read_or_saved_stop_neither_the_pool_nor_an_attach(
     assert!(text.contains("TERM=xterm-kitty 29 99"), "{text}");
 }
 #[test]
+fn clients_of_other_sizes_are_sent_the_screen_again_when_the_session_changes_size() {
+    let p = Pool::new();
+    p.launch("shared", "stty raw -echo; printf READY; exec cat", true);
+    let mut small = p.attach("shared", Size::default());
+    until(&mut small, b"READY");
+    let mut large = p.attach(
+        "shared",
+        Size {
+            rows: 30,
+            cols: 100,
+        },
+    );
+    until(&mut large, b"READY");
+    assert_eq!(p.list()[0].size, Size::default());
+    // The smaller terminal shrinks, and the session with it. That terminal
+    // rearranged its own screen; the other one is sent the screen again.
+    let size = Size { rows: 20, cols: 70 };
+    wire::write_sync(&mut small, &Request::Resize { size }).unwrap();
+    send(&mut small, b"FIRST");
+    let cleared = b"\x1b[2J\x1b[3J";
+    assert!(until(&mut large, b"FIRST").windows(8).any(|v| v == cleared));
+    assert!(!until(&mut small, b"FIRST").windows(8).any(|v| v == cleared));
+    assert_eq!(p.list()[0].size, size);
+    // A terminal larger than the session that changes size leaves the
+    // session as it is, and is itself sent the screen again.
+    let size = Size { rows: 40, cols: 90 };
+    wire::write_sync(&mut large, &Request::Resize { size }).unwrap();
+    send(&mut large, b"SECOND");
+    assert!(
+        until(&mut large, b"SECOND")
+            .windows(8)
+            .any(|v| v == cleared)
+    );
+    assert!(
+        !until(&mut small, b"SECOND")
+            .windows(8)
+            .any(|v| v == cleared)
+    );
+}
+#[test]
 fn programs_are_told_the_colours_an_attached_terminal_reported() {
     let mut p = Pool::new();
     // Asks for the background and prints the answer without its controls.

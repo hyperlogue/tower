@@ -3,7 +3,8 @@
 //! A session never waits for a client and never drops one for being slow.
 //! Once [`LIMIT`] bytes of output are unsent the client lags: further output
 //! is not queued, what is queued is skipped, and the client is sent the whole
-//! screen again once it has caught up.
+//! screen again once it has caught up. A client whose terminal no longer
+//! shows what the session holds is brought back the same way.
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -76,11 +77,18 @@ impl Sender {
             return !self.tx.is_closed();
         }
         if self.full() {
-            self.lagging = true;
-            self.shared.lags.fetch_add(1, Relaxed);
-            return self.send(Out::Lagged, 0);
+            return self.resync();
         }
         self.send(Out::Data(Arc::clone(bytes)), bytes.len())
+    }
+    /// Starts a lag: the client needs the screen, not the output queued.
+    pub(crate) fn resync(&mut self) -> bool {
+        if self.lagging {
+            return !self.tx.is_closed();
+        }
+        self.lagging = true;
+        self.shared.lags.fetch_add(1, Relaxed);
+        self.send(Out::Lagged, 0)
     }
     /// Queues the whole screen, which ends a lag.
     pub(crate) fn screen(&mut self, bytes: Arc<[u8]>) -> bool {
@@ -167,6 +175,12 @@ mod tests {
             assert!(matches!(rx.recv().await, Some(Out::Control(Reply::Ok))));
         }
         assert!(!tx.lagging());
+        // A client can be made to take the screen whatever is queued.
+        assert!(tx.output(&chunk));
+        assert!(tx.resync() && tx.resync());
+        assert!(matches!(rx.recv().await, Some(Out::Lagged)));
+        assert!(tx.screen(b"screen".as_slice().into()));
+        assert_eq!(data(rx.recv().await), b"screen");
         drop(rx);
         assert!(!tx.output(&chunk));
         assert!(tx.is_closed());

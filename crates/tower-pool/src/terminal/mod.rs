@@ -751,7 +751,13 @@ impl Terminal {
         out.push_str("\x1b[0m");
         out.into_bytes()
     }
+    #[cfg(test)]
     pub(crate) fn restore(&self) -> Vec<u8> {
+        self.restore_for(self.size().rows)
+    }
+    /// What brings a terminal of `rows` rows, which is the session's number
+    /// or more, to the state of this one.
+    pub(crate) fn restore_for(&self, rows: u16) -> Vec<u8> {
         let mut out = String::from(
             "\x18\x1b(B\x1b)B\x0f\x1b[?2026l\x1b[?1049h\x1b[<65535u\x1b[=0u\x1b[?1049l\x1b[<65535u\x1b[=0u\x1b[?6l\x1b[?7l\x1b[4l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J",
         );
@@ -765,6 +771,11 @@ impl Terminal {
             if row + 1 < self.screens[0].rows {
                 out.push_str("\x1b[0m\r\n");
             }
+        }
+        // The lines so far end at the terminal's last row. The session's
+        // screen belongs at its top, with the history above it.
+        for _ in self.screens[0].rows..rows as usize {
+            out.push_str("\r\n");
         }
         self.restore_cursor(0, &mut out);
         self.keys[0].restore(&mut out);
