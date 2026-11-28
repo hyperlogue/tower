@@ -9,6 +9,14 @@ pub(super) struct Facts {
     pub tokens: Patch<u64>,
     pub model: Patch<String>,
     pub cwd: Patch<String>,
+    pub custom_title: Option<String>,
+    pub ai_title: Option<String>,
+}
+impl Facts {
+    /// A `/rename` title outranks the one Claude generates.
+    pub(super) fn title(&self) -> Option<&String> {
+        self.custom_title.as_ref().or(self.ai_title.as_ref())
+    }
 }
 pub(super) struct Reader {
     pub path: PathBuf,
@@ -73,6 +81,25 @@ impl Reader {
         if row["isCompactSummary"] == true {
             self.facts.tokens = Patch::Clear;
             return;
+        }
+        let title = |key: &str| {
+            row[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect())
+        };
+        match row["type"].as_str() {
+            Some("custom-title") => {
+                self.facts.custom_title = title("customTitle");
+                return;
+            }
+            Some("ai-title") => {
+                if let Some(t) = title("aiTitle") {
+                    self.facts.ai_title = Some(t);
+                }
+                return;
+            }
+            _ => {}
         }
         if row["type"] != "assistant" || row["isApiErrorMessage"] == true {
             return;
@@ -151,5 +178,31 @@ mod tests {
         assert_eq!(r.read(cut, cut).unwrap().tokens, Patch::Clear);
         std::fs::write(&path, format!("{row}\n")).unwrap();
         assert_eq!(r.read(0, 0).unwrap().tokens, Patch::Set(30));
+    }
+    #[test]
+    fn custom_title_outranks_ai_title_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "{\"type\":\"ai-title\",\"aiTitle\":\"First\"}\n").unwrap();
+        let mut r = Reader::new(path.clone());
+        assert_eq!(
+            r.read(0, 0).unwrap().title().map(String::as_str),
+            Some("First")
+        );
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{{\"type\":\"custom-title\",\"customTitle\":\"Mine\"}}").unwrap();
+        writeln!(f, "{{\"type\":\"ai-title\",\"aiTitle\":\"Second\"}}").unwrap();
+        assert_eq!(
+            r.read(0, 0).unwrap().title().map(String::as_str),
+            Some("Mine")
+        );
+        writeln!(f, "{{\"type\":\"custom-title\",\"customTitle\":\"\"}}").unwrap();
+        assert_eq!(
+            r.read(0, 0).unwrap().title().map(String::as_str),
+            Some("Second")
+        );
     }
 }

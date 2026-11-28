@@ -156,7 +156,16 @@ impl HookSession for Session {
         }) else {
             return activity;
         };
-        let before = (state.detail.clone(), state.cwd.clone());
+        let before = (
+            state.detail.clone(),
+            state.cwd.clone(),
+            state.display_name.clone(),
+        );
+        if !self.activity.named()
+            && let Some(title) = update.facts.title()
+        {
+            state.display_name = Some(title.clone());
+        }
         match update.facts.tokens {
             Patch::Set(v) => state.detail.context_tokens = Some(v),
             Patch::Clear => state.detail.context_tokens = None,
@@ -168,7 +177,13 @@ impl HookSession for Session {
         if let Patch::Set(v) = update.facts.cwd {
             state.cwd = v;
         }
-        if before != (state.detail.clone(), state.cwd.clone()) {
+        if before
+            != (
+                state.detail.clone(),
+                state.cwd.clone(),
+                state.display_name.clone(),
+            )
+        {
             state.seq = state.seq.saturating_add(1);
             state.updated_at = now;
             true

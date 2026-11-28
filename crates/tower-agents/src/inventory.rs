@@ -483,7 +483,14 @@ fn scan(h: Harness, env: &Environment, budget: Instant) -> InventoryResult {
                             .iter()
                             .rev()
                             .find(|r| r["type"] == "custom-title")
-                            .and_then(|r| string(r, "/customTitle"));
+                            .and_then(|r| string(r, "/customTitle"))
+                            .or_else(|| {
+                                tail.iter()
+                                    .rev()
+                                    .chain(records.iter().rev())
+                                    .find(|r| r["type"] == "ai-title")
+                                    .and_then(|r| string(r, "/aiTitle"))
+                            });
                         cwd.and_then(|cwd| {
                             candidate(h, name.trim_end_matches(".jsonl"), cwd, custom, mtime, None)
                         })
@@ -644,7 +651,7 @@ mod tests {
         write(
             r,
             ".claude/projects/p/claude-id.jsonl",
-            "{\"type\":\"user\",\"cwd\":\"/work/a\",\"message\":\"SECRET-PROMPT\"}\n{\"type\":\"custom-title\",\"customTitle\":\"Renamed\"}\n",
+            "{\"type\":\"user\",\"cwd\":\"/work/a\",\"message\":\"SECRET-PROMPT\"}\n{\"type\":\"custom-title\",\"customTitle\":\"Renamed\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Generated\"}\n",
         );
         write(
             r,
@@ -748,7 +755,11 @@ mod tests {
                 .as_deref(),
             Some("Renamed")
         );
-        write(r, ".claude/projects/p/new-id.jsonl", "{\"cwd\":\"/new\"}\n");
+        write(
+            r,
+            ".claude/projects/p/new-id.jsonl",
+            "{\"cwd\":\"/new\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Old\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Generated\"}\n",
+        );
         assert_eq!(
             inventory
                 .list(&env, Some(Harness::ClaudeCode), false)
@@ -762,6 +773,17 @@ mod tests {
                 .candidates
                 .len(),
             2
+        );
+        assert_eq!(
+            inventory
+                .list(&env, Some(Harness::ClaudeCode), true)
+                .candidates
+                .iter()
+                .find(|c| c.native.id == "new-id")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Generated")
         );
     }
     #[test]

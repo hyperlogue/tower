@@ -24,6 +24,7 @@ pub(crate) struct Activity {
     started: SystemTime,
     version: Option<(SystemTime, u64)>,
     cached: Option<ClaudeState>,
+    named: bool,
 }
 impl Activity {
     pub(crate) fn new(env: &tower_pal::Environment) -> Self {
@@ -38,6 +39,7 @@ impl Activity {
             started: SystemTime::now(),
             version: None,
             cached: None,
+            named: false,
         }
     }
     pub(crate) fn refresh(&mut self, state: &mut RuntimeState, now: u64) -> bool {
@@ -105,9 +107,11 @@ impl Activity {
                 resume_ref: None,
             });
         }
+        self.named = false;
         if file.name_source.as_deref() != Some("derived")
             && let Some(name) = file.name.as_ref().filter(|s| !s.trim().is_empty())
         {
+            self.named = true;
             state.display_name = Some(name.chars().filter(|c| !c.is_control()).take(200).collect());
         }
         // A coarse native activity flag cannot resolve a specific user question or permission gate.
@@ -155,6 +159,10 @@ impl Activity {
             state.updated_at = now;
         }
         changed
+    }
+    /// Whether Claude's session file last supplied a name it did not derive.
+    pub(crate) fn named(&self) -> bool {
+        self.named
     }
     /// Resolves when Claude rewrites the session file of the PID last refreshed.
     pub(crate) async fn changed(&mut self) {
