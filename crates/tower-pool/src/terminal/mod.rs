@@ -16,8 +16,8 @@ const CURSOR: u16 = 1 << 3;
 fn mode_bit(n: u16) -> Option<u16> {
     MODES.iter().position(|m| *m == n).map(|i| 1 << i)
 }
-/// Semicolon-separated decimal parameters; an empty one is zero.
-fn params(raw: &[u8]) -> Option<([u16; 32], usize)> {
+/// Decimal numbers with `separator` between them; an empty one is zero.
+fn numbers(raw: &[u8], separator: u8) -> Option<([u16; 32], usize)> {
     let mut values = [0u16; 32];
     let mut count = 0;
     for &b in raw {
@@ -27,7 +27,7 @@ fn params(raw: &[u8]) -> Option<([u16; 32], usize)> {
                     .checked_mul(10)?
                     .checked_add(u16::from(b - b'0'))?;
             }
-            b';' if count + 1 < values.len() => count += 1,
+            b if b == separator && count + 1 < values.len() => count += 1,
             _ => return None,
         }
     }
@@ -333,7 +333,11 @@ impl Terminal {
             let mark = if private { "?" } else { "" };
             return Some(format!("\x1b[{mark}{n};{state}$y").into_bytes());
         }
-        let Some((params, count)) = params(raw) else {
+        if action == b'm' && prefix.is_none() {
+            self.sgr(raw);
+            return None;
+        }
+        let Some((params, count)) = numbers(raw, b';') else {
             self.limited = true;
             return None;
         };
@@ -387,8 +391,6 @@ impl Terminal {
         if action == b'm' {
             if prefix == Some(b'>') && p[0] == 4 {
                 self.modify = p.get(1).copied().unwrap_or(0).min(2);
-            } else if prefix.is_none() {
-                self.sgr(p);
             }
             return None;
         }
@@ -551,16 +553,24 @@ impl Terminal {
         self.screens[self.active].wrap = false;
         None
     }
-    fn sgr(&mut self, p: &[u16]) {
-        let mut i = 0;
-        while i < p.len() {
-            let n = p[i];
+    /// Applies graphic renditions. Colons separate the sub-parameters of one
+    /// attribute; a colour is also given as parameters of its own.
+    fn sgr(&mut self, raw: &[u8]) {
+        let mut attributes = raw.split(|b| *b == b';');
+        while let Some(attribute) = attributes.next() {
+            let Some((sub, count)) = numbers(attribute, b':') else {
+                self.limited = true;
+                continue;
+            };
+            let n = sub[0];
             match n {
                 0 => self.style = Style::default(),
                 1 => self.style.bits |= 1,
                 2 => self.style.bits |= 2,
                 3 => self.style.bits |= 4,
-                4 => self.style.bits |= 8,
+                // Every kind of underline is kept as a plain one.
+                4 if count > 1 && sub[1] == 0 => self.style.bits &= !8,
+                4 | 21 => self.style.bits |= 8,
                 5 => self.style.bits |= 16,
                 7 => self.style.bits |= 32,
                 8 => self.style.bits |= 64,
@@ -578,33 +588,46 @@ impl Terminal {
                 100..=107 => self.style.bg = Color::Index((n - 100 + 8) as u8),
                 39 => self.style.fg = Color::Default,
                 49 => self.style.bg = Color::Default,
-                38 | 48 => {
-                    let color =
-                        if p.get(i + 1) == Some(&5) && p.get(i + 2).is_some_and(|v| *v < 256) {
-                            i += 2;
-                            Some(Color::Index(p[i] as u8))
-                        } else if p.get(i + 1) == Some(&2)
-                            && p.get(i + 4).is_some()
-                            && p[i + 2..i + 5].iter().all(|v| *v < 256)
-                        {
-                            i += 4;
-                            Some(Color::Rgb(p[i - 2] as u8, p[i - 1] as u8, p[i] as u8))
-                        } else {
-                            None
-                        };
-                    if let Some(color) = color {
-                        if n == 38 {
-                            self.style.fg = color;
-                        } else {
-                            self.style.bg = color;
-                        }
+                38 | 48 | 58 => {
+                    let mut own = [0; 4];
+                    let spec = if count > 1 {
+                        &sub[1..count]
                     } else {
-                        self.limited = true;
+                        let mut next = || {
+                            let (value, count) = numbers(attributes.next()?, b':')?;
+                            (count == 1).then_some(value[0])
+                        };
+                        own[0] = next().unwrap_or(0);
+                        let len = match own[0] {
+                            5 => 2,
+                            2 => 4,
+                            _ => 1,
+                        };
+                        for value in &mut own[1..len] {
+                            *value = next().unwrap_or(u16::MAX);
+                        }
+                        &own[..len]
+                    };
+                    // With colons a colour space may precede the components.
+                    let color = match *spec {
+                        [5, n] if n < 256 => Some(Color::Index(n as u8)),
+                        [2, r, g, b] | [2, _, r, g, b, ..] if r < 256 && g < 256 && b < 256 => {
+                            Some(Color::Rgb(r as u8, g as u8, b as u8))
+                        }
+                        _ => None,
+                    };
+                    match (n, color) {
+                        (38, Some(color)) => self.style.fg = color,
+                        (48, Some(color)) => self.style.bg = color,
+                        // The colour of an underline is not kept.
+                        (58, Some(_)) => {}
+                        _ => self.limited = true,
                     }
                 }
+                // Nor is its default colour, or an overline.
+                53 | 55 | 59 => {}
                 _ => self.limited = true,
             }
-            i += 1;
         }
     }
     fn string(&mut self, b: &[u8]) -> Option<Vec<u8>> {

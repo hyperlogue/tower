@@ -588,3 +588,52 @@ fn base64_of(text: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(text)
 }
+#[test]
+fn renditions_with_sub_parameters_are_applied() {
+    let style = |input: &str| {
+        let mut t = terminal();
+        t.process(input.as_bytes());
+        assert!(!t.limited, "{input:?}");
+        t.style
+    };
+    let rgb = |fg, bg, bits| Style { fg, bg, bits };
+    let red = Color::Rgb(255, 0, 0);
+    for colour in [
+        "38;2;255;0;0",
+        "38:2:255:0:0",
+        "38:2::255:0:0",
+        "38:2:1:255:0:0:0",
+    ] {
+        assert_eq!(
+            style(&format!("\x1b[{colour}m")),
+            rgb(red, Color::Default, 0)
+        );
+    }
+    assert_eq!(
+        style("\x1b[1;48:5:9;38;5;10;3m"),
+        rgb(Color::Index(10), Color::Index(9), 1 | 4)
+    );
+    // Curly and double underlines stay underlines; their colour is dropped.
+    for underline in ["4:3", "21", "4;58:2::1:2:3", "4:1;58;5;9;59"] {
+        assert_eq!(
+            style(&format!("\x1b[{underline}m")),
+            rgb(Color::Default, Color::Default, 8)
+        );
+    }
+    assert_eq!(style("\x1b[4:3m\x1b[4:0m"), Style::default());
+    // The parameters after a colour still apply, and a reset is not lost.
+    assert_eq!(
+        style("\x1b[7m\x1b[0;58:5:1;1m"),
+        rgb(Color::Default, Color::Default, 1)
+    );
+    for malformed in [
+        "\x1b[38;5m",
+        "\x1b[38:2:300:0:0m",
+        "\x1b[38;9;1m",
+        "\x1b[38:5m",
+    ] {
+        let mut t = terminal();
+        t.process(malformed.as_bytes());
+        assert!(t.limited, "{malformed:?}");
+    }
+}
