@@ -187,6 +187,13 @@ fn mode_and_cursor_reports_follow_the_modes_that_are_modelled() {
     assert_eq!(reply(&mut t, b"\x1b[2;4r\x1b[3;5H\x1b[6n"), "\x1b[3;5R");
     assert_eq!(reply(&mut t, b"\x1b[?6h\x1b[2;5H\x1b[6n"), "\x1b[2;5R");
     assert_eq!(t.screens[1].row, 2);
+    // The cursor is also saved and restored as a mode, and a blinking
+    // cursor or cluster widths are nothing this terminal does not support.
+    let mut t = terminal();
+    t.process(b"\x1b[2;3H\x1b[31m\x1b[?1048h\x1b[H\x1b[0m\x1b[?12h\x1b[?2027h\x1b[?1048lx");
+    assert_eq!((t.screens[0].row, t.screens[0].col), (1, 3));
+    assert_eq!(t.style.fg, Color::Index(1));
+    assert!(!t.limited);
 }
 #[test]
 fn relative_moves_stop_at_the_margin_of_the_region_they_start_in() {

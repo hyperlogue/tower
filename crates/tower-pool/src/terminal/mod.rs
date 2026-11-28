@@ -505,6 +505,20 @@ impl Terminal {
                                 s.wrap = false;
                             }
                         }
+                        1048 => {
+                            let s = &mut self.screens[self.active];
+                            if set {
+                                s.saved = (s.row, s.col, self.style);
+                            } else {
+                                s.row = s.saved.0.min(s.rows - 1);
+                                s.col = s.saved.1.min(s.cols - 1);
+                                self.style = s.saved.2;
+                                s.wrap = false;
+                            }
+                        }
+                        // A blinking cursor, and clusters measured as one
+                        // character, which they are here: nothing to keep.
+                        12 | 2027 => {}
                         _ => self.limited = true,
                     }
                 } else if mode == 4 {
