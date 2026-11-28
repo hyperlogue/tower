@@ -128,6 +128,16 @@ pub(crate) fn finish(
     child: Option<&mut std::process::Child>,
 ) {
     let grace = Instant::now() + Duration::from_secs(1);
+    // A failed test shows what its services logged.
+    if std::thread::panicking() {
+        for name in ["tower.log", "pool.log"] {
+            let log = root.path().join(state).join("tower/logs").join(name);
+            match std::fs::read_to_string(log) {
+                Ok(log) if !log.is_empty() => eprintln!("--- {name}\n{log}"),
+                _ => {}
+            }
+        }
+    }
     let result = finish_inner(&root.path().join(state).join("tower"), grace);
     // Reap owned foreground children even when service cleanup has failed.
     let reaped = child.map_or(Ok(false), |child| reap(child, grace));
