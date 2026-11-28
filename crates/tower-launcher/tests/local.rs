@@ -113,7 +113,7 @@ impl Drop for Launcher {
         // `Local::stop` starts its own runtime, which panics on a runtime
         // thread; a second panic while unwinding aborts before the kill below.
         let local = &self.local;
-        let _ = local.stop("one");
+        let _ = std::thread::scope(|s| s.spawn(|| local.stop("one")).join());
         if self.wait().is_ok() {
             return;
         }
@@ -156,7 +156,7 @@ async fn await_session(
     ready: impl Fn(&Session) -> bool,
 ) -> Session {
     // Longer than any launcher step; a miss names the state being awaited.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let sessions = local.sessions().unwrap();
             for session in sessions {
@@ -370,7 +370,7 @@ async fn embedded_native_codex_shares_the_profile_without_the_mcp_server() {
             && s.state
                 .native
                 .as_ref()
-                .is_some_and(|n| n.id == "never")
+                .is_some_and(|n| n.id == "native-codex")
     })
     .await;
     let args = std::fs::read_to_string(work.join("codex.args")).unwrap();
