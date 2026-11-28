@@ -637,3 +637,24 @@ fn renditions_with_sub_parameters_are_applied() {
         assert!(t.limited, "{malformed:?}");
     }
 }
+#[test]
+fn line_drawing_characters_are_drawn_and_survive_reattach() {
+    let mut a = terminal();
+    a.process(b"\x1b(0lqk\x1b(Blqk\r\n\x1b)0\x0emj\x0fmj\r\n\x1b(0x");
+    assert_eq!(
+        text(&a).lines().take(3).collect::<Vec<_>>(),
+        ["┌─┐lqk      ", "└┘mj        ", "│           "]
+    );
+    assert!(!a.limited);
+    // The restored screen is drawn as text, then the sets are selected again.
+    let mut b = terminal();
+    b.process(b"\x1b(0\x0e");
+    b.process(&a.restore());
+    for t in [&mut a, &mut b] {
+        t.process(b"a\x0ea\x1b[2b");
+    }
+    assert_eq!(text(&a), text(&b));
+    assert_eq!(text(&a).lines().nth(2), Some("│▒▒▒▒       "));
+    a.process(b"\x1b(A");
+    assert!(a.limited);
+}

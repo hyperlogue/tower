@@ -13,6 +13,8 @@ const MODES: [u16; 15] = [
 const ORIGIN: u16 = 1 << 1;
 const AUTOWRAP: u16 = 1 << 2;
 const CURSOR: u16 = 1 << 3;
+/// The DEC line-drawing characters, which replace `_` to `~`.
+const LINE_DRAWING: &str = " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
 fn mode_bit(n: u16) -> Option<u16> {
     MODES.iter().position(|m| *m == n).map(|i| 1 << i)
 }
@@ -97,6 +99,10 @@ pub(crate) struct Terminal {
     modify: u16,
     cursor_style: u16,
     clusters: Clusters,
+    /// Whether G0 and G1 hold the line-drawing characters, and which of the
+    /// two is in use.
+    line_drawing: [bool; 2],
+    shift: usize,
     scrollback: Scrollback,
     programs: program::Programs,
     /// The last character printed, which a repeat request prints again.
@@ -126,6 +132,8 @@ impl Terminal {
             modify: 0,
             cursor_style: 0,
             clusters: Clusters::default(),
+            line_drawing: [false; 2],
+            shift: 0,
             scrollback,
             programs: program::Programs::default(),
             printed: None,
@@ -199,6 +207,18 @@ impl Terminal {
         output
     }
     fn print(&mut self, text: &[u8]) {
+        if self.line_drawing[self.shift] && text.iter().any(|b| (b'_'..=b'~').contains(b)) {
+            let drawn: String = String::from_utf8_lossy(text)
+                .chars()
+                .map(|ch| {
+                    let index = u32::from(ch).checked_sub(u32::from('_'));
+                    index
+                        .and_then(|n| LINE_DRAWING.chars().nth(n as usize))
+                        .unwrap_or(ch)
+                })
+                .collect();
+            return self.print(drawn.as_bytes());
+        }
         let wrap = self.modes & AUTOWRAP != 0;
         let screen = &mut self.screens[self.active];
         if let Some(last) = String::from_utf8_lossy(&text[text.len().saturating_sub(4)..])
@@ -253,6 +273,8 @@ impl Terminal {
                     s.col = ((s.col / 8 + 1) * 8).min(s.cols - 1);
                     s.wrap = false;
                 }
+                14 => self.shift = 1,
+                15 => self.shift = 0,
                 _ => {}
             }
             return None;
@@ -288,6 +310,9 @@ impl Terminal {
                 b'c' => *self = Self::new(self.size(), self.scrollback),
                 _ => {}
             }
+        } else if let [_, set @ (b'(' | b')'), characters] = *b {
+            self.line_drawing[usize::from(set == b')')] = characters == b'0';
+            self.limited |= !matches!(characters, b'0' | b'B');
         } else {
             self.limited = true;
         }
@@ -682,7 +707,7 @@ impl Terminal {
     }
     pub(crate) fn restore(&self) -> Vec<u8> {
         let mut out = String::from(
-            "\x18\x1b[?2026l\x1b[?1049h\x1b[<65535u\x1b[=0u\x1b[?1049l\x1b[<65535u\x1b[=0u\x1b[?6l\x1b[?7l\x1b[4l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J",
+            "\x18\x1b(B\x1b)B\x0f\x1b[?2026l\x1b[?1049h\x1b[<65535u\x1b[=0u\x1b[?1049l\x1b[<65535u\x1b[=0u\x1b[?6l\x1b[?7l\x1b[4l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J",
         );
         // History is regenerated from cells, never from retained terminal commands.
         for line in self.screens[0].scrollback() {
@@ -740,6 +765,15 @@ impl Terminal {
             cell.style().ansi(&mut out);
             screen::paint_cell(cell, &self.clusters, &mut out);
             self.style.ansi(&mut out);
+        }
+        // The screen is painted; what follows is the program's own output.
+        for (select, drawing) in ["\x1b(0", "\x1b)0"].into_iter().zip(self.line_drawing) {
+            if drawing {
+                out.push_str(select);
+            }
+        }
+        if self.shift == 1 {
+            out.push('\x0e');
         }
         out.push_str(std::str::from_utf8(self.lexer.continuation()).unwrap());
         out.into_bytes()
