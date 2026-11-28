@@ -152,10 +152,13 @@ pub(crate) fn snapshot(paths: &Paths, id: &str) -> Result<tower_protocol::Snapsh
     })
 }
 
-/// Calls `wake` on every pool session change, reconnecting when the pool
-/// socket is replaced. Waits for the socket rather than retrying on a timer.
+/// Calls `wake` on every pool session change. A pool that is not running
+/// is waited for through its socket file, without a timer. A pool that is
+/// running but refused the subscription or ended it is asked again later.
 pub(crate) async fn watch(paths: Paths, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    const RETRY: Duration = Duration::from_secs(1);
     let socket = paths.pool_socket();
+    let mut retry = RETRY;
     loop {
         let mut replaced = match tower_pal::FileWatch::new(std::slice::from_ref(&socket)) {
             Ok(watch) => watch,
@@ -164,27 +167,85 @@ pub(crate) async fn watch(paths: Paths, wake: std::sync::Arc<dyn Fn() + Send + S
                 return;
             }
         };
-        if let Ok(mut stream) = tower_pal::connect(&socket).await {
-            let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
-                let capabilities = wire::hello_capabilities(&mut stream).await?;
-                if !capabilities.iter().any(|c| c == "watch.v1") {
-                    return Err(Error::other("pool cannot report changes"));
-                }
-                wire::write(&mut stream, &Request::Watch).await?;
-                wire::read(&mut stream).await?.json::<Reply>()?.checked()
-            })
-            .await;
-            if matches!(subscribed, Ok(Ok(Reply::Ok))) {
-                // Changes made while disconnected are read on the first wake.
-                wake();
-                while let Ok(frame) = wire::read(&mut stream).await {
-                    if let Frame::Json(_) = frame {
-                        wake();
-                    }
-                }
-                wake();
+        let Ok(mut stream) = tower_pal::connect(&socket).await else {
+            replaced.changed().await;
+            continue;
+        };
+        let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
+            let capabilities = wire::hello_capabilities(&mut stream).await?;
+            if !capabilities.iter().any(|c| c == "watch.v1") {
+                return Err(Error::other("pool cannot report changes"));
             }
+            wire::write(&mut stream, &Request::Watch).await?;
+            wire::read(&mut stream).await?.json::<Reply>()?.checked()
+        })
+        .await;
+        if matches!(subscribed, Ok(Ok(Reply::Ok))) {
+            retry = RETRY;
+            // Changes made while disconnected are read on the first wake.
+            wake();
+            while let Ok(frame) = wire::read(&mut stream).await {
+                if let Frame::Json(_) = frame {
+                    wake();
+                }
+            }
+            wake();
         }
-        replaced.changed().await;
+        tokio::select! {
+            () = replaced.changed() => {}
+            () = tokio::time::sleep(retry) => {}
+        }
+        retry = (retry * 2).min(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn a_running_pool_that_ends_a_subscription_is_asked_again() {
+        let dir = tempfile::Builder::new()
+            .prefix("tw-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::rooted(dir.path().join("state")).unwrap();
+        paths.prepare().unwrap();
+        let listener = tower_pal::IpcListener::bind(&paths.pool_socket())
+            .await
+            .unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&wakes);
+        let watcher = tokio::spawn(watch(
+            paths,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        ));
+        // The pool cuts the first connection before it greets, as one that
+        // is too busy would. Its socket file stays the same.
+        drop(listener.accept().await.unwrap());
+        let served = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            wire::read(&mut stream).await.unwrap();
+            let hello = Reply::Hello {
+                version: wire::VERSION,
+                capabilities: vec!["watch.v1".into()],
+            };
+            wire::write(&mut stream, &hello).await.unwrap();
+            wire::read(&mut stream).await.unwrap();
+            wire::write(&mut stream, &Reply::Ok).await.unwrap();
+            wire::write(&mut stream, &Reply::Changed).await.unwrap();
+            while wakes.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        watcher.abort();
+        assert!(served.is_ok(), "the watcher did not subscribe again");
     }
 }
