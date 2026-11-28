@@ -694,6 +694,29 @@ async fn attach_binds_stdin_credentials_without_echo_and_rejects_agent_providers
     }
     let restored = read_until(&terminal, "READY").await;
     assert!(!restored.contains(&provider.identity().client_token.0));
+    // The client asks the terminal for its colours. The answer is for the
+    // pool, which keeps it for programs that ask; it is not session input.
+    assert!(restored.contains("\x1b]11;?"));
+    terminal
+        .write(b"\x1b]11;rgb:1234/5678/9abc\x07")
+        .await
+        .unwrap();
+    let saved = f.root.path().join("s/tower/terminal.json");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let profile = std::fs::read(&saved).ok();
+            let profile = profile.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if profile
+                .is_some_and(|p| p["colors"][1] == serde_json::json!([0x1234, 0x5678, 0x9abc]))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!f.call(&["snapshot", &id]).to_string().contains("rgb:"));
     assert_eq!(
         f.call(&["clipboard", "status", &id])["source"]["client_id"],
         provider.identity().client_id

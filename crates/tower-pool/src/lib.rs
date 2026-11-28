@@ -390,6 +390,18 @@ async fn connection(
                                 })
                                 .await
                                 .map_err(io::Error::other)?,
+                            Request::Colors {
+                                foreground,
+                                background,
+                            } => {
+                                let reported = [foreground, background];
+                                let colors = preferences.lock().unwrap().colors(reported);
+                                handle
+                                    .tx
+                                    .send(Command::Colors(colors))
+                                    .await
+                                    .map_err(io::Error::other)?;
+                            }
                             Request::Detach => return Ok::<_, io::Error>(()),
                             _ => {}
                         },

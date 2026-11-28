@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tower_pal::LocalTerminal;
-use tower_pool_proto::{self as wire, Frame, Reply, Request, Size};
+use tower_pool_proto::{self as wire, Frame, Reply, Request, Rgb, Size};
 use tower_protocol::AttachInfo;
 
 pub async fn attach(info: AttachInfo) -> Result<()> {
@@ -35,6 +35,11 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
         },
     )
     .await?;
+    // A refused attach ends here, before anything is asked of the terminal.
+    wire::read(&mut socket).await?.json::<Reply>()?.checked()?;
+    // The session answers programs that ask for the terminal's colours, so
+    // it has to be told them. The answers arrive as input.
+    terminal.write(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\").await?;
     let mut resize = tower_pal::terminal_resize_signal()?;
     let (mut read, mut write) = tokio::io::split(socket);
     let output = async {
@@ -70,7 +75,10 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
     };
     let input = async {
         let mut buf = [0; 8192];
-        let mut detach = Detach::default();
+        let mut detach = Detach {
+            reports: 2,
+            ..Detach::default()
+        };
         loop {
             let mut bytes = Vec::new();
             let end = tokio::select! {
@@ -98,6 +106,14 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
             if !bytes.is_empty() {
                 wire::data(&mut write, &bytes).await?;
             }
+            if std::mem::take(&mut detach.reported) {
+                let [foreground, background] = detach.colors;
+                let colors = Request::Colors {
+                    foreground,
+                    background,
+                };
+                wire::write(&mut write, &colors).await?;
+            }
             if end {
                 wire::write(&mut write, &Request::Detach).await?;
                 return Ok::<_, io::Error>(());
@@ -118,12 +134,50 @@ fn dimensions(terminal: &LocalTerminal) -> io::Result<Size> {
     Size { rows, cols }.bounded()
 }
 
+/// Whether `bytes` are a terminal's answer to a colour query, such as
+/// `ESC ] 11 ; rgb:1e1e/1e1e/2e2e ESC \`: `Some(None)` while they may still
+/// become one, then which colour it is and its value.
+fn color_report(bytes: &[u8]) -> Option<Option<(usize, Rgb)>> {
+    const HEADS: [&[u8]; 2] = [b"\x1b]10;rgb:", b"\x1b]11;rgb:"];
+    let which = HEADS
+        .iter()
+        .position(|head| head.starts_with(&bytes[..bytes.len().min(head.len())]))?;
+    let Some(body) = bytes.strip_prefix(HEADS[which]) else {
+        return Some(None);
+    };
+    let end = body
+        .iter()
+        .position(|b| !(b.is_ascii_hexdigit() || *b == b'/'))
+        .unwrap_or(body.len());
+    let (value, terminator) = body.split_at(end);
+    match terminator {
+        b"" | b"\x1b" if value.len() <= 14 => Some(None),
+        b"\x07" | b"\x1b\\" => {
+            // One to four hexadecimal digits for each of the three.
+            let mut parts = std::str::from_utf8(value).ok()?.split('/').map(|part| {
+                let scale = (1u32 << (4 * part.len().clamp(1, 4))) - 1;
+                let part = u16::from_str_radix(part, 16).ok()?;
+                Some((u32::from(part) * 0xffff / scale) as u16)
+            });
+            let rgb = [parts.next()??, parts.next()??, parts.next()??];
+            parts.next().is_none().then_some(Some((which, rgb)))
+        }
+        _ => None,
+    }
+}
+
+/// Takes the detach keys, and the terminal's colour reports, out of the input.
 #[derive(Default)]
 struct Detach {
     pending: Vec<u8>,
     paste: bool,
     prefix: Vec<u8>,
     deadline: Option<Instant>,
+    /// How many colour reports the terminal has yet to send.
+    reports: u8,
+    /// The foreground and background it reported, and whether one is new.
+    colors: [Option<Rgb>; 2],
+    reported: bool,
 }
 impl Detach {
     fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
@@ -145,6 +199,19 @@ impl Detach {
                     self.paste = !self.paste;
                     self.prefix.clear();
                     break;
+                }
+                if !self.paste && self.reports > 0 {
+                    match color_report(&self.pending) {
+                        Some(Some((which, rgb))) => {
+                            self.colors[which] = Some(rgb);
+                            self.reported = true;
+                            self.reports -= 1;
+                            self.pending.clear();
+                            break;
+                        }
+                        Some(None) => break,
+                        None => {}
+                    }
                 }
                 if !self.paste {
                     if !self.prefix.is_empty() && RELEASE.contains(&self.pending.as_slice()) {
@@ -226,5 +293,62 @@ mod tests {
         let keys = b"\x1b[32;5uX";
         assert!(!d.push(keys, &mut out));
         assert_eq!(out, keys);
+    }
+    #[test]
+    fn colour_reports_are_taken_out_of_the_input_and_nothing_else_is() {
+        let mut d = Detach {
+            reports: 2,
+            ..Detach::default()
+        };
+        let mut out = Vec::new();
+        // The reports arrive in pieces, around and between typed keys.
+        for piece in [
+            b"a\x1b]10;rgb:ffff/8080".as_slice(),
+            b"/0000\x1b",
+            b"\\b\x1b]11;rgb:1e/2e/",
+            b"ff\x07c",
+        ] {
+            assert!(!d.push(piece, &mut out));
+        }
+        assert_eq!(out, b"abc");
+        assert_eq!(
+            d.colors,
+            [Some([0xffff, 0x8080, 0]), Some([0x1e1e, 0x2e2e, 0xffff])]
+        );
+        assert!(d.reported && d.reports == 0 && d.deadline.is_none());
+        // Both have come: the same bytes are now input like any other.
+        let report = b"\x1b]11;rgb:0000/0000/0000\x07";
+        d.push(report, &mut out);
+        assert_eq!(out[3..], report[..]);
+
+        // A paste is never read as a report, nor is what only begins like one.
+        for input in [
+            b"\x1b[200~\x1b]10;rgb:1/2/3\x07\x1b[201~".as_slice(),
+            b"\x1b]10;rgb:1/2\x07",
+            b"\x1b]10;rgb:1/2/3/4\x07",
+            b"\x1b]10;rgb:12345/2/3\x07",
+            b"\x1b]12;rgb:1/2/3\x07",
+            b"\x1b]x",
+        ] {
+            let mut d = Detach {
+                reports: 2,
+                ..Detach::default()
+            };
+            let mut out = Vec::new();
+            assert!(!d.push(input, &mut out));
+            assert_eq!(out, input);
+            assert!(!d.reported);
+        }
+        // An unfinished report is input once the wait for the rest is over.
+        let mut d = Detach {
+            reports: 2,
+            ..Detach::default()
+        };
+        let mut out = Vec::new();
+        d.push(b"\x1b]10;rgb:12", &mut out);
+        assert!(out.is_empty());
+        d.deadline = Some(Instant::now());
+        d.expire(&mut out);
+        assert_eq!(out, b"\x1b]10;rgb:12");
     }
 }

@@ -748,3 +748,23 @@ fn a_narrower_main_screen_rewraps_its_lines_and_widening_undoes_it() {
     assert_eq!(lines(&t), ["01234567", "cdefghij", "", ""]);
     assert!(t.screens.iter().all(Screen::whole));
 }
+#[test]
+fn colour_queries_are_answered_with_the_colours_a_client_reported() {
+    let ask = |t: &mut Terminal| {
+        let output = t.process(b"\x1b]10;?\x07\x1b]11;?\x1b\\");
+        assert!(output.bytes.is_empty());
+        String::from_utf8(output.replies).unwrap()
+    };
+    let mut t = terminal();
+    assert_eq!(
+        ask(&mut t),
+        "\x1b]10;rgb:dddd/dddd/dddd\x1b\\\x1b]11;rgb:1111/1111/1111\x1b\\"
+    );
+    // A report replaces only what it names, and a reset keeps both.
+    t.set_colors([None, Some([0xffff, 0x00ff, 0])]);
+    t.process(b"\x1bc");
+    assert_eq!(
+        ask(&mut t),
+        "\x1b]10;rgb:dddd/dddd/dddd\x1b\\\x1b]11;rgb:ffff/00ff/0000\x1b\\"
+    );
+}

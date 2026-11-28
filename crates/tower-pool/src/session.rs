@@ -50,6 +50,7 @@ pub(crate) enum Command {
         id: u64,
         size: Size,
     },
+    Colors([Option<tower_pool_proto::Rgb>; 2]),
     Detach {
         id: u64,
     },
@@ -130,12 +131,14 @@ pub(crate) fn reserve(
     };
     let (state, receiver) = watch::channel(info.clone());
     let (tx, rx) = mpsc::channel(64);
+    let mut terminal = Terminal::new(size, launch.scrollback.unwrap_or_default());
+    terminal.set_colors(defaults.colors);
     let actor = Actor {
         defaults,
         clipboard: crate::clipboard::Clipboard::new(launch.name.clone(), launch.clipboard.clone()),
         launch: launch.clone(),
         pty: None,
-        terminal: Terminal::new(size, launch.scrollback.unwrap_or_default()),
+        terminal,
         clients: BTreeMap::new(),
         next: 0,
         info,
@@ -772,6 +775,7 @@ impl Actor {
                     self.resize();
                 }
             }
+            Command::Colors(colors) => self.terminal.set_colors(colors),
             Command::Detach { id } => {
                 self.remove_client(id);
                 self.resize();

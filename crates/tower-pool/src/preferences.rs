@@ -1,16 +1,20 @@
 use std::{io, path::PathBuf};
-use tower_pool_proto::{Size, valid_term};
+use tower_pool_proto::{Rgb, Size, valid_term};
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Profile {
     pub term: String,
     pub size: Size,
+    /// The terminal's default foreground and background, once one told.
+    #[serde(default)]
+    pub colors: [Option<Rgb>; 2],
 }
 impl Default for Profile {
     fn default() -> Self {
         Self {
             term: "xterm-256color".into(),
             size: Size::default(),
+            colors: [None; 2],
         }
     }
 }
@@ -47,7 +51,19 @@ impl Preferences {
         self.profile.clone()
     }
     pub(crate) fn remember(&mut self, term: String, size: Size) {
-        let profile = Profile { term, size };
+        let colors = self.profile.colors;
+        self.save(Profile { term, size, colors });
+    }
+    /// Keeps the colours a terminal reported and returns those now known.
+    pub(crate) fn colors(&mut self, colors: [Option<Rgb>; 2]) -> [Option<Rgb>; 2] {
+        let mut profile = self.profile.clone();
+        for (known, reported) in profile.colors.iter_mut().zip(colors) {
+            *known = reported.or(*known);
+        }
+        self.save(profile);
+        self.profile.colors
+    }
+    fn save(&mut self, profile: Profile) {
         // Most attaches come from the same terminal as the one before.
         if profile == self.profile {
             return;

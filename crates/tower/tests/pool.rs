@@ -685,6 +685,33 @@ fn preferences_that_cannot_be_read_or_saved_stop_neither_the_pool_nor_an_attach(
     assert!(text.contains("TERM=xterm-kitty 29 99"), "{text}");
 }
 #[test]
+fn programs_are_told_the_colours_an_attached_terminal_reported() {
+    let mut p = Pool::new();
+    // Asks for the background and prints the answer without its controls.
+    let ask = "printf '\\033]11;?\\033\\\\'; dd bs=1 count=25 2>/dev/null | tr -d '\\033\\\\]'; printf DONE; exec cat";
+    p.launch(
+        "colors",
+        &format!("stty raw -echo; printf READY; read x; {ask}"),
+        true,
+    );
+    let mut attached = p.attach("colors", Size::default());
+    until(&mut attached, b"READY");
+    let colors = Request::Colors {
+        foreground: None,
+        background: Some([0x1234, 0x5678, 0x9abc]),
+    };
+    wire::write_sync(&mut attached, &colors).unwrap();
+    send(&mut attached, b"\n");
+    let answer = until(&mut attached, b"DONE");
+    assert!(String::from_utf8_lossy(&answer).contains("11;rgb:1234/5678/9abc"));
+    // A session started later has them from the start, in the next pool too.
+    p.restart(|_| {});
+    p.launch("later", &format!("stty raw -echo; {ask}"), true);
+    wait(|| p.snapshot("later").1.windows(4).any(|v| v == b"DONE"));
+    let text = String::from_utf8_lossy(&p.snapshot("later").1).into_owned();
+    assert!(text.contains("11;rgb:1234/5678/9abc"), "{text}");
+}
+#[test]
 fn keyboard_negotiation_before_first_attach_survives_late_attach_and_reattach() {
     let p = Pool::new();
     let mut launch = terminal_launch(&p, "keyboard");

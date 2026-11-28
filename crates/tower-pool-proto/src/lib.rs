@@ -19,6 +19,9 @@ pub const MAX_FRAME: usize = 256 * 1024;
 pub const DATA_CHUNK: usize = 32 * 1024;
 pub const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
 
+/// Red, green and blue, 16 bits each.
+pub type Rgb = [u16; 3];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub rows: u16,
@@ -121,6 +124,14 @@ pub enum Request {
     },
     Resize {
         size: Size,
+    },
+    /// The default colours of an attached client's terminal, which the
+    /// session reports to programs that ask for them.
+    Colors {
+        #[serde(default)]
+        foreground: Option<Rgb>,
+        #[serde(default)]
+        background: Option<Rgb>,
     },
     Kill {
         name: String,

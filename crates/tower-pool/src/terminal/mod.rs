@@ -4,7 +4,7 @@ mod screen;
 use lexer::{Lexer, Token};
 use screen::{Clusters, Color, Screen, Style};
 use std::{collections::VecDeque, fmt::Write};
-use tower_pool_proto::{Program, Scrollback, Size};
+use tower_pool_proto::{Program, Rgb, Scrollback, Size};
 
 /// The private modes the terminal tracks, one bit each in this order.
 const MODES: [u16; 15] = [
@@ -127,6 +127,8 @@ pub(crate) struct Terminal {
     programs: program::Programs,
     /// The last character printed, which a repeat request prints again.
     printed: Option<char>,
+    /// The default foreground and background reported to programs.
+    colors: [Rgb; 2],
     pub limited: bool,
 }
 impl Terminal {
@@ -159,7 +161,14 @@ impl Terminal {
             scrollback,
             programs: program::Programs::default(),
             printed: None,
+            // A dark terminal, until a client tells what its own shows.
+            colors: [[0xdddd; 3], [0x1111; 3]],
             limited: false,
+        }
+    }
+    pub(crate) fn set_colors(&mut self, colors: [Option<Rgb>; 2]) {
+        for (known, reported) in self.colors.iter_mut().zip(colors) {
+            *known = reported.unwrap_or(*known);
         }
     }
     pub(crate) fn size(&self) -> Size {
@@ -338,7 +347,11 @@ impl Terminal {
                 }
                 b'=' => self.keypad = true,
                 b'>' => self.keypad = false,
-                b'c' => *self = Self::new(self.size(), self.scrollback),
+                b'c' => {
+                    let colors = self.colors;
+                    *self = Self::new(self.size(), self.scrollback);
+                    self.colors = colors;
+                }
                 _ => {}
             }
         } else if let [_, set @ (b'(' | b')'), characters] = *b {
@@ -701,15 +714,10 @@ impl Terminal {
                 b.len() - 1
             };
             let body = &b[2..end];
-            for (query, answer) in [
-                (
-                    b"10;?".as_slice(),
-                    b"\x1b]10;rgb:dddd/dddd/dddd\x1b\\".as_slice(),
-                ),
-                (b"11;?", b"\x1b]11;rgb:1111/1111/1111\x1b\\"),
-            ] {
-                if body == query {
-                    return Some(answer.to_vec());
+            for (number, [r, g, b]) in [10, 11].into_iter().zip(self.colors) {
+                if body == format!("{number};?").as_bytes() {
+                    let answer = format!("\x1b]{number};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\");
+                    return Some(answer.into_bytes());
                 }
             }
             if let Some(report) = body.strip_prefix(b"7501;") {
