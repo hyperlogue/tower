@@ -658,3 +658,25 @@ fn line_drawing_characters_are_drawn_and_survive_reattach() {
     a.process(b"\x1b(A");
     assert!(a.limited);
 }
+#[test]
+fn tab_stops_a_program_sets_are_followed_and_survive_reattach() {
+    let mut a = terminal();
+    assert!(!String::from_utf8(a.restore()).unwrap().contains("\x1b[3g"));
+    // Clear the stop at column 8, then set stops at columns 3 and 5.
+    a.process(b"\x1b[9G\x1b[g\x1b[4G\x1bH\x1b[6G\x1bH\r\ta\tb\tc");
+    assert_eq!(text(&a).lines().next(), Some("   a b     c"));
+    a.process(b"\x1b[2Z");
+    assert_eq!(a.screens[0].col, 3);
+    let mut b = terminal();
+    b.process(&a.restore());
+    for t in [&mut a, &mut b] {
+        t.process(b"\r\n\tx\x1b[3g\ty");
+    }
+    assert_eq!(text(&a), text(&b));
+    assert_eq!(text(&a).lines().nth(1), Some("   x       y"));
+    // Columns added later have the usual stops; the others keep theirs.
+    a.resize(Size { rows: 4, cols: 20 });
+    a.process(b"\x1b[1;1H\x1b[2K\t1\t2");
+    assert_eq!(text(&a).lines().next(), Some("                1  2"));
+    assert!(!a.limited);
+}

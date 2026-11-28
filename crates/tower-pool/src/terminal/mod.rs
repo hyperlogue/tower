@@ -15,6 +15,23 @@ const AUTOWRAP: u16 = 1 << 2;
 const CURSOR: u16 = 1 << 3;
 /// The DEC line-drawing characters, which replace `_` to `~`.
 const LINE_DRAWING: &str = " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
+/// The tab stops a terminal starts with: every eighth column.
+fn tab_stops(columns: std::ops::Range<usize>) -> impl Iterator<Item = bool> {
+    columns.map(|col| col % 8 == 0)
+}
+/// The column `n` tab stops from `col`, or the edge of the screen.
+fn tab(stops: &[bool], mut col: usize, n: usize, forward: bool) -> usize {
+    for _ in 0..n.min(stops.len()) {
+        col = if forward {
+            (col + 1..stops.len())
+                .find(|col| stops[*col])
+                .unwrap_or(stops.len() - 1)
+        } else {
+            (0..col).rev().find(|col| stops[*col]).unwrap_or(0)
+        };
+    }
+    col
+}
 fn mode_bit(n: u16) -> Option<u16> {
     MODES.iter().position(|m| *m == n).map(|i| 1 << i)
 }
@@ -103,6 +120,9 @@ pub(crate) struct Terminal {
     /// two is in use.
     line_drawing: [bool; 2],
     shift: usize,
+    /// Whether each column is a tab stop, and whether a program set any.
+    tabs: Vec<bool>,
+    tabs_set: bool,
     scrollback: Scrollback,
     programs: program::Programs,
     /// The last character printed, which a repeat request prints again.
@@ -134,6 +154,8 @@ impl Terminal {
             clusters: Clusters::default(),
             line_drawing: [false; 2],
             shift: 0,
+            tabs: tab_stops(0..cols).collect(),
+            tabs_set: false,
             scrollback,
             programs: program::Programs::default(),
             printed: None,
@@ -150,6 +172,10 @@ impl Terminal {
         for screen in &mut self.screens {
             screen.resize(size.rows as usize, size.cols as usize);
         }
+        // New columns have the stops a terminal starts with.
+        self.tabs
+            .extend(tab_stops(self.tabs.len()..size.cols as usize));
+        self.tabs.truncate(size.cols as usize);
     }
     /// What the program last reported about itself (OSC 7501).
     pub(crate) fn program(&self) -> Option<&Program> {
@@ -270,7 +296,7 @@ impl Terminal {
                     s.wrap = false;
                 }
                 9 => {
-                    s.col = ((s.col / 8 + 1) * 8).min(s.cols - 1);
+                    s.col = tab(&self.tabs, s.col, 1, true);
                     s.wrap = false;
                 }
                 14 => self.shift = 1,
@@ -296,6 +322,10 @@ impl Terminal {
                 b'E' => {
                     s.col = 0;
                     s.newline(self.style);
+                }
+                b'H' => {
+                    self.tabs[s.col] = true;
+                    self.tabs_set = true;
                 }
                 b'M' => {
                     if s.row == s.top {
@@ -511,9 +541,16 @@ impl Terminal {
                 s.col = 0;
             }
             b'G' | b'`' => s.col = (n - 1).min(s.cols - 1),
-            // Tab stops are every eight columns.
-            b'I' => s.col = ((s.col / 8 + n) * 8).min(s.cols - 1),
-            b'Z' => s.col = s.col.div_ceil(8).saturating_sub(n) * 8,
+            b'I' => s.col = tab(&self.tabs, s.col, n, true),
+            b'Z' => s.col = tab(&self.tabs, s.col, n, false),
+            b'g' => {
+                match p[0] {
+                    0 => self.tabs[s.col] = false,
+                    3 => self.tabs.fill(false),
+                    _ => {}
+                }
+                self.tabs_set = true;
+            }
             b'd' => {
                 s.row = (n - 1 + if origin { s.top } else { 0 }).min(if origin {
                     s.bottom
@@ -747,6 +784,14 @@ impl Terminal {
             if self.keypad { '=' } else { '>' },
             if self.insert { 'h' } else { 'l' }
         );
+        // The tab stops of a client's terminal are left alone unless a
+        // program has set its own.
+        if self.tabs_set {
+            out.push_str("\x1b[3g");
+            for (col, _) in self.tabs.iter().enumerate().filter(|(_, stop)| **stop) {
+                let _ = write!(out, "\x1b[{}G\x1bH", col + 1);
+            }
+        }
         self.style.ansi(&mut out);
         let _ = write!(out, "\x1b[{} q", self.cursor_style);
         let row = if self.modes & ORIGIN != 0 {
