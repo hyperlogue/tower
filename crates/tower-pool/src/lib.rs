@@ -51,10 +51,26 @@ pub async fn run(paths: Paths) -> io::Result<()> {
             },
         }
     };
+    drop(listener);
+    // Every session is asked to end, all at once, and one that does not is
+    // killed a second later. Attached clients stay connected meanwhile, so
+    // they receive the last output and the exit.
+    let handles: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
+    let mut ending = Vec::new();
+    for h in &handles {
+        let (tx, rx) = oneshot::channel();
+        if h.tx.send(Command::Kill(tx)).await.is_ok() {
+            ending.push(rx);
+        }
+    }
+    let ended = async {
+        for rx in ending {
+            let _ = rx.await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), ended).await;
     clients.abort_all();
     while clients.join_next().await.is_some() {}
-    drop(listener);
-    let handles: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
     for h in handles {
         let (tx, rx) = oneshot::channel();
         if h.tx.send(Command::Stop(tx)).await.is_ok() {

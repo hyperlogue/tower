@@ -469,6 +469,37 @@ fn a_child_that_does_not_read_input_cannot_block_kill_or_other_clients() {
 }
 
 #[test]
+fn shutdown_asks_sessions_to_end_before_it_kills_them() {
+    let mut p = Pool::new();
+    let marker = p.dir.path().join("ended");
+    let graceful = format!(
+        "trap 'echo saved > {}; exit 7' TERM; printf READY; while :; do sleep 0.05; done",
+        marker.display()
+    );
+    p.launch("graceful", &graceful, true);
+    let stubborn = "trap '' TERM; printf READY; while :; do sleep 0.05; done";
+    p.launch("stubborn", stubborn, true);
+    let mut attached = p.attach("graceful", Size::default());
+    until(&mut attached, b"READY");
+    wait(|| p.snapshot("stubborn").1.windows(5).any(|v| v == b"READY"));
+    let start = Instant::now();
+    p.call(Request::Shutdown);
+    // The client is told how the session ended, not just disconnected.
+    let code = loop {
+        if let Frame::Json(bytes) = wire::read_sync(&mut attached).unwrap()
+            && let Reply::Exited { code, .. } = serde_json::from_slice(&bytes).unwrap()
+        {
+            break code;
+        }
+    };
+    assert_eq!(code, 7);
+    p.child.wait().unwrap();
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "saved\n");
+    // One that ignores the request is killed after a second.
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn pool_binary_runs_and_stops_without_a_daemon() {
     let mut p = Pool::new();
     assert!(!p.dir.path().join("tower/run/towerd.sock").exists());
