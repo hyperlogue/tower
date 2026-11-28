@@ -169,8 +169,9 @@ impl Terminal {
         }
     }
     pub(crate) fn resize(&mut self, size: Size) {
-        for screen in &mut self.screens {
-            screen.resize(size.rows as usize, size.cols as usize);
+        // Only the main screen rewraps its lines.
+        for (screen, reflow) in self.screens.iter_mut().zip([true, false]) {
+            screen.resize(size.rows as usize, size.cols as usize, reflow);
         }
         // New columns have the stops a terminal starts with.
         self.tabs

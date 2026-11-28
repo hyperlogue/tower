@@ -128,7 +128,30 @@ impl Cell {
         }
     }
 }
-pub(super) type Line = Vec<Cell>;
+/// One row of cells.
+#[derive(Default)]
+pub(super) struct Line {
+    cells: Vec<Cell>,
+    /// Autowrap ended this row: its text continues on the next one.
+    wrapped: bool,
+}
+impl std::ops::Deref for Line {
+    type Target = Vec<Cell>;
+    fn deref(&self) -> &Vec<Cell> {
+        &self.cells
+    }
+}
+impl std::ops::DerefMut for Line {
+    fn deref_mut(&mut self) -> &mut Vec<Cell> {
+        &mut self.cells
+    }
+}
+impl Line {
+    fn blank(&mut self, style: Style) {
+        self.fill(Cell::blank(style));
+        self.wrapped = false;
+    }
+}
 
 /// Code points that neither extend a preceding cluster nor start one that
 /// later code points join, unless the preceding cell is not plain: Latin
@@ -187,7 +210,7 @@ impl Screen {
             truncated: false,
         };
         for _ in 0..rows {
-            screen.push(Vec::new(), Style::default());
+            screen.push(Line::default(), Style::default());
         }
         screen
     }
@@ -195,17 +218,22 @@ impl Screen {
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
-    /// Every wide character has its second half and no half stands alone.
+    /// The cell storage is counted, every wide character has its second half
+    /// and no half stands alone.
     #[cfg(test)]
     pub(super) fn whole(&self) -> bool {
-        self.visible().all(|line| {
-            line.len() == self.cols
-                && (0..line.len()).all(|col| match line[col].width() {
-                    0 => col > 0 && line[col - 1].width() == 2,
-                    2 => col + 1 < line.len() && line[col + 1].width() == 0,
-                    _ => true,
-                })
-        })
+        let stored = self.lines.iter().map(|line| line.capacity() * CELL_BYTES);
+        self.bytes == stored.sum::<usize>()
+            && self.row < self.rows
+            && self.col < self.cols
+            && self.visible().all(|line| {
+                line.len() == self.cols
+                    && (0..line.len()).all(|col| match line[col].width() {
+                        0 => col > 0 && line[col - 1].width() == 2,
+                        2 => col + 1 < line.len() && line[col + 1].width() == 0,
+                        _ => true,
+                    })
+            })
     }
     pub(super) fn history(&self) -> usize {
         self.lines.len() - self.rows
@@ -225,6 +253,7 @@ impl Screen {
     }
     fn push(&mut self, mut line: Line, style: Style) {
         line.clear();
+        line.wrapped = false;
         if line.capacity() > self.cols * 2 {
             line.shrink_to(self.cols);
         }
@@ -250,7 +279,105 @@ impl Screen {
             }
         }
     }
-    pub(super) fn resize(&mut self, rows: usize, cols: usize) {
+    /// Rewraps the lines to `cols`. Rows that autowrap split are joined and
+    /// split again at the new width, so narrowing loses nothing and widening
+    /// undoes it. The cursor stays on its character.
+    fn reflow(&mut self, cols: usize) {
+        let history = self.history();
+        let lines = std::mem::take(&mut self.lines);
+        let count = lines.len();
+        // Where the top of the screen and the cursor are in the line being
+        // joined, and then the row and column they end up at.
+        let mut marks = [None; 2];
+        let mut placed = [(0, 0); 2];
+        let mut text = Vec::new();
+        self.bytes = 0;
+        for (index, line) in lines.into_iter().enumerate() {
+            if index == history {
+                marks[0] = Some(text.len());
+            }
+            if index == history + self.row {
+                marks[1] = Some(text.len() + self.col);
+            }
+            // A wide character that did not fit left the last cell unused.
+            let unused = line.wrapped
+                && line
+                    .last()
+                    .is_some_and(|cell| cell.is_empty() && cell.width() == 1);
+            text.extend_from_slice(&line[..line.len() - usize::from(unused)]);
+            if line.wrapped && index + 1 < count {
+                continue;
+            }
+            // What follows the last character is padding.
+            let used = text
+                .iter()
+                .rposition(|cell| !cell.is_clear() || cell.width() == 0)
+                .map_or(0, |last| last + 1);
+            let marked = marks.iter().flatten().map(|mark| mark + 1).max();
+            text.resize(used.max(marked.unwrap_or(0)), Cell::blank(Style::default()));
+            let mut start = 0;
+            loop {
+                let mut stop = text.len().min(start + cols);
+                // A wide character moves to the next row whole.
+                if stop < text.len() && text[stop].width() == 0 && stop > start + 1 {
+                    stop -= 1;
+                }
+                for (mark, placed) in marks.iter_mut().zip(&mut placed) {
+                    if let Some(at) = mark.filter(|at| *at < stop) {
+                        *placed = (self.lines.len(), at - start);
+                        *mark = None;
+                    }
+                }
+                let mut row = Line {
+                    cells: Vec::with_capacity(cols),
+                    wrapped: stop < text.len(),
+                };
+                row.extend_from_slice(&text[start..stop]);
+                row.resize(cols, Cell::blank(Style::default()));
+                repair(&mut row);
+                self.bytes += row.capacity() * CELL_BYTES;
+                self.lines.push_back(row);
+                start = stop;
+                if start >= text.len() {
+                    break;
+                }
+            }
+            text.clear();
+        }
+        let [(top, _), (cursor, col)] = placed;
+        self.cols = cols;
+        // Added rows take up the empty ones below the cursor before any row
+        // leaves the top of the screen.
+        while self.lines.len() > (top + self.rows).max(cursor + 1)
+            && self
+                .lines
+                .back()
+                .is_some_and(|line| line.iter().all(|cell| cell.is_clear()))
+        {
+            if let Some(line) = self.lines.pop_back() {
+                self.bytes -= line.capacity() * CELL_BYTES;
+            }
+        }
+        // The screen is the last rows: joined rows bring history back down.
+        while self.lines.len() < self.rows {
+            self.push(Line::default(), Style::default());
+        }
+        self.row = cursor.saturating_sub(self.history());
+        self.col = col;
+        // With room after it, the last character no longer waits to wrap.
+        if self.wrap && col + 1 < cols {
+            self.col += 1;
+            self.wrap = false;
+        }
+    }
+    /// `reflow` rewraps the lines to a new width; otherwise they are cut or
+    /// padded, as on the alternate screen.
+    pub(super) fn resize(&mut self, rows: usize, cols: usize, reflow: bool) {
+        if reflow && cols != self.cols {
+            self.reflow(cols);
+        } else {
+            self.wrap = false;
+        }
         // A shorter screen first loses the lines below the cursor. Then its
         // top lines scroll away, so the cursor's line stays on the screen, as
         // it does in the terminals that show this one.
@@ -282,14 +409,13 @@ impl Screen {
             repair(line);
         }
         while self.lines.len() < history + rows {
-            self.push(Vec::new(), Style::default());
+            self.push(Line::default(), Style::default());
         }
         self.rows = rows;
         self.row = self.row.min(rows - 1);
         self.col = self.col.min(cols - 1);
         self.top = 0;
         self.bottom = rows - 1;
-        self.wrap = false;
         self.bound();
     }
     /// `keep` moves lines that leave a full-height region into scrollback.
@@ -303,7 +429,7 @@ impl Screen {
                 let line = if self.history() >= self.scrollback {
                     self.evict()
                 } else {
-                    Vec::new()
+                    Line::default()
                 };
                 self.push(line, style);
             }
@@ -315,7 +441,7 @@ impl Screen {
             for row in base + self.top..base + self.bottom {
                 self.lines.swap(row, row + 1);
             }
-            self.lines[base + self.bottom].fill(Cell::blank(style));
+            self.lines[base + self.bottom].blank(style);
         }
     }
     pub(super) fn scroll_down(&mut self, n: usize, style: Style) {
@@ -324,7 +450,7 @@ impl Screen {
             for row in (base + self.top..base + self.bottom).rev() {
                 self.lines.swap(row, row + 1);
             }
-            self.lines[base + self.top].fill(Cell::blank(style));
+            self.lines[base + self.top].blank(style);
         }
     }
     pub(super) fn newline(&mut self, style: Style) {
@@ -334,6 +460,12 @@ impl Screen {
         } else {
             self.row = (self.row + 1).min(self.rows - 1);
         }
+    }
+    /// Autowrap: the text goes on at the start of the next row.
+    fn wrap_line(&mut self, style: Style) {
+        self.line_mut(self.row).wrapped = true;
+        self.col = 0;
+        self.newline(style);
     }
     /// Whether the cell before the cursor holds a cluster, the only kind of
     /// cell a following ASCII character can join.
@@ -346,8 +478,7 @@ impl Screen {
         while !run.is_empty() {
             if self.wrap {
                 if autowrap {
-                    self.col = 0;
-                    self.newline(style);
+                    self.wrap_line(style);
                 }
                 self.wrap = false;
             }
@@ -441,8 +572,7 @@ impl Screen {
         }
         if self.wrap || width == 2 && self.col + 1 == self.cols && autowrap {
             if autowrap {
-                self.col = 0;
-                self.newline(style);
+                self.wrap_line(style);
             }
             self.wrap = false;
         }
@@ -481,6 +611,7 @@ impl Screen {
         };
         let line = self.line_mut(self.row);
         line[from..to].fill(Cell::blank(style));
+        line.wrapped &= to < line.len();
         repair(line);
     }
     pub(super) fn erase_display(&mut self, mode: u16, style: Style) {
@@ -497,7 +628,7 @@ impl Screen {
             _ => return,
         };
         for row in rows {
-            self.line_mut(row).fill(Cell::blank(style));
+            self.line_mut(row).blank(style);
         }
     }
     pub(super) fn edit_chars(&mut self, kind: u8, n: usize, style: Style) {

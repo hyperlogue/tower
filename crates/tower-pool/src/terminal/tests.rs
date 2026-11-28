@@ -398,8 +398,7 @@ fn scrollback_stays_within_the_configured_lines_and_bytes() {
     assert!(t.screens[0].bytes() <= limit.bytes as usize);
     let restored = String::from_utf8(t.restore()).unwrap();
     assert!(restored.contains("line 199") && !restored.contains("line 0\x1b"));
-    // Narrow lines fit, so only the line limit applies; wide ones kept
-    // earlier still count until they leave.
+    // Narrow lines fit, so only the line limit applies.
     t.resize(Size { rows: 4, cols: 8 });
     for n in 0..200 {
         t.process(format!("n{n}\r\n").as_bytes());
@@ -679,4 +678,73 @@ fn tab_stops_a_program_sets_are_followed_and_survive_reattach() {
     a.process(b"\x1b[1;1H\x1b[2K\t1\t2");
     assert_eq!(text(&a).lines().next(), Some("                1  2"));
     assert!(!a.limited);
+}
+#[test]
+fn a_narrower_main_screen_rewraps_its_lines_and_widening_undoes_it() {
+    let lines = |t: &Terminal| {
+        text(t)
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let place = |t: &Terminal| (t.screens[0].history(), t.screens[0].row, t.screens[0].col);
+    let mut t = terminal();
+    // A line that autowrap split, a line that fills the width, a prompt.
+    t.process(b"0123456789abcdefghij\r\nABCDEFGHIJKL\r\n$ ");
+    let wide = ["0123456789ab", "cdefghij", "ABCDEFGHIJKL", "$"];
+    assert_eq!(lines(&t), wide);
+    t.resize(Size { rows: 4, cols: 8 });
+    assert_eq!(lines(&t), ["ghij", "ABCDEFGH", "IJKL", "$"]);
+    assert_eq!(place(&t), (2, 3, 2));
+    let history = String::from_utf8(t.snapshot()).unwrap();
+    assert!(history.starts_with("\x1b[0m01234567\x1b[0m\r\n\x1b[0m89abcdef\x1b[0m\r\n"));
+    t.resize(Size { rows: 4, cols: 12 });
+    assert_eq!(lines(&t), wide);
+    assert_eq!(place(&t), (0, 3, 2));
+    // Rows that the lines above gain take up the empty rows below first.
+    let mut t = terminal();
+    t.process(b"0123456789\r\n$ ");
+    t.resize(Size { rows: 4, cols: 4 });
+    assert_eq!(lines(&t), ["0123", "4567", "89", "$"]);
+    assert_eq!(place(&t), (0, 3, 2));
+    t.resize(Size { rows: 4, cols: 12 });
+    assert_eq!(lines(&t), ["0123456789", "$", "", ""]);
+    assert_eq!(place(&t), (0, 1, 2));
+    // A wide character moves to the next row whole, and the character
+    // after a full line still follows it once there is room.
+    let mut t = terminal();
+    t.process("abc中def\r\n0123456789ab".as_bytes());
+    t.resize(Size { rows: 4, cols: 4 });
+    assert_eq!(lines(&t), ["f", "0123", "4567", "89ab"]);
+    assert_eq!(
+        String::from_utf8(t.snapshot())
+            .unwrap()
+            .matches("中")
+            .count(),
+        1
+    );
+    t.resize(Size { rows: 4, cols: 16 });
+    t.process(b"c");
+    assert_eq!(lines(&t)[..2], ["abc中def", "0123456789abc"]);
+    // Any width and back leaves the lines and the cursor as they were,
+    // with history above the screen or with empty rows below the cursor.
+    for (rows, cols) in [3, 40]
+        .into_iter()
+        .flat_map(|rows| (2..12).map(move |cols| (rows, cols)))
+    {
+        let size = |cols| Size { rows, cols };
+        let mut t = Terminal::new(size(12), Scrollback::default());
+        t.process("abc中def 0123456789abcdefghij\r\n\r\nxe\u{301}z 中文字中文字\r\n$ ".as_bytes());
+        let before = (t.snapshot(), place(&t));
+        t.resize(size(cols));
+        assert!(t.screens[0].whole(), "{rows} {cols}");
+        t.resize(size(12));
+        assert_eq!((t.snapshot(), place(&t)), before, "{rows} {cols}");
+    }
+    // The alternate screen is cut, as a program that draws it expects.
+    let mut t = terminal();
+    t.process(b"\x1b[?1049h0123456789abcdefghij");
+    t.resize(Size { rows: 4, cols: 8 });
+    assert_eq!(lines(&t), ["01234567", "cdefghij", "", ""]);
+    assert!(t.screens.iter().all(Screen::whole));
 }
