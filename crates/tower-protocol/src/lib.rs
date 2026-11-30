@@ -221,6 +221,9 @@ pub struct AllgatherInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentRecord {
     pub id: String,
+    /// Opaque registry generation of the current daemon-managed reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     pub display_name: Option<String>,
     pub node: String,
     pub harness: String,
@@ -512,12 +515,20 @@ pub struct ConversationList {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionOpenResult {
+    /// Pass this to `session.kill_if_generation` to stop only this reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]
     pub caps: Option<Capabilities>,
     pub id: String,
     pub mode: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KillIfGenerationParams {
+    pub id: String,
+    pub expected_generation: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRestartParams {

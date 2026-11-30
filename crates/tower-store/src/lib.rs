@@ -474,6 +474,7 @@ impl Store {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         record.revision = next_revision(&tx)?;
+        record.generation = Some(record.revision);
         tx.execute(
             "INSERT INTO \
              agents(id,harness,ownership,public_json,token_hash,source_seq,recovery_pending,\
@@ -586,6 +587,8 @@ impl Store {
         let ended = matches!(o.status.as_str(), "exited" | "lost");
         let before = stored.record.clone();
         let record = &mut stored.record;
+        // Adopt active reservations persisted by daemons predating generation guards.
+        record.generation.get_or_insert(record.revision);
         if !ended || o.pid.is_some() {
             record.pid = o.pid;
             record.pid_start_time = o.pid_start_time;
@@ -730,6 +733,7 @@ impl Store {
         stored.record.caps = tower_protocol::Capabilities::unavailable("starting");
         stored.record.updated_at = now;
         stored.record.revision = next_revision(&tx)?;
+        stored.record.generation = Some(stored.record.revision);
         tx.execute(
             "UPDATE agents SET pid=NULL,pid_start=NULL,ended_at=NULL,recovery_pending=1 WHERE \
              id=?1",

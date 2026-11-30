@@ -642,10 +642,23 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
         "--defer",
     ]);
     assert_eq!(deferred["id"], id, "an ended holder resumes in place");
+    let old_generation = opened["generation"].as_u64().unwrap().to_string();
+    let generation = deferred["generation"].as_u64().unwrap().to_string();
+    assert_ne!(old_generation, generation);
+    let stale = f
+        .command(&["--json", "kill", id, "--generation", &old_generation])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stale.stdout).unwrap()["error"]["data"]["code"],
+        "generation_mismatch"
+    );
     let row = f.call(&["get", id]);
     assert_eq!(row["status"], "starting");
+    assert_eq!(row["generation"], deferred["generation"]);
     assert!(row["pid"].is_null());
-    f.call(&["kill", id]);
+    f.call(&["kill", id, "--generation", &generation]);
     f.wait(id, "exited");
     let reopened = f.call(&["launch", "claude", "--resume", "native-claude-code"]);
     assert_eq!(reopened["id"], id);

@@ -220,6 +220,7 @@ impl Service {
             .map_err(storage)?;
         let record = self.store.agent(&next.id).map_err(storage)?.record;
         value(SessionOpenResult {
+            generation: record.generation,
             id: next.id,
             mode: record.mode,
             protocol: record.protocol,
@@ -432,6 +433,7 @@ impl Service {
             .map_err(|_| app("internal_error", "Cannot write session credential"))?;
         let now = now_ms();
         let record = AgentRecord {
+            generation: None,
             // The VCS observer discovers implicit checkouts after reservation.
             checkout_id: p.checkout_id,
             id: id.clone(),
@@ -504,6 +506,7 @@ impl Service {
             self.vcs.session_opened(&id);
         }
         value(SessionOpenResult {
+            generation: record.generation,
             id,
             mode: record.mode,
             protocol: record.protocol,
@@ -527,16 +530,25 @@ impl Service {
                 #[serde(default)]
                 confirm: bool,
             }
-            let p: Kill = params(&request.params)?;
-            let record = self.resolve(&p.id)?.record;
+            let (id, confirm, expected) = if request.method == "session.kill_if_generation" {
+                let p: KillIfGenerationParams = params(&request.params)?;
+                (p.id, false, Some(p.expected_generation))
+            } else {
+                let p: Kill = params(&request.params)?;
+                (p.id, p.confirm, None)
+            };
+            let record = self.resolve(&id)?.record;
             if record.ownership == "registered" {
+                if expected.is_some() {
+                    return Err(app("not_owned", "This session has no managed generation"));
+                }
                 if !record.caps.kill {
                     return Err(app(
                         "not_owned",
                         "External session has no managed stop capability",
                     ));
                 }
-                if !p.confirm {
+                if !confirm {
                     return Err(app(
                         "confirmation_required",
                         "Use --yes to stop an externally managed process",
@@ -555,9 +567,12 @@ impl Service {
                 return value(serde_json::json!({"id":record.id,"state":"signal_sent"}));
             }
             self.sync_managed().map_err(storage)?;
-            let record = self.resolve(&p.id)?.record;
+            let record = self.store.agent(&record.id).map_err(storage)?.record;
             if record.ownership != "owned" {
                 return Err(app("not_owned", "Session lifecycle is externally managed"));
+            }
+            if expected.is_some() && record.generation != expected {
+                return Err(app("generation_mismatch", "Session generation changed"));
             }
             if !record.caps.kill {
                 return Err(app(

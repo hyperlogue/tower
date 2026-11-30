@@ -98,6 +98,12 @@ enum Command {
     },
     Kill {
         id: String,
+        #[arg(
+            long,
+            conflicts_with = "yes",
+            help = "Stop only this daemon-managed generation"
+        )]
+        generation: Option<u64>,
         #[arg(long, help = "Confirm stopping an externally managed process")]
         yes: bool,
     },
@@ -814,11 +820,31 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             clipboard_stdin,
         } => attach::with_clipboard(&client, &id, clipboard, clipboard_stdin).await?,
         Command::Clipboard { command } => clipboard::run(command, &paths, &client).await?,
-        Command::Kill { id, yes } => print_json(
-            &client
-                .call("session.kill", &serde_json::json!({"id":id,"confirm":yes}))
-                .await?,
-        )?,
+        Command::Kill {
+            id,
+            yes,
+            generation,
+        } => {
+            let result = match generation {
+                Some(expected_generation) => {
+                    client
+                        .call(
+                            "session.kill_if_generation",
+                            &KillIfGenerationParams {
+                                id,
+                                expected_generation,
+                            },
+                        )
+                        .await?
+                }
+                None => {
+                    client
+                        .call("session.kill", &serde_json::json!({"id":id,"confirm":yes}))
+                        .await?
+                }
+            };
+            print_json(&result)?;
+        }
         Command::Restart {
             id,
             mode,

@@ -326,6 +326,16 @@ fn unmanaged_protocol_metadata_does_not_grant_management_or_terminal_capabilitie
         .unwrap();
         let record = store.agent(r["id"].as_str().unwrap()).unwrap().record;
         assert_eq!(record.ownership, "registered");
+        assert_eq!(record.generation, None);
+        assert_eq!(
+            code(call(
+                &s,
+                "session.kill_if_generation",
+                serde_json::json!({"id":record.id,"expected_generation":1,"confirm":true}),
+                human()
+            )),
+            "not_owned"
+        );
         assert_eq!(record.protocol.as_deref(), Some(protocol));
         assert!(!record.caps.attach && !record.caps.snapshot && !record.caps.kill);
         assert_eq!(
@@ -430,6 +440,77 @@ fn code(result: std::result::Result<serde_json::Value, RpcError>) -> String {
     result.unwrap_err().data.code
 }
 #[test]
+fn guarded_kill_uses_the_open_receipt_and_spares_resumed_or_restarted_workers() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("terminal", store.clone()));
+    backend.resumes.store(true, Ordering::Relaxed);
+    install(&mut s, "terminal", vec![backend]);
+    let first = call(
+        &s,
+        "session.open",
+        serde_json::json!({"harness":"test-agent","cwd":"~/work","terminal":{"defer":true}}),
+        human(),
+    )
+    .unwrap();
+    let id = first["id"].as_str().unwrap();
+    let first_generation = first["generation"].as_u64().unwrap();
+    let guarded = |s: &Service, generation| {
+        call(
+            s,
+            "session.kill_if_generation",
+            serde_json::json!({"id":id,"expected_generation":generation}),
+            human(),
+        )
+    };
+    let target = serde_json::json!({"id":id});
+    // A deferred launch can be closed using only its open receipt.
+    assert_eq!(
+        code(call(
+            &s,
+            "session.kill_if_generation",
+            target.clone(),
+            human()
+        )),
+        "invalid_params"
+    );
+    guarded(&s, first_generation).unwrap();
+    assert_eq!(store.agent(id).unwrap().record.status, "exited");
+
+    let resumed = call(&s, "session.resume", target.clone(), human()).unwrap();
+    let second_generation = resumed["generation"].as_u64().unwrap();
+    assert_eq!(resumed["id"], id);
+    assert_ne!(second_generation, first_generation);
+    call(
+        &s,
+        "session.tags.patch",
+        serde_json::json!({"id":id,"add":["kept"]}),
+        human(),
+    )
+    .unwrap();
+    let restored =
+        Service::new(s.paths.clone(), store.clone(), "test", s.backends.clone()).unwrap();
+    restored.recover_registry().unwrap();
+    assert_eq!(
+        code(guarded(&restored, first_generation)),
+        "generation_mismatch"
+    );
+    let active = store.agent(id).unwrap().record;
+    assert_eq!(active.status, "idle");
+    assert_eq!(active.generation, Some(second_generation));
+    assert!(active.revision > second_generation);
+    assert!(store.managed_session(id).unwrap().auto_resume);
+
+    let restarted = call(&restored, "session.restart", target, human()).unwrap();
+    let third_generation = restarted["generation"].as_u64().unwrap();
+    assert_ne!(third_generation, second_generation);
+    assert_eq!(
+        code(guarded(&restored, second_generation)),
+        "generation_mismatch"
+    );
+    guarded(&restored, third_generation).unwrap();
+    assert_eq!(store.agent(id).unwrap().record.status, "exited");
+}
+#[test]
 fn a_session_that_is_slow_to_stop_holds_up_no_other_request() {
     let (_dir, store, mut s) = setup();
     let backend = Arc::new(TestBackend::new("terminal", store.clone()));
@@ -439,8 +520,16 @@ fn a_session_that_is_slow_to_stop_holds_up_no_other_request() {
     s.maintain().unwrap();
     let id = |id: &str| serde_json::json!({"id":id});
     let (entered, release) = backend.hold();
+    let generation = store.agent(&slow).unwrap().record.generation.unwrap();
     std::thread::scope(|scope| {
-        let kill = scope.spawn(|| call(&s, "session.kill", id(&slow), human()));
+        let kill = scope.spawn(|| {
+            call(
+                &s,
+                "session.kill_if_generation",
+                serde_json::json!({"id":slow,"expected_generation":generation}),
+                human(),
+            )
+        });
         entered.recv().unwrap();
         // Other requests and maintenance are served while it stops.
         call(

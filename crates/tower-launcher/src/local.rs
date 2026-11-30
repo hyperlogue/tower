@@ -248,6 +248,7 @@ impl Local {
             .filter(|(generation, _)| *generation == state.generation)
             .map(|(_, seq)| seq);
         Ok(AgentRecord {
+            generation: None,
             display_name: state.display_name,
             node: "local".into(),
             harness: state.harness.id().into(),

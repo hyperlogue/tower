@@ -3,6 +3,7 @@ use tower_protocol::{Capabilities, Secret};
 
 fn record(id: &str, native: Option<&str>, pid: Option<u32>) -> AgentRecord {
     AgentRecord {
+        generation: None,
         checkout_id: None,
         id: id.into(),
         display_name: None,
@@ -473,6 +474,49 @@ fn managed_metadata_distinguishes_no_title_observation_from_cleared_title() {
     assert_eq!(store.agent("managed").unwrap().record.display_name, None);
 }
 
+#[test]
+fn existing_managed_reservations_get_a_stable_generation_on_observation() {
+    let (_dir, store) = setup();
+    let mut original = record("managed", None, None);
+    original.ownership = "owned".into();
+    original.protocol = Some("terminal".into());
+    let session = ManagedSession {
+        id: original.id.clone(),
+        protocol: "terminal".into(),
+        binding: Value::Null,
+        launch: None,
+        auto_resume: false,
+    };
+    store.create_managed(original, b"hash", &session).unwrap();
+    store.lock().unwrap().execute(
+        "UPDATE agents SET public_json=json_remove(public_json, '$.generation') WHERE id='managed'", []
+    ).unwrap();
+    assert_eq!(store.agent("managed").unwrap().record.generation, None);
+    let mut observation = Observation {
+        id: session.id.clone(),
+        binding: None,
+        status: "idle".into(),
+        pid: None,
+        pid_start_time: None,
+        caps: Capabilities::unavailable("fixture"),
+        terminal: None,
+        recovery_pending: false,
+        metadata: Default::default(),
+    };
+    store
+        .observe_managed("terminal", observation.clone(), 200)
+        .unwrap();
+    let generation = store.agent("managed").unwrap().record.generation.unwrap();
+    observation.status = "working".into();
+    store.observe_managed("terminal", observation, 201).unwrap();
+    assert_eq!(
+        store.agent("managed").unwrap().record.generation,
+        Some(generation)
+    );
+    store.replace_managed(&session, None, 201).unwrap();
+    let replacement = store.agent("managed").unwrap().record.generation.unwrap();
+    assert_ne!(replacement, generation);
+}
 #[test]
 fn a_repeated_report_writes_nothing_until_the_record_goes_unseen() {
     let (_dir, s) = setup();

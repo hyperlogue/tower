@@ -648,6 +648,7 @@ impl Service {
         );
         let token = secret().map_err(|_| app("internal_error", "Random source unavailable"))?;
         let mut candidate = AgentRecord {
+            generation: None,
             checkout_id: None,
             id: id.clone(),
             display_name: p.display_name,
@@ -861,7 +862,7 @@ impl Service {
     ) -> std::result::Result<Value, RpcError> {
         let method = request.method.as_str();
         let result = match method {
-            "session.kill" => self.kill(request, peer),
+            "session.kill" | "session.kill_if_generation" => self.kill(request, peer),
             "session.restart" => self.restart(request, peer),
             "acp.close" => self.local_acp_close(request, peer),
             _ => self.dispatch_inner(request, peer),
@@ -923,7 +924,10 @@ impl Service {
     /// Whether `method` stops a session, and so waits for its processes.
     /// [`Self::dispatch`] answers these without holding the lock throughout.
     pub(crate) fn stops(method: &str) -> bool {
-        matches!(method, "session.kill" | "session.restart" | "acp.close")
+        matches!(
+            method,
+            "session.kill" | "session.kill_if_generation" | "session.restart" | "acp.close"
+        )
     }
     /// Takes the mutation lock. A request holds it while it reads and writes
     /// the registry. It does not hold it while it waits for something slow in
@@ -1128,6 +1132,7 @@ impl Service {
                     "daemon.control.v1".into(),
                     "events.registry.v1".into(),
                     "sessions.managed.v1".into(),
+                    "sessions.kill-if-generation.v1".into(),
                     "clipboard.images.v1".into(),
                     "checkouts.v1".into(),
                     "vcs.checked-operations.v1".into(),

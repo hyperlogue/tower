@@ -102,6 +102,13 @@ tower-cli agents conversations --mode app-server
 tower-cli attach SESSION_ID
 ```
 
+For an automated close, save `id` and `generation` from `tower-cli --json launch`
+and pass both to `tower-cli kill SESSION_ID --generation GENERATION`. Resume and
+restart keep the session ID and assign a fresh generation. A delayed close for
+the previous generation returns `generation_mismatch`. RPC clients can use
+`session.kill_if_generation` with `id` and `expected_generation` when `hello`
+advertises `sessions.kill-if-generation.v1`.
+
 `agents conversations --mode native` reads the host’s Codex rollouts. Omitting
 `--mode` includes both Codex sources. RPC clients can check `hello` for
 `sessions.conversations-mode.v1` before passing `mode` to `conversation.list`.

@@ -665,6 +665,12 @@ impl Service {
                 if serde_json::to_value(&old.binding).ok()
                     != serde_json::to_value(&session.binding).ok()
                 {
+                    if self.stopping().contains(&session.id) {
+                        return Err(app(
+                            "session_busy",
+                            "Another request is stopping this session",
+                        ));
+                    }
                     self.store
                         .replace_managed(
                             &session,
@@ -692,6 +698,7 @@ impl Service {
                 let mut caps = Capabilities::unavailable("protocol_control_required");
                 caps.kill = true;
                 let record = AgentRecord {
+                    generation: None,
                     checkout_id: None,
                     id: session.id.clone(),
                     display_name: None,
