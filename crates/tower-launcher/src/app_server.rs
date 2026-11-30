@@ -528,6 +528,27 @@ async fn bridge(
     // another connection selects a conversation and its pending requests finish.
     let mut selection = shared.selection.subscribe();
     loop {
+        // A metadata-only resume has already been forwarded to the TUI. Read
+        // its most recent turn summaries on the existing connection in parallel
+        // with normal traffic, without entering the mutation/cleanup barrier.
+        if let Some(request) = monitor.next_prompt_page() {
+            let owned =
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(owner, thread)| {
+                        *owner == connection && monitor.thread.as_deref() == Some(thread.as_str())
+                    });
+            if !owned
+                || shared.paused.load(Ordering::Acquire)
+                || send(&mut upstream, &request).await.is_err()
+            {
+                monitor.history = None;
+            }
+        }
         tokio::select! {
             _ = selection.changed(), if !client_open => {}
             Some(submission) = submissions.recv() => {
@@ -571,7 +592,7 @@ async fn bridge(
                         let key = rpc_key(&id)?;
                         if id
                             .as_str()
-                            .is_some_and(|id| id.starts_with("tower:message:"))
+                            .is_some_and(|id| id.starts_with("tower:message:") || id.starts_with(PROMPT_LOOKUP))
                         {
                             return Err(io::Error::other("Reserved relay request ID"));
                         }
@@ -661,7 +682,7 @@ async fn bridge(
                             }
                         }
                         if let Some(event) = monitor.observe(&value, false) {
-                            publish(&events, event).await?;
+                            publish(&events, &shared.state, connection, event).await?;
                         }
                         if let Some(method) = method
                             && !id.is_null()
@@ -699,6 +720,12 @@ async fn bridge(
                 };
                 let key = rpc_key(&value["id"])?;
                 if value.get("method").is_none() {
+                    if let Some(id) = value["id"].as_str().filter(|id| id.starts_with(PROMPT_LOOKUP)) {
+                        if let Some(event) = monitor.prompt_page(id, &value["result"]) {
+                            publish(&events, &shared.state, connection, event).await?;
+                        }
+                        continue;
+                    }
                     if let Some(reply) = value["id"].as_str().and_then(|id| messages.remove(id)) {
                         shared
                             .state
@@ -727,7 +754,7 @@ async fn bridge(
                             ))
                         };
                         if let Some(event) = monitor.observe(&value, true) {
-                            publish(&events, event).await?;
+                            publish(&events, &shared.state, connection, event).await?;
                         }
                         let _ = reply.send(result);
                         continue;
@@ -770,7 +797,7 @@ async fn bridge(
                         state.pending.remove(&(connection, key));
                     }
                     if let Some(event) = event {
-                        publish(&events, event).await?;
+                        publish(&events, &shared.state, connection, event).await?;
                     }
                 } else {
                     let selected = shared
@@ -803,7 +830,7 @@ async fn bridge(
                         native_requests.insert(key);
                     }
                     if let Some(event) = monitor.observe(&value, true) {
-                        publish(&events, event).await?;
+                        publish(&events, &shared.state, connection, event).await?;
                     }
                 }
                 if client_open && send(&mut client, &value).await.is_err() {
@@ -824,15 +851,82 @@ async fn bridge(
         }
     }
 }
-async fn publish(events: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(2), events.send(event))
+async fn publish(
+    events: &mpsc::Sender<AgentEvent>,
+    state: &Mutex<State>,
+    connection: u64,
+    event: AgentEvent,
+) -> io::Result<()> {
+    let permit = tokio::time::timeout(Duration::from_secs(2), events.reserve())
         .await
         .map_err(|_| io::Error::other("Codex observation queue is full"))?
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    // A superseded relay may still receive the same thread's live or history
+    // messages. Check ownership after waiting for queue capacity.
+    let state = state.lock().unwrap();
+    if (event.prompt.is_none() && event.kind != events::EventKind::Ready)
+        || state.selected.as_ref().is_some_and(|(owner, id)| {
+            *owner == connection && event.native_id.as_deref() == Some(id.as_str())
+        })
+    {
+        permit.send(event);
+    }
+    Ok(())
 }
+struct Selection {
+    fresh: bool,
+    ascending: bool,
+}
+
+const PROMPT_LOOKUP: &str = "tower:prompt:";
+const PROMPT_PAGE_SIZE: u8 = 4;
+const MAX_PROMPT_PAGES: u8 = 32;
+
+#[derive(Default)]
+struct PromptHistory {
+    pending: Option<String>,
+    cursor: Option<String>,
+    pages: u8,
+}
+
+// Expect newest-first turns and chronological items within a turn. An unloaded
+// turn could contain a newer prompt than any of the remaining history.
+fn latest_prompt<'a>(turns: impl Iterator<Item = &'a Value>) -> Option<String> {
+    for turn in turns {
+        if turn["itemsView"] == "notLoaded" {
+            return None;
+        }
+        if let Some(text) = turn["items"].as_array()?.iter().rev().find_map(user_prompt) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn selection_prompt(result: &Value, ascending: bool) -> Option<String> {
+    if let Some(prompt) = result["thread"]["turns"]
+        .as_array()
+        .and_then(|turns| latest_prompt(turns.iter().rev()))
+    {
+        return Some(prompt);
+    }
+    let page = &result["initialTurnsPage"];
+    let turns = page["data"].as_array()?;
+    if ascending {
+        if !page["nextCursor"].is_null() {
+            return None;
+        }
+        latest_prompt(turns.iter().rev())
+    } else {
+        latest_prompt(turns.iter())
+    }
+}
+
 #[derive(Default)]
 struct Monitor {
-    pending: BTreeMap<String, String>,
+    pending: BTreeMap<String, Selection>,
+    history: Option<PromptHistory>,
+    next_lookup: u64,
     approvals: BTreeSet<String>,
     turns: BTreeSet<String>,
     thread: Option<String>,
@@ -851,7 +945,14 @@ impl Monitor {
                         && value["params"]["ephemeral"] == true
                         && value["params"]["threadId"].as_str() == self.thread.as_deref())
                 {
-                    self.pending.insert(key.clone(), method.into());
+                    self.pending.insert(
+                        key.clone(),
+                        Selection {
+                            fresh: method == "thread/start",
+                            ascending: value["params"]["initialTurnsPage"]["sortDirection"]
+                                == "asc",
+                        },
+                    );
                 } else if method == "turn/start"
                     && value["params"]["threadId"].as_str() == self.thread.as_deref()
                     && self.turns.len() < 64
@@ -875,8 +976,9 @@ impl Monitor {
                 }
                 return None;
             }
-            let method = self.pending.remove(&key)?;
-            let thread = &value["result"]["thread"];
+            let result = &value["result"];
+            let Selection { fresh, ascending } = self.pending.remove(&key)?;
+            let thread = &result["thread"];
             let id = thread["id"].as_str().filter(|s| events::native_id(s))?;
             if background(thread) {
                 return None;
@@ -892,10 +994,14 @@ impl Monitor {
                 payload["effort"] = effort.clone();
             }
             let mut event = self.event("SessionStart", payload)?;
+            if !fresh {
+                event.prompt = selection_prompt(result, ascending);
+            }
+            self.history = (!fresh && event.prompt.is_none()).then(PromptHistory::default);
             event.authoritative_status = status(&thread["status"]);
             event.resumable = Some(
                 !self.ephemeral
-                    && method != "thread/start"
+                    && !fresh
                     && thread["path"].as_str().is_some_and(|path| !path.is_empty()),
             );
             return Some(event);
@@ -956,7 +1062,14 @@ impl Monitor {
             }
             "item/started" | "item/completed" => {
                 let kind = p["item"]["type"].as_str()?;
-                if matches!(kind, "agentMessage" | "userMessage" | "reasoning") {
+                if kind == "userMessage" {
+                    let prompt = user_prompt(&p["item"])?;
+                    let mut event = self.event("metadata", json!({}))?;
+                    event.prompt = Some(prompt);
+                    self.history = None;
+                    return Some(event);
+                }
+                if matches!(kind, "agentMessage" | "reasoning") {
                     return None;
                 }
                 self.event(
@@ -971,10 +1084,63 @@ impl Monitor {
             _ => None,
         }
     }
+    fn next_prompt_page(&mut self) -> Option<Value> {
+        let history = self.history.as_mut()?;
+        if history.pending.is_some() {
+            return None;
+        }
+        let id = format!("{PROMPT_LOOKUP}{}", self.next_lookup);
+        self.next_lookup += 1;
+        history.pending = Some(id.clone());
+        history.pages += 1;
+        Some(json!({"id":id,"method":"thread/turns/list","params":{
+            "threadId":self.thread, "sortDirection":"desc","limit":PROMPT_PAGE_SIZE,"cursor":history.cursor
+        }}))
+    }
+
+    fn prompt_page(&mut self, id: &str, result: &Value) -> Option<AgentEvent> {
+        if self.history.as_ref()?.pending.as_deref() != Some(id) {
+            return None;
+        }
+        let mut history = self.history.take()?;
+        let turns = result["data"].as_array()?;
+        if let Some(prompt) = latest_prompt(turns.iter()) {
+            let mut event = self.event("metadata", json!({}))?;
+            event.prompt = Some(prompt);
+            return Some(event);
+        }
+        let next = result["nextCursor"].as_str()?;
+        if !turns.is_empty()
+            && !turns
+                .iter()
+                .any(|turn| turn["itemsView"] == "notLoaded" || !turn["items"].is_array())
+            && history.pages < MAX_PROMPT_PAGES
+            && !next.is_empty()
+            && Some(next) != history.cursor.as_deref()
+        {
+            history.cursor = Some(next.to_owned());
+            history.pending = None;
+            self.history = Some(history);
+        }
+        None
+    }
+
     fn event(&self, name: &str, mut payload: Value) -> Option<AgentEvent> {
         payload["session_id"] = json!(self.thread);
         events::parse(Harness::Codex, name, &serde_json::to_vec(&payload).ok()?).ok()
     }
+}
+fn user_prompt(item: &Value) -> Option<String> {
+    if item["type"] != "userMessage" {
+        return None;
+    }
+    events::prompt_line(
+        item["content"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str()),
+    )
 }
 fn background(value: &Value) -> bool {
     value["threadSource"]
@@ -1026,6 +1192,140 @@ mod tests {
             None
         ));
     }
+    fn prompt_turn(text: &str) -> Value {
+        json!({"items":[{"type":"userMessage","content":[{"type":"text","text":"earlier item"}]},
+            {"type":"userMessage","content":[{"type":"text","text":text}]},
+            {"type":"agentMessage","text":"assistant output"}]})
+    }
+
+    #[test]
+    fn selection_restores_the_latest_text_from_inline_or_paginated_turns() {
+        for (method, layout) in [
+            ("thread/fork", "inline"),
+            ("thread/resume", "inline"),
+            ("thread/resume", "asc"),
+            ("thread/resume", "desc"),
+        ] {
+            let mut monitor = Monitor::default();
+            let mut request = json!({"id":1,"method":method,"params":{"threadId":"root"}});
+            let mut result = json!({"thread":{"id":"root","status":{"type":"idle"}}});
+            let mut turns = vec![prompt_turn("old prompt"), prompt_turn("latest prompt")];
+            if layout == "inline" {
+                result["thread"]["turns"] = json!(turns);
+            } else {
+                request["params"]["initialTurnsPage"] = json!({});
+                if layout == "asc" {
+                    request["params"]["initialTurnsPage"]["sortDirection"] = json!("asc");
+                } else {
+                    turns.reverse();
+                }
+                result["initialTurnsPage"] = json!({"data":turns});
+            }
+            monitor.observe(&request, false);
+            let event = monitor
+                .observe(&json!({"id":1,"result":result}), true)
+                .unwrap();
+            assert_eq!(event.prompt.as_deref(), Some("latest prompt"));
+            assert_eq!(event.authoritative_status.as_deref(), Some("idle"));
+            assert!(monitor.next_prompt_page().is_none());
+        }
+        let partial = json!({"initialTurnsPage":{"data":[prompt_turn("old")],"nextCursor":"more"}});
+        assert!(selection_prompt(&partial, true).is_none());
+    }
+
+    #[test]
+    fn metadata_only_selections_fetch_the_latest_text_and_cancel_stale_lookups() {
+        let mut monitor = Monitor::default();
+        let select = |monitor: &mut Monitor, thread: &str| {
+            monitor.observe(
+                &json!({"id":1,"method":"thread/resume","params":{"threadId":thread}}),
+                false,
+            );
+            let selection = monitor
+                .observe(
+                    &json!({"id":1,"result":{"thread":{"id":thread,"status":{"type":"idle"}}}}),
+                    true,
+                )
+                .unwrap();
+            assert!(selection.prompt.is_none());
+            let lookup = monitor.next_prompt_page().unwrap();
+            assert_eq!(lookup["params"]["threadId"], thread);
+            assert_eq!(lookup["params"]["sortDirection"], "desc");
+            assert!(lookup["params"]["cursor"].is_null());
+            assert!(monitor.next_prompt_page().is_none());
+            lookup["id"].as_str().unwrap().to_owned()
+        };
+        let result = json!({"data":[prompt_turn("latest text"),prompt_turn("older text")]});
+        let first = select(&mut monitor, "root");
+        assert!(
+            monitor
+                .prompt_page(
+                    &first,
+                    &json!({"data":[{"items":[{"type":"reasoning"}]}],"nextCursor":"older"})
+                )
+                .is_none()
+        );
+        let next = monitor.next_prompt_page().unwrap();
+        assert_eq!(next["params"]["cursor"], "older");
+        let restored = monitor
+            .prompt_page(next["id"].as_str().unwrap(), &result)
+            .unwrap();
+        assert_eq!(restored.prompt.as_deref(), Some("latest text"));
+        assert_eq!(restored.kind, events::EventKind::Metadata);
+        assert!(monitor.next_prompt_page().is_none());
+
+        let old = select(&mut monitor, "root");
+        let current = select(&mut monitor, "replacement");
+        assert!(monitor.prompt_page(&old, &result).is_none());
+        let item = prompt_turn("now")["items"][1].clone();
+        let live = monitor
+            .observe(
+                &json!({"method":"item/started","params":{"threadId":"replacement","item":item}}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(live.prompt.as_deref(), Some("now"));
+        assert!(monitor.prompt_page(&current, &result).is_none());
+        assert!(monitor.next_prompt_page().is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_from_a_superseded_relay_cannot_replace_the_selected_prompt() {
+        let state = Mutex::new(State {
+            selected: Some((0, "root".into())),
+            ..Default::default()
+        });
+        let (events, mut received) = mpsc::channel(1);
+        let monitor = Monitor {
+            thread: Some("root".into()),
+            ..Default::default()
+        };
+        let make_event = |text: &str| {
+            let mut event = monitor.event("metadata", json!({})).unwrap();
+            event.prompt = Some(text.into());
+            event
+        };
+        publish(&events, &state, 0, make_event("first"))
+            .await
+            .unwrap();
+        let mut waiting = Box::pin(publish(&events, &state, 0, make_event("stale")));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        state.lock().unwrap().selected = Some((1, "root".into()));
+        assert_eq!(
+            received.recv().await.unwrap().prompt.as_deref(),
+            Some("first")
+        );
+        waiting.await.unwrap();
+        assert!(received.try_recv().is_err());
+        publish(&events, &state, 1, make_event("current"))
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap().prompt.as_deref(),
+            Some("current")
+        );
+    }
+
     #[test]
     fn rewind_unload_and_reload_follow_only_the_selected_thread() {
         for method in ["thread/closed", "thread/status/changed"] {
@@ -1396,6 +1696,7 @@ mod tests {
                 {"id":"foreign-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"foreign"}},
                 {"id":"owned-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"owned"}}
             ]}),
+            "thread/turns/list"=>json!({"error":{"code":-32601,"message":"Unknown method"}}),
             _=>panic!("unexpected fixture method"),
         }).await;
         let root = Directory::new();
@@ -1461,9 +1762,72 @@ mod tests {
                 .iter()
                 .any(|value| value["id"] == "foreign-approval")
         );
+        // A server without history paging can continue serving the terminal;
+        // the relay consumes its internal error before forwarding the next reply.
+        send(
+            &mut client,
+            &json!({"id":3,"method":"thread/read","params":{"threadId":"owned"}}),
+        )
+        .await
+        .unwrap();
+        let Message::Text(reply) = client.next().await.unwrap().unwrap() else {
+            panic!("missing thread read")
+        };
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 3);
+        assert!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v["method"] == "thread/turns/list")
+        );
+
         worker.abort();
         let _ = worker.await;
     }
+    #[test]
+    fn user_message_items_report_only_the_selected_threads_prompt() {
+        let mut monitor = Monitor {
+            thread: Some("root".into()),
+            ..Default::default()
+        };
+        let item = json!({"type":"userMessage","content":[
+            {"type":"image","url":"data:image/png;base64,fixture"},
+            {"type":"text","text":"  fix\n"},
+            {"type":"mention","text":"private label"},
+            {"type":"text","text":format!("the\t{}", "界".repeat(600))}
+        ]});
+        let notification = |method: &str, thread: &str, item: &Value| json!({"method":method,"params":{"threadId":thread,"item":item}});
+        for method in ["item/started", "item/completed"] {
+            assert!(
+                monitor
+                    .observe(&notification(method, "child", &item), true)
+                    .is_none()
+            );
+            let event = monitor
+                .observe(&notification(method, "root", &item), true)
+                .unwrap();
+            assert_eq!(event.kind, events::EventKind::Metadata);
+            assert_eq!(
+                event.prompt.unwrap(),
+                format!("fix the {}", "界".repeat(492))
+            );
+            for ignored in [
+                json!({"type":"userMessage","content":[{"type":"image","url":"image"}]}),
+                json!({"type":"userMessage","content":[{"type":"text","text":" \t " }]}),
+                json!({"type":"agentMessage","text":"assistant output"}),
+                json!({"type":"reasoning","summary":["internal"]}),
+            ] {
+                assert!(
+                    monitor
+                        .observe(&notification(method, "root", &ignored), true)
+                        .is_none()
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_successful_foreground_thread_selection_can_change_identity() {
         let mut m = Monitor::default();

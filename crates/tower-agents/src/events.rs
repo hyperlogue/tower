@@ -75,18 +75,24 @@ const PROMPT_CHARS: usize = 500;
 const COMMAND_CHARS: usize = 200;
 const COMMANDS: usize = 16;
 /// One display line: whitespace and control runs become single spaces.
-pub(crate) fn line(text: &str, max: usize) -> Option<String> {
-    let mut words = text.split(|c: char| c.is_whitespace() || c.is_control());
-    let joined = words
-        .by_ref()
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!joined.is_empty()).then(|| joined.chars().take(max).collect())
+fn line<'a>(parts: impl IntoIterator<Item = &'a str>, max: usize) -> Option<String> {
+    let text: String = parts
+        .into_iter()
+        .flat_map(|part| part.split(|c: char| c.is_whitespace() || c.is_control()))
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(max)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+/// A bounded prompt preview, including when a client sends several text parts.
+pub fn prompt_line<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    line(parts, PROMPT_CHARS)
 }
 /// The commands of live background jobs, bounded for a state file.
 pub(crate) fn commands<'a>(found: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut commands: Vec<_> = found.filter_map(|c| line(c, COMMAND_CHARS)).collect();
+    let mut commands: Vec<_> = found.filter_map(|c| line([c], COMMAND_CHARS)).collect();
     commands.sort();
     commands.dedup();
     commands.truncate(COMMANDS);
@@ -243,7 +249,7 @@ pub fn parse(harness: Harness, name: &str, bytes: &[u8]) -> Result<AgentEvent, &
         prompt: matches!(name, "UserPromptSubmit" | "prompt-submit")
             .then(|| value.get("prompt").and_then(Value::as_str))
             .flatten()
-            .and_then(|prompt| line(prompt, PROMPT_CHARS)),
+            .and_then(|prompt| prompt_line([prompt])),
         background_commands: None,
         continuing: value.get("will_continue").and_then(Value::as_bool) == Some(true)
             || value.get("will_retry").and_then(Value::as_bool) == Some(true),
@@ -290,7 +296,7 @@ pub fn apply(state: &mut RuntimeState, mut event: AgentEvent, now: u64) {
     clean(&mut event.effort, 64);
     clean(&mut event.tool, 128);
     clean(&mut event.tool_id, 256);
-    event.prompt = event.prompt.and_then(|p| line(&p, PROMPT_CHARS));
+    event.prompt = event.prompt.and_then(|p| prompt_line([p.as_str()]));
     event.background_commands = event
         .background_commands
         .map(|found| commands(found.iter().map(String::as_str)));
