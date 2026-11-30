@@ -488,9 +488,19 @@ impl Store {
 
     pub fn create_managed(
         &self,
+        record: AgentRecord,
+        hash: &[u8],
+        session: &ManagedSession,
+    ) -> Result<()> {
+        self.create_managed_by(record, hash, session, None)
+    }
+
+    pub fn create_managed_by(
+        &self,
         mut record: AgentRecord,
         hash: &[u8],
         session: &ManagedSession,
+        creator: Option<&str>,
     ) -> Result<()> {
         if record.ownership != "owned"
             || record.id != session.id
@@ -529,9 +539,45 @@ impl Store {
                     .transpose()?
             ],
         )?;
+        if let Some(creator) = creator {
+            tx.execute(
+                "INSERT INTO session_creators(child,creator) VALUES(?1,?2)",
+                params![session.id, creator],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
+    pub fn session_grants(&self, id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut query =
+            conn.prepare_cached("SELECT scope FROM session_grants WHERE agent=?1 ORDER BY scope")?;
+        Ok(query
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn edit_session_grants(&self, id: &str, scopes: &[String], add: bool) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let sql = if add {
+            "INSERT INTO session_grants(agent,scope) VALUES(?1,?2) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM session_grants WHERE agent=?1 AND scope=?2"
+        };
+        for scope in scopes {
+            tx.execute(sql, params![id, scope])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn created_session(&self, creator: &str, child: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_creators WHERE creator=?1 AND child=?2)",
+            params![creator, child],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn managed_session(&self, id: &str) -> Result<ManagedSession> {
         let conn = self.lock()?;
         let row = conn

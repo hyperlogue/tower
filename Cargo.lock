@@ -2089,6 +2089,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "tower-agents",
  "tower-allgather",
  "tower-clipboard",
  "tower-pal",

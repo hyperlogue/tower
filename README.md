@@ -102,6 +102,27 @@ tower-cli agents conversations --mode app-server
 tower-cli attach SESSION_ID
 ```
 
+Session targets accept a Tower ID, a unique Tower ID prefix, or
+`<harness>:<native-session-id>`. The native ID is matched in full.
+For example, `tower-cli get "claude:$NATIVE_ID"` looks up the Claude session.
+
+An operator can grant a live session permission to start and control its own
+children. The session uses its existing Tower agent credential.
+
+```sh
+tower-cli grants add "claude:$NATIVE_ID" terminal:control acp:control
+tower-cli grants list "claude:$NATIVE_ID"
+# Inside the granted session, start a fresh terminal and leave it unattached.
+tower-cli launch claude --protocol terminal --cwd "$PWD"
+# From the operator's shell, revoke terminal control.
+tower-cli grants revoke "claude:$NATIVE_ID" terminal:control
+```
+
+Terminal control permits launching and stopping terminal children. ACP control
+permits opening and using the caller's own ACP connections. Revocation takes
+effect on subsequent requests. Running children keep running. Grants end with
+the registration or managed generation, and children need their own grants.
+
 For an automated close, save `id` and `generation` from `tower-cli --json launch`
 and pass both to `tower-cli kill SESSION_ID --generation GENERATION`. Resume and
 restart keep the session ID and assign a fresh generation. A delayed close for

@@ -1828,3 +1828,48 @@ fn daemon_status_names_its_socket_for_a_client_that_connects_there() {
         "connect_at never starts a daemon"
     );
 }
+
+#[test]
+fn terminal_grant_by_native_selector_starts_an_unattached_child() {
+    let f = Fixture::new();
+    let parent = f.call(&[
+        "rpc",
+        "agent.register",
+        r#"{"harness":"claude-code","native_session_id":"parent:thread","cwd":"~/"}"#,
+    ]);
+    let selector = "claude:parent:thread";
+    assert_eq!(f.call(&["get", selector])["id"], parent["id"]);
+    let as_parent = |args: &[&str]| {
+        f.command(&["--json"])
+            .args(args)
+            .env("TOWER_AGENT_TOKEN", parent["token"].as_str().unwrap())
+            .output()
+            .unwrap()
+    };
+    let launch = ["launch", "claude", "--protocol", "terminal", "--headless"];
+    assert!(!as_parent(&launch).status.success());
+    let grant = ["grants", "add", selector, "terminal:control"];
+    assert!(!as_parent(&grant).status.success());
+    f.call(&grant);
+    assert_eq!(f.call(&grant)["scopes"], json!(["terminal:control"]));
+    let child = as_parent(&launch);
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let opened: Value = serde_json::from_slice(&child.stdout).unwrap();
+    let id = opened["id"].as_str().unwrap();
+    let child = f.call(&["get", id]);
+    assert_eq!(opened["caps"]["attach"], false);
+    assert_eq!(child["caps"]["attach"], true);
+    assert_eq!(child["attach_count"], 0);
+    assert_eq!(child["cwd"], "~");
+    assert_eq!(f.call(&["grants", "list", id])["scopes"], json!([]));
+    assert!(!as_parent(&["kill", selector]).status.success());
+    f.call(&["grants", "revoke", selector, "terminal:control"]);
+    assert!(!as_parent(&launch).status.success());
+    assert!(!as_parent(&["kill", id]).status.success());
+    f.call(&grant);
+    assert!(as_parent(&["kill", id]).status.success());
+}

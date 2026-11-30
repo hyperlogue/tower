@@ -367,3 +367,37 @@ async fn acp_catalog_and_sessions_do_not_advertise_managed_codex_controls() {
     assert_eq!(record["caps"]["resume"], false);
     f.rpc("acp.close", opened);
 }
+
+#[test]
+fn acp_grant_controls_only_the_callers_connections_until_revoked() {
+    let f = Fixture::new();
+    let parent = f.rpc(
+        "agent.register",
+        json!({"harness":"codex","native_session_id":"parent","cwd":"~/"}),
+    );
+    let as_parent = |method: &str, params: &Value| {
+        f.command(&["--json", "rpc", method, &params.to_string()])
+            .env("TOWER_AGENT_TOKEN", parent["token"].as_str().unwrap())
+            .output()
+            .unwrap()
+    };
+    let open = json!({"harness":"fixture","cwd":f.root.path()});
+    let sibling = f.rpc("acp.open", open.clone());
+    assert!(!as_parent("acp.open", &open).status.success());
+    let edit = json!({"id":"codex:parent","scopes":["acp:control"]});
+    f.rpc("session.grants.add", edit.clone());
+    let child = as_parent("acp.open", &open);
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let child: Value = serde_json::from_slice(&child.stdout).unwrap();
+    assert!(as_parent("acp.poll", &child).status.success());
+    assert!(!as_parent("acp.poll", &sibling).status.success());
+    f.rpc("session.grants.revoke", edit);
+    assert!(!as_parent("acp.close", &child).status.success());
+    for view in [child, sibling] {
+        f.rpc("acp.close", view);
+    }
+}

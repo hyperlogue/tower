@@ -6,6 +6,7 @@ pub(crate) use scan::{ClaudeSession, NativeSession};
 mod events;
 pub(crate) use events::{TOPICS, topic};
 mod execution;
+mod grants;
 mod managed;
 mod messaging;
 mod scan;
@@ -400,6 +401,23 @@ impl Service {
         if id.is_empty() {
             return Err(invalid("Session ID cannot be empty"));
         }
+        if let Some((harness, native)) = id.split_once(':') {
+            identifier(harness, 64)?;
+            if native.is_empty() || native.len() > 512 || native.contains('\0') {
+                return Err(invalid("Expected <harness>:<native-session-id>"));
+            }
+            let exact = self.store.agent_by_native_id(harness, native);
+            if matches!(exact, Err(tower_store::Error::NotFound))
+                && let Some(known) = tower_agents::Harness::parse(harness)
+                && known.id() != harness
+            {
+                return self
+                    .store
+                    .agent_by_native_id(known.id(), native)
+                    .map_err(storage);
+            }
+            return exact.map_err(storage);
+        }
         match self.store.agent(id) {
             Ok(v) => return Ok(v),
             Err(tower_store::Error::NotFound) => {}
@@ -709,6 +727,20 @@ impl Service {
                 return Err(app(
                     "denied",
                     "Owned registration requires its existing credential",
+                ));
+            }
+            if matches!(source, "cli" | "wrapper")
+                && !actor.authorized("admin")
+                && !matches!(actor, Actor::Agent { strong: true, .. })
+                && !self
+                    .store
+                    .session_grants(&existing.record.id)
+                    .map_err(storage)?
+                    .is_empty()
+            {
+                return Err(app(
+                    "denied",
+                    "Granted registration requires its existing credential",
                 ));
             }
             let path = self
@@ -1060,9 +1092,12 @@ impl Service {
                         .collect::<Vec<_>>(),
                 )
             }
+            "session.grants.add" | "session.grants.revoke" | "session.grants.list" => {
+                self.manage_grants(request, &actor)
+            }
             "session.open" => {
-                require(&actor, "admin")?;
                 let mut p: SessionOpenParams = params(&request.params)?;
+                self.authorize_open(&actor, &mut p)?;
                 self.resolve_checkout_launch(&mut p)?;
                 let cwd = self
                     .paths
@@ -1134,6 +1169,8 @@ impl Service {
                     "daemon.control.v1".into(),
                     "events.registry.v1".into(),
                     "sessions.managed.v1".into(),
+                    "sessions.grants.v1".into(),
+                    "sessions.native-selectors.v1".into(),
                     "sessions.kill-if-generation.v1".into(),
                     "clipboard.images.v1".into(),
                     "checkouts.v1".into(),

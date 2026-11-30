@@ -25,6 +25,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage control scopes for a live session by Tower ID or harness:native-id.
+    Grants {
+        #[command(subcommand)]
+        command: GrantsCommand,
+    },
     /// Proxy a native ACP client on stdin/stdout through the Tower daemon.
     Acp {
         harness: String,
@@ -289,6 +294,22 @@ enum Command {
         method: String,
         #[arg(default_value = "{}")]
         params: String,
+    },
+}
+#[derive(Subcommand)]
+enum GrantsCommand {
+    Add {
+        session: String,
+        #[arg(required = true, num_args = 1..)]
+        scopes: Vec<String>,
+    },
+    List {
+        session: String,
+    },
+    Revoke {
+        session: String,
+        #[arg(required = true, num_args = 1..)]
+        scopes: Vec<String>,
     },
 }
 #[derive(Subcommand)]
@@ -759,6 +780,20 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     .await?,
             )?,
         },
+        Command::Grants { command } => {
+            let (method, id, scopes) = match command {
+                GrantsCommand::Add { session, scopes } => ("session.grants.add", session, scopes),
+                GrantsCommand::Revoke { session, scopes } => {
+                    ("session.grants.revoke", session, scopes)
+                }
+                GrantsCommand::List { session } => ("session.grants.list", session, vec![]),
+            };
+            print_json(
+                &client
+                    .call(method, &serde_json::json!({"id":id, "scopes":scopes}))
+                    .await?,
+            )?;
+        }
         Command::Run { harness, args } => wrapper::run(paths, &client, harness, args).await?,
         Command::Checkout { command } => vcs::checkout(&client, command).await?,
         Command::Vcs { command } => vcs::vcs(&client, command).await?,

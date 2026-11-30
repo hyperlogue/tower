@@ -403,7 +403,7 @@ impl Service {
         actor: Actor,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        require(&actor, "acp:control")?;
+        self.require_control(&actor, "acp:control", None)?;
         let mut p: serde_json::Value =
             serde_json::to_value(&request.params).map_err(|_| invalid("Invalid ACP request"))?;
         if request.method == "acp.open" {
@@ -482,6 +482,7 @@ impl Service {
             })
             .ok_or_else(|| app("not_found", "ACP connection is unavailable"))?;
         let b = &view.binding;
+        self.require_control(actor, "acp:control", Some(&b.tower_session_id))?;
         if b.protocol != "acp" {
             return Err(app("acp_required", "This is not an ACP proxy"));
         }
@@ -509,7 +510,7 @@ impl Service {
         let binding = {
             let _lock = self.lock()?;
             let actor = self.actor(&request.context, peer)?;
-            require(&actor, "acp:control")?;
+            self.require_control(&actor, "acp:control", None)?;
             let p = serde_json::to_value(&request.params)
                 .map_err(|_| invalid("Invalid ACP request"))?;
             self.local_acp(&p, &actor)?.1.binding

@@ -135,6 +135,7 @@ impl Database {
             sequence INTEGER PRIMARY KEY, cwd TEXT NOT NULL UNIQUE
         )",
         )?;
+        conn.execute_batch(include_str!("grants.sql"))?;
         conn.commit_hook(Some(|| {
             touch();
             false

@@ -761,3 +761,63 @@ fn execution_authority_uses_the_replacement_binding_before_registry_refresh() {
         "denied"
     );
 }
+
+#[test]
+fn control_requires_a_credential_and_expires_with_the_managed_generation() {
+    let (dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("terminal", store.clone()));
+    backend.resumes.store(true, Ordering::Relaxed);
+    install(&mut s, "terminal", vec![backend]);
+    let id = open(&s, None);
+    let target = serde_json::json!({"id":id});
+    let edit = serde_json::json!({"id":id, "scopes":["terminal:control"]});
+    let launch = serde_json::json!({"harness":"claude","cwd":dir.path()});
+    let parent = CallerContext {
+        agent_token: Some(Secret(
+            std::fs::read_to_string(s.paths.token_path(&id).unwrap()).unwrap(),
+        )),
+        ..Default::default()
+    };
+    call(&s, "session.grants.add", edit, human()).unwrap();
+    let restored = Service::new(s.paths.clone(), store, "test", s.backends.clone()).unwrap();
+    let weak = CallerContext {
+        agent_id: Some(id),
+        ..Default::default()
+    };
+    assert_eq!(
+        code(call(&restored, "session.open", launch.clone(), weak)),
+        "denied"
+    );
+    let mut custom = launch.clone();
+    custom["args"] = serde_json::json!(["--custom"]);
+    assert_eq!(
+        code(call(&restored, "session.open", custom, parent.clone())),
+        "denied"
+    );
+    let child = call(&restored, "session.open", launch.clone(), parent.clone()).unwrap();
+    call(&restored, "session.restart", target.clone(), human()).unwrap();
+    assert_eq!(
+        call(&restored, "session.grants.list", target.clone(), human()).unwrap()["scopes"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        code(call(&restored, "session.open", launch, parent.clone())),
+        "denied"
+    );
+    call(
+        &restored,
+        "session.grants.add",
+        serde_json::json!({"id":target["id"],"scopes":["terminal:control"]}),
+        human(),
+    )
+    .unwrap();
+    assert_eq!(
+        code(call(
+            &restored,
+            "session.kill",
+            serde_json::json!({"id":child["id"]}),
+            parent
+        )),
+        "denied"
+    );
+}

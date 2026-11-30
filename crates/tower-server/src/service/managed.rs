@@ -44,9 +44,10 @@ impl Service {
         request: &Request,
     ) -> std::result::Result<SessionRestartParams, RpcError> {
         require(actor, "admin")?;
-        let p: SessionRestartParams = params(&request.params)?;
+        let mut p: SessionRestartParams = params(&request.params)?;
         let record = self.resolve(&p.id)?.record;
         self.check_resume_settings(actor, &record, &p)?;
+        p.id = record.id;
         Ok(p)
     }
 
@@ -86,7 +87,7 @@ impl Service {
         request: &Request,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        let stop = {
+        let (stop, p) = {
             let _lock = self.lock()?;
             let p = self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
             let (record, old, backend) = self.resumable(&p)?;
@@ -101,12 +102,15 @@ impl Service {
             }
             // A session that could not be started again is left running.
             backend.prepare_resume(&old, p.mode.as_deref(), p.args.as_deref(), None)?;
-            self.claim_stop(backend, old)?
+            (self.claim_stop(backend, old)?, p)
         };
         let stopped = stop.run();
         let _lock = self.lock()?;
         self.stop_finish(stop, stopped)?;
-        let p = self.authorize_resume(&self.actor(&request.context, peer)?, request)?;
+        let actor = self.actor(&request.context, peer)?;
+        require(&actor, "admin")?;
+        let record = self.store.agent(&p.id).map_err(storage)?.record;
+        self.check_resume_settings(&actor, &record, &p)?;
         self.managed_resume(p, None)
     }
     /// The session `p` names with its saved launch and its backend, once the
@@ -401,7 +405,11 @@ impl Service {
                     // One conversation keeps one Tower ID: an ended session
                     // holding it resumes in place.
                     let ended = matches!(record.status.as_str(), "exited" | "lost");
-                    if record.ownership == "owned" && record.caps.resume && ended {
+                    if actor.authorized("admin")
+                        && record.ownership == "owned"
+                        && record.caps.resume
+                        && ended
+                    {
                         let resume = SessionRestartParams {
                             id: record.id.clone(),
                             mode: p.mode,
@@ -499,7 +507,17 @@ impl Service {
             launch: Some(prepared.launch),
             auto_resume: true,
         };
-        if let Err(error) = self.store.create_managed(record, &hash(&token), &session) {
+        let creator = match actor {
+            Actor::Agent {
+                record,
+                strong: true,
+            } => Some(record.id.as_str()),
+            _ => None,
+        };
+        if let Err(error) = self
+            .store
+            .create_managed_by(record, &hash(&token), &session, creator)
+        {
             let _ = tower_pal::remove_private(&path);
             return Err(storage(error));
         }
@@ -526,12 +544,16 @@ impl Service {
         if record.checkout_id.is_none() {
             self.vcs.session_opened(&id);
         }
+        // The CLI auto-attaches from the open receipt. A scoped launcher
+        // can start a terminal while attachment still belongs to the operator.
+        let mut caps = record.caps;
+        caps.attach &= actor.authorized("admin");
         value(SessionOpenResult {
             generation: record.generation,
             id,
             mode: record.mode,
             protocol: record.protocol,
-            caps: Some(record.caps),
+            caps: Some(caps),
         })
     }
     /// `session.kill`. The lock is held before and after the session stops,
@@ -544,7 +566,6 @@ impl Service {
         let stop = {
             let _lock = self.lock()?;
             let actor = self.actor(&request.context, peer)?;
-            require(&actor, "admin")?;
             #[derive(Deserialize)]
             struct Kill {
                 id: String,
@@ -559,6 +580,20 @@ impl Service {
                 (p.id, p.confirm, None)
             };
             let record = self.resolve(&id)?.record;
+            if !actor.authorized("admin") {
+                self.require_control(&actor, "terminal:control", Some(&record.id))?;
+                if record.protocol.as_deref() != Some("terminal") {
+                    return Err(app("denied", "Terminal control requires a terminal child"));
+                }
+                self.session_policy(
+                    &actor,
+                    crate::policy::Subject {
+                        id: &record.id,
+                        harness: Some(&record.harness),
+                        cwd: Some(&record.cwd),
+                    },
+                )?;
+            }
             if record.ownership == "registered" {
                 if expected.is_some() {
                     return Err(app("not_owned", "This session has no managed generation"));
