@@ -622,6 +622,12 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
     let error: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(error["error"]["data"]["code"], "already_managed");
     assert_eq!(error["error"]["data"]["id"], id);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("tower-cli attach {id}"))
+    );
     let inventory = f.call(&["agents", "conversations", "--harness", "claude"]);
     assert_eq!(inventory["conversations"][0]["tower_id"], id);
     assert!(!inventory.to_string().contains("PRIVATE-HISTORY"));

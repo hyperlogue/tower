@@ -385,6 +385,48 @@ fn management_does_not_override_a_backends_stop_capability() {
     assert!(store.managed_session(&id).unwrap().launch.is_some());
 }
 #[test]
+fn conversation_conflicts_name_the_holder_and_its_available_actions() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("acp", store));
+    install(&mut s, "acp", vec![backend.clone()]);
+    let open_saved = |native: &str| {
+        call(
+            &s,
+            "session.open",
+            serde_json::json!({"harness":"codex","cwd":"~/work","resume":{"native_session_id":native}}),
+            human(),
+        )
+    };
+    let check = |native, id: &str, action: &str| {
+        let error = open_saved(native).unwrap_err();
+        assert_eq!(error.data.code, "already_managed");
+        assert_eq!(error.data.details["id"], Value::String(id.into()));
+        assert!(error.message.contains(id), "{}", error.message);
+        assert!(error.message.contains(action), "{}", error.message);
+    };
+
+    let (external, token) = register(&s, "external");
+    check("external", &external, "original client");
+    call(
+        &s,
+        "agent.unregister",
+        serde_json::json!({"id":external,"token":token}),
+        human(),
+    )
+    .unwrap();
+    check("external", &external, "registration expires");
+
+    let owned = open_saved("owned").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    check("owned", &owned, &format!("tower-cli get {owned}"));
+    call(&s, "session.kill", serde_json::json!({"id":owned}), human()).unwrap();
+    check("owned", &owned, "cannot resume");
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn reopening_an_ended_conversation_checks_policy_for_a_mode_change() {
     let (_dir, store, mut s) = setup();
     let backend = Arc::new(TestBackend::new("terminal", store.clone()));

@@ -398,10 +398,8 @@ impl Service {
                     let record = existing.record;
                     // One conversation keeps one Tower ID: an ended session
                     // holding it resumes in place.
-                    if record.ownership == "owned"
-                        && record.caps.resume
-                        && matches!(record.status.as_str(), "exited" | "lost")
-                    {
+                    let ended = matches!(record.status.as_str(), "exited" | "lost");
+                    if record.ownership == "owned" && record.caps.resume && ended {
                         let resume = SessionRestartParams {
                             id: record.id.clone(),
                             mode: p.mode,
@@ -410,10 +408,29 @@ impl Service {
                         self.check_resume_settings(actor, &record, &resume)?;
                         return self.managed_resume(resume, p.terminal.as_ref());
                     }
-                    let mut error = app(
-                        "already_managed",
-                        "This conversation is already registered; attach or resume its existing Tower ID",
-                    );
+                    let id = &record.id;
+                    let message = match (record.ownership.as_str(), ended) {
+                        ("registered", true) => format!(
+                            "Tower still holds external registration {id} ({}). Retry after the registration expires.",
+                            record.status
+                        ),
+                        ("registered", false) => format!(
+                            "This conversation has external registration {id}. Continue in the original client, or close it there and retry after the registration expires."
+                        ),
+                        ("owned", true) => format!(
+                            "Tower session {id} is {}. Its backend cannot resume it now. Inspect it with tower-cli get {id}.",
+                            record.status
+                        ),
+                        ("owned", false) if record.caps.attach => {
+                            format!(
+                                "This conversation already has a Tower session. Attach with tower-cli attach {id}."
+                            )
+                        }
+                        _ => format!(
+                            "This conversation is held by Tower session {id}. Inspect it with tower-cli get {id}."
+                        ),
+                    };
+                    let mut error = RpcError::application("already_managed", message);
                     error
                         .data
                         .details
