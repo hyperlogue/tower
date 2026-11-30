@@ -432,7 +432,8 @@ impl Service {
             .map_err(|_| app("internal_error", "Cannot write session credential"))?;
         let now = now_ms();
         let record = AgentRecord {
-            checkout_id: None,
+            // The VCS observer discovers implicit checkouts after reservation.
+            checkout_id: p.checkout_id,
             id: id.clone(),
             display_name: None,
             node: host.node_name,
@@ -481,13 +482,6 @@ impl Service {
             let _ = tower_pal::remove_private(&path);
             return Err(storage(error));
         }
-        if let Some(checkout) = &p.checkout_id {
-            self.store
-                .link_session_checkout(&id, checkout)
-                .map_err(storage)?;
-        } else {
-            self.vcs.link_session(&id)?;
-        }
         let observation = match backend.start(&session, &token) {
             Ok(observation) if observation.id == id => observation,
             result => {
@@ -506,6 +500,9 @@ impl Service {
             .observe_managed(backend.protocol(), observation, now_ms())
             .map_err(storage)?;
         let record = self.store.agent(&id).map_err(storage)?.record;
+        if record.checkout_id.is_none() {
+            self.vcs.session_opened(&id);
+        }
         value(SessionOpenResult {
             id,
             mode: record.mode,

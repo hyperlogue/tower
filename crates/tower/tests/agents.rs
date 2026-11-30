@@ -155,6 +155,78 @@ done
 "#;
 
 #[test]
+fn open_returns_while_git_is_blocked_and_later_links_the_nested_checkout() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let git = tower_pal::find_program("git", &tower_pal::environment()).unwrap();
+    for dir in ["outer", "outer/inner", "outer/short"] {
+        assert!(
+            f.program(&git, &["init", "-q", dir])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    tower_pal::symlink(&git, &root.join("bin/real-git")).unwrap();
+    let wrapper = root.join("bin/git");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ -f .hold-first-probe ] && mkdir "$HOME/git-entered" 2>/dev/null; then
+    while [ ! -f "$HOME/open-replied" ]; do sleep 0.02; done
+    touch "$HOME/git-released"
+fi
+exec "$HOME/bin/real-git" "$@"
+"#,
+    )
+    .unwrap();
+    tower_pal::make_executable(&wrapper).unwrap();
+    std::fs::write(root.join("outer/inner/.hold-first-probe"), "").unwrap();
+    let parent = f.call(&["checkout", "register", "~/outer"])["checkouts"][0]["id"].clone();
+    assert!(parent.is_string());
+
+    let opened = f.call(&["launch", "pi", "--cwd", "~/outer/inner", "--defer"]);
+    let id = opened["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !root.join("git-entered").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "background Git discovery never started"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Another registration can observe the session while its own Git probe is blocked.
+    f.call(&["checkout", "register", "~/outer"]);
+    assert!(f.call(&["get", id])["checkout_id"].is_null());
+    // This session exits while discovery is still occupied by the first open.
+    let short = f.call(&["launch", "pi", "--cwd", "~/outer/short", "--defer"]);
+    let short = short["id"].as_str().unwrap();
+    f.call(&["kill", short]);
+    f.wait(short, "exited");
+    std::fs::write(root.join("open-replied"), "").unwrap();
+    for (session, expected) in [(id, "~/outer/inner"), (short, "~/outer/short")] {
+        let checkout = loop {
+            let row = f.call(&["get", session]);
+            if let Some(checkout) = row["checkout_id"].as_str() {
+                break checkout.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "session still lacks its checkout: {row}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_ne!(parent, checkout);
+        assert_eq!(f.call(&["checkout", "get", &checkout])["path"], expected);
+    }
+    assert!(
+        root.join("git-released").exists(),
+        "the first Git probe timed out waiting for open"
+    );
+    f.call(&["kill", id]);
+}
+
+#[test]
 fn all_nine_harnesses_report_state_survive_daemon_restart_and_resume() {
     let f = Fixture::new();
     let mut ids = Vec::new();

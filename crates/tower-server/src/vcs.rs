@@ -83,6 +83,8 @@ pub(crate) struct Vcs {
     pub root: PathBuf,
     pub gate: Arc<tokio::sync::Semaphore>,
     active: Arc<tokio::sync::watch::Sender<BTreeSet<String>>>,
+    opened: std::sync::Mutex<Vec<String>>,
+    opening: tokio::sync::Notify,
 }
 /// Marks a plan as executing in this process and holds its worker slot until dropped.
 pub(crate) struct Active {
@@ -113,6 +115,8 @@ impl Vcs {
             root,
             gate: Arc::new(tokio::sync::Semaphore::new(4)),
             active: Arc::new(tokio::sync::watch::channel(BTreeSet::new()).0),
+            opened: Default::default(),
+            opening: Default::default(),
         })
     }
     pub(crate) fn binding(c: &StoredCheckout) -> Result<Binding> {
@@ -362,6 +366,12 @@ impl Vcs {
         }
         Ok(results)
     }
+    pub(crate) fn session_opened(&self, id: &str) {
+        // Short sessions can leave the live inventory before the observer
+        // reaches them. Keep the reservation until it gets a discovery pass.
+        self.opened.lock().unwrap().push(id.to_owned());
+        self.opening.notify_one();
+    }
     pub(crate) fn link_session(&self, session: &str) -> Result<()> {
         let session = self.store.agent(session).map_err(failure)?.record;
         if session.checkout_id.is_none() {
@@ -396,10 +406,19 @@ impl Vcs {
                     return None;
                 }
                 tower_vcs::validate_binding(&binding).ok()?;
-                Some((path.components().count(), &c.record.id))
+                Some((binding.directory?, &c.record.id))
             })
-            .max();
-        if let Some((_, id)) = best {
+            .max_by_key(|(path, _)| path.components().count());
+        if let Some((root, id)) = best {
+            // Discovery of a nested worktree may still be in flight. Linking
+            // its session to a known parent would suppress that discovery.
+            if cwd
+                .ancestors()
+                .take_while(|path| *path != root)
+                .any(|path| path.join(".git").exists())
+            {
+                return Ok(());
+            }
             self.store
                 .link_session_checkout(&session.id, id)
                 .map_err(failure)?;
@@ -479,22 +498,37 @@ impl Vcs {
                         ..Default::default()
                     })
                     .unwrap_or_default();
-                for session in sessions {
-                    if session.checkout_id.is_none()
-                        && attempted.insert((session.id.clone(), session.cwd.clone()))
-                        && let Ok(_permit) = self.gate.clone().acquire_owned().await
+                let opened = std::mem::take(&mut *self.opened.lock().unwrap());
+                let opened = opened
+                    .into_iter()
+                    .filter_map(|id| self.store.agent(&id).ok().map(|s| s.record));
+                for session in sessions.into_iter().chain(opened) {
+                    if session.checkout_id.is_some()
+                        || !attempted.insert((session.id.clone(), session.cwd.clone()))
                     {
-                        let _ = tokio::time::timeout(
+                        continue;
+                    }
+                    let Ok(_permit) = self.gate.clone().acquire_owned().await else {
+                        return;
+                    };
+                    if matches!(
+                        tokio::time::timeout(
                             Duration::from_secs(5),
-                            self.register(&session.cwd, None),
+                            self.register(&session.cwd, None)
                         )
-                        .await;
+                        .await,
+                        Ok(Ok(_))
+                    ) {
+                        // Registration links live sessions. This one may
+                        // have exited since we started running Git.
+                        let _ = self.link_session(&session.id);
                     }
                 }
             }
             let next_hint = hinted.values().min().copied();
             tokio::select! {
                 _ = changes.changed() => stale = true,
+                () = self.opening.notified() => stale = true,
                 event = events.recv() => match event {
                     Ok(event) if event.method.starts_with("agent.") => {
                         if let Ok(agent) = self.store.agent(&event.params.id)

@@ -134,15 +134,15 @@ impl ServiceWorker {
     }
     pub(super) async fn checkout_open(
         &self,
-        mut r: tower_protocol::Request,
+        r: tower_protocol::Request,
         peer: tower_pal::Peer,
     ) -> Result<std::result::Result<tower_protocol::Value, tower_protocol::RpcError>> {
         use tower_protocol::*;
-        let mut p: SessionOpenParams = crate::vcs::decode(&r.params)?;
-        let mut check = r.clone();
-        check.method = "daemon.service_access".into();
-        self.execute(move |s| s.dispatch(&check, peer)).await??;
+        let p: SessionOpenParams = crate::vcs::decode(&r.params)?;
         if let Some(id) = &p.checkout_id {
+            let mut check = r.clone();
+            check.method = "daemon.service_access".into();
+            self.execute(move |s| s.dispatch(&check, peer)).await??;
             let vcs = self.vcs();
             let _permit = vcs
                 .gate
@@ -156,22 +156,6 @@ impl ServiceWorker {
                 )));
             }
         }
-        let p = self
-            .execute(move |s| {
-                s.resolve_checkout_launch(&mut p)?;
-                Ok::<_, RpcError>(p)
-            })
-            .await??;
-        if p.checkout_id.is_none()
-            && let Ok(_permit) = self.vcs().gate.clone().try_acquire_owned()
-        {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                self.vcs().register(&p.cwd, None),
-            )
-            .await;
-        }
-        r.params = crate::vcs::encode(&p)?;
         self.execute(move |s| s.dispatch(&r, peer)).await
     }
 }
