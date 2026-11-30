@@ -604,6 +604,9 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
     );
     let opened = f.call(&["launch", "claude", "--resume", "native-claude-code"]);
     let id = opened["id"].as_str().unwrap();
+    let recents = || f.call(&["rpc", "host.recent_dirs", "{}"])["cwds"].clone();
+    assert_eq!(recents(), json!(["~"]));
+    f.call(&["rpc", "host.forget_recent_dir", r#"{"cwd":"~"}"#]);
     assert_eq!(
         f.call(&["get", id])["native_session_id"],
         "native-claude-code"
@@ -622,6 +625,11 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
     let error: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(error["error"]["data"]["code"], "already_managed");
     assert_eq!(error["error"]["data"]["id"], id);
+    assert_eq!(
+        recents(),
+        json!([]),
+        "failed opens do not update recent directories"
+    );
     assert!(
         error["error"]["message"]
             .as_str()
@@ -634,6 +642,7 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
     f.call(&["kill", id]);
     assert_eq!(std::fs::read_to_string(path).unwrap(), history);
     f.call(&["resume", id]);
+    assert_eq!(recents(), json!(["~"]));
     assert_eq!(
         f.wait(id, "idle")["native_session_id"],
         "native-claude-code"

@@ -365,6 +365,9 @@ enum AgentsCommand {
     Conversations {
         #[arg(long)]
         harness: Option<String>,
+        /// Include prompt previews and branch metadata (requires operator access).
+        #[arg(long)]
+        include_details: bool,
         /// List conversations resumable in this Codex mode on the host.
         #[arg(long, value_parser = ["app-server", "native"])]
         mode: Option<String>,
@@ -1234,6 +1237,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Command::Agents {
             command:
                 AgentsCommand::Conversations {
+                    include_details,
                     harness,
                     mode,
                     cwd_prefix,
@@ -1241,6 +1245,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     refresh,
                 },
         } => {
+            if include_details
+                && !connection
+                    .capabilities()
+                    .iter()
+                    .any(|cap| cap == ConversationListParams::DETAILS_CAPABILITY)
+            {
+                return Err("Upgrade the Tower daemon to request conversation details".into());
+            }
             if mode.is_some()
                 && !connection
                     .capabilities()
@@ -1254,6 +1266,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     .call(
                         "conversation.list",
                         &ConversationListParams {
+                            include_details,
                             harness,
                             mode,
                             cwd_prefix,

@@ -300,6 +300,11 @@ impl Vcs {
             Err(e) => Err(failure(e)),
         }
     }
+    pub(crate) async fn resolve(&self, directory: &str) -> Result<Checkout> {
+        let path = self.paths.absolute_cwd(directory).map_err(failure)?;
+        let binding = tower_vcs::resolve(&path).await.map_err(native)?;
+        self.observe(binding, None).await
+    }
     pub(crate) async fn register(
         &self,
         directory: &str,

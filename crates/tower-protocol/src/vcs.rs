@@ -69,6 +69,12 @@ pub struct CheckoutFilter {
     pub repository_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutResolve {
+    pub directory: String,
+}
+pub const CHECKOUT_RESOLVE_CAPABILITY: &str = "checkouts.resolve.v1";
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckoutRegister {
     pub directory: String,
     #[serde(default)]

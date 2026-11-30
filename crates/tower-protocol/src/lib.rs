@@ -6,6 +6,8 @@ pub mod framing;
 
 pub mod acp;
 pub use acp::AcpFrame;
+mod recent_dirs;
+pub use recent_dirs::*;
 pub mod metrics;
 pub use metrics::{DiskMetrics, HostMetrics, MemoryMetrics};
 mod vcs;
@@ -485,6 +487,9 @@ pub struct ConversationSeed {
 pub struct ConversationListParams {
     pub protocol: Option<String>,
     pub harness: Option<String>,
+    /// Include bounded prompt and branch previews for an authorized operator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_details: bool,
     /// A Codex execution mode selects its resumable inventory on the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -494,6 +499,7 @@ pub struct ConversationListParams {
     pub refresh: bool,
 }
 impl ConversationListParams {
+    pub const DETAILS_CAPABILITY: &'static str = "sessions.conversation-details.v1";
     pub const MODE_CAPABILITY: &'static str = "sessions.conversations-mode.v1";
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -503,6 +509,10 @@ pub struct Conversation {
     pub native_session_id: String,
     pub cwd: String,
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
     pub updated_at: u64,
     pub fork: bool,
     pub tower_id: Option<String>,

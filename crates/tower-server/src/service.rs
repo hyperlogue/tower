@@ -1,5 +1,6 @@
 mod clipboard;
 mod enrollment;
+mod recent_dirs;
 pub(crate) use enrollment::EnrollmentStep;
 pub(crate) use scan::{ClaudeSession, NativeSession};
 mod events;
@@ -795,8 +796,9 @@ impl Service {
         request: &Request,
         peer: Peer,
     ) -> std::result::Result<Value, RpcError> {
-        require(&self.actor(&request.context, peer)?, "read")?;
         let mut p: ConversationListParams = params(&request.params)?;
+        let scope = if p.include_details { "admin" } else { "read" };
+        require(&self.actor(&request.context, peer)?, scope)?;
         if p.limit.is_some_and(|n| n == 0 || n > 1000) {
             return Err(invalid("limit must be between 1 and 1000"));
         }
@@ -852,7 +854,7 @@ impl Service {
         });
         result.truncated |= result.conversations.len() > p.limit.unwrap_or(100);
         result.conversations.truncate(p.limit.unwrap_or(100));
-        require(&self.actor(&request.context, peer)?, "read")?;
+        require(&self.actor(&request.context, peer)?, scope)?;
         value(result)
     }
     pub(crate) fn dispatch(
@@ -1139,6 +1141,8 @@ impl Service {
                     "vcs.ssh-agent.v1".into(),
                     "sessions.metadata.v1".into(),
                     "host.metrics.v1".into(),
+                    HOST_RECENT_DIRS_CAPABILITY.into(),
+                    CHECKOUT_RESOLVE_CAPABILITY.into(),
                 ];
                 capabilities.extend(
                     self.backends

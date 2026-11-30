@@ -67,6 +67,7 @@ impl Metrics {
                 },
                 disk: DiskMetrics {
                     available_bytes: sample.disk_available_bytes,
+                    used_bytes: sample.disk_used_bytes,
                 },
             };
             state.cached = Some((Instant::now(), sample.clone()));
@@ -101,6 +102,7 @@ mod tests {
                     memory_used_bytes: Some(3),
                     memory_total_bytes: Some(8),
                     disk_available_bytes: Some(0),
+                    disk_used_bytes: Some(11),
                 }
             }),
         );
@@ -110,6 +112,7 @@ mod tests {
         assert_eq!(a, c.unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(a.disk.available_bytes, Some(0));
+        assert_eq!(a.disk.used_bytes, Some(11));
         assert!(a.sampled_at > 0);
         metrics.state.lock().await.cached.as_mut().unwrap().0 -= Duration::from_secs(2);
         metrics.get().await.unwrap();

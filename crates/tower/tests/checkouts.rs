@@ -631,3 +631,29 @@ fn agent_activity_refreshes_a_checkout_at_most_once_per_interval() {
         last - first
     );
 }
+
+#[test]
+fn resolve_observes_only_the_checkout_containing_the_path() {
+    let f = Fixture::new();
+    let main = f.repo();
+    let feature = f.root.path().join("feature");
+    f.git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
+    );
+    std::fs::create_dir(feature.join("nested")).unwrap();
+    std::os::unix::fs::symlink(feature.join("nested"), f.root.path().join("link")).unwrap();
+    let row = f.rpc("checkout.resolve", json!({"directory":"~/link"}));
+    assert_eq!(row["branch"], "feature");
+    assert_eq!(
+        f.path(&row).canonicalize().unwrap(),
+        feature.canonicalize().unwrap()
+    );
+    assert_eq!(f.call(&["checkout", "list"]).as_array().unwrap().len(), 1);
+}

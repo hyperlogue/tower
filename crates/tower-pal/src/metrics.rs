@@ -14,6 +14,7 @@ pub struct HostSample {
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
     pub disk_available_bytes: Option<u64>,
+    pub disk_used_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +33,13 @@ impl HostSampler {
         let now = Instant::now();
         let cpu_percent = self.observe_cpu(now, platform::cpu());
         let (memory_used_bytes, memory_total_bytes) = platform::memory();
+        let disk = disk_usage(home);
         HostSample {
             cpu_percent,
             memory_used_bytes,
             memory_total_bytes,
-            disk_available_bytes: available_disk(home),
+            disk_available_bytes: disk.map(|(available, _)| available),
+            disk_used_bytes: disk.map(|(_, used)| used),
         }
     }
 
@@ -56,7 +59,7 @@ impl HostSampler {
     }
 }
 
-fn available_disk(path: &Path) -> Option<u64> {
+fn disk_usage(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut output = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -67,7 +70,13 @@ fn available_disk(path: &Path) -> Option<u64> {
     // SAFETY: statvfs succeeded, and it fills `output` whenever it does.
     let output = unsafe { output.assume_init() };
     #[allow(clippy::unnecessary_cast)]
-    disk_bytes(output.f_bavail as u64, output.f_frsize as u64)
+    Some((
+        disk_bytes(output.f_bavail as u64, output.f_frsize as u64)?,
+        disk_bytes(
+            output.f_blocks.checked_sub(output.f_bfree)? as u64,
+            output.f_frsize as u64,
+        )?,
+    ))
 }
 
 fn disk_bytes(available: u64, block_size: u64) -> Option<u64> {
@@ -345,6 +354,6 @@ mod tests {
         assert_eq!(disk_bytes(0, 4096), Some(0));
         assert_eq!(disk_bytes(1, 0), None);
         assert_eq!(disk_bytes(u64::MAX, 4096), None);
-        assert_eq!(available_disk(Path::new("/a\0b")), None);
+        assert_eq!(disk_usage(Path::new("/a\0b")), None);
     }
 }

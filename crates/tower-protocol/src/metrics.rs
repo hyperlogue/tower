@@ -16,5 +16,7 @@ pub struct MemoryMetrics {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
 }

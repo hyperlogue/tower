@@ -20,6 +20,7 @@ pub struct TerminalBackend {
     codex_inventory: std::sync::Mutex<
         Option<(
             tower_agents::codex_service::Config,
+            bool,
             std::time::Instant,
             tower_agents::inventory::InventoryResult,
         )>,
@@ -147,14 +148,19 @@ impl TerminalBackend {
             changed.send_modify(|n| *n = n.wrapping_add(1));
         });
     }
-    fn codex_history(&self, refresh: bool) -> Result<tower_agents::inventory::InventoryResult> {
+    fn codex_history(
+        &self,
+        refresh: bool,
+        include_details: bool,
+    ) -> Result<tower_agents::inventory::InventoryResult> {
         let config = tower_agents::codex_service::Config::load(&self.paths)
             .map_err(|_| error("invalid_config", "Invalid host Codex configuration"))?;
         let mut cache = self
             .codex_inventory
             .lock()
             .map_err(|_| error("internal_error", "Codex inventory unavailable"))?;
-        if let Some((source, at, found)) = &*cache
+        if let Some((source, details, at, found)) = &*cache
+            && *details == include_details
             && !refresh
             && source.endpoint == config.endpoint
             && source.managed == config.managed
@@ -192,7 +198,11 @@ impl TerminalBackend {
                     return Err(tower_agents::codex_service::Error::Limit);
                 }
                 for row in rows {
-                    if let Some(candidate) = contract::codex_candidate(row, &host.config.endpoint) {
+                    if let Some(candidate) = contract::codex_candidate_with_details(
+                        row,
+                        &host.config.endpoint,
+                        include_details,
+                    ) {
                         if !ids.insert(candidate.native.id.clone()) {
                             return Err(tower_agents::codex_service::Error::Protocol);
                         }
@@ -218,7 +228,12 @@ impl TerminalBackend {
             found.truncated = true;
             Ok(found)
         })?;
-        *cache = Some((config, std::time::Instant::now(), found.clone()));
+        *cache = Some((
+            config,
+            include_details,
+            std::time::Instant::now(),
+            found.clone(),
+        ));
         Ok(found)
     }
     fn codex_conversation(&self, id: &str) -> Result<tower_agents::inventory::Candidate> {
@@ -720,7 +735,7 @@ impl ManagedBackend for TerminalBackend {
         };
         let mut found = tower_agents::inventory::InventoryResult::default();
         if mode != Some("native") && harness.is_none_or(|h| h == tower_agents::Harness::Codex) {
-            match self.codex_history(request.refresh) {
+            match self.codex_history(request.refresh, request.include_details) {
                 Ok(codex) => found = codex,
                 Err(_) => found
                     .errors
@@ -736,8 +751,12 @@ impl ManagedBackend for TerminalBackend {
                 .into_iter()
                 .filter(|h| harness.is_none_or(|selected| selected == *h))
                 .collect();
-            let entries =
-                inventory.list_selected(&tower_pal::environment(), &selected, request.refresh);
+            let entries = inventory.list_selected_with_details(
+                &tower_pal::environment(),
+                &selected,
+                request.refresh,
+                request.include_details,
+            );
             let mut seen: std::collections::HashSet<_> = found
                 .candidates
                 .iter()
@@ -772,6 +791,8 @@ impl ManagedBackend for TerminalBackend {
                 native_session_id: c.native.id,
                 cwd: self.paths.display_cwd(&c.cwd).unwrap_or(c.cwd),
                 display_name: c.title,
+                first_prompt: c.first_prompt,
+                git_branch: c.git_branch,
                 updated_at: c.updated_at,
                 fork: c.harness.can_fork(),
                 tower_id: None,
@@ -852,6 +873,7 @@ impl ManagedBackend for TerminalBackend {
             "sessions.resume.v1",
             "sessions.conversations.v1",
             tower_protocol::ConversationListParams::MODE_CAPABILITY,
+            tower_protocol::ConversationListParams::DETAILS_CAPABILITY,
             "sessions.restart-options.v1",
         ]
     }

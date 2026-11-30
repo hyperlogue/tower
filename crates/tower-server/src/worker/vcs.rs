@@ -15,7 +15,12 @@ impl ServiceWorker {
         let vcs = self.vcs();
         let mut permit = if matches!(
             r.method.as_str(),
-            "checkout.register" | "checkout.bind" | "vcs.status" | "vcs.prepare" | "vcs.execute"
+            "checkout.resolve"
+                | "checkout.register"
+                | "checkout.bind"
+                | "vcs.status"
+                | "vcs.prepare"
+                | "vcs.execute"
         ) {
             Some(
                 vcs.gate
@@ -42,6 +47,10 @@ impl ServiceWorker {
             "checkout.get" => {
                 let p: CheckoutParams = decode(&r.params)?;
                 encode(vcs.checkout(&p.checkout_id)?.record)
+            }
+            "checkout.resolve" => {
+                let p: CheckoutResolve = decode(&r.params)?;
+                encode(vcs.resolve(&p.directory).await?)
             }
             "checkout.register" => {
                 let p: CheckoutRegister = decode(&r.params)?;

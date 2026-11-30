@@ -119,6 +119,35 @@ impl Store {
         self.database.lock()
     }
 
+    pub fn recent_directories(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut rows =
+            conn.prepare_cached("SELECT cwd FROM recent_directories ORDER BY sequence DESC")?;
+        Ok(rows
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn record_recent_directory(&self, cwd: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO recent_directories(cwd) VALUES (?1)",
+            [cwd],
+        )?;
+        tx.execute(
+            "DELETE FROM recent_directories WHERE sequence IN (
+            SELECT sequence FROM recent_directories ORDER BY sequence DESC LIMIT -1 OFFSET 100)",
+            [],
+        )?;
+        Ok(tx.commit()?)
+    }
+    pub fn forget_recent_directory(&self, cwd: &str) -> Result<bool> {
+        Ok(self
+            .lock()?
+            .execute("DELETE FROM recent_directories WHERE cwd = ?1", [cwd])?
+            != 0)
+    }
+
     /// Internal enrollment seam. Not exposed as an unauthenticated RPC.
     pub fn set_enrollment(&self, mode: &str, node: Option<&str>) -> Result<()> {
         if !matches!(mode, "standalone" | "allgather") {

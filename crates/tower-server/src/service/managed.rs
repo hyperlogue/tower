@@ -219,6 +219,8 @@ impl Service {
             .observe_managed(backend.protocol(), observation, now_ms())
             .map_err(storage)?;
         let record = self.store.agent(&next.id).map_err(storage)?.record;
+        // The session is already running even if a preference cannot be persisted.
+        let _ = self.store.record_recent_directory(&record.cwd);
         value(SessionOpenResult {
             generation: record.generation,
             id: next.id,
@@ -519,6 +521,8 @@ impl Service {
             .observe_managed(backend.protocol(), observation, now_ms())
             .map_err(storage)?;
         let record = self.store.agent(&id).map_err(storage)?.record;
+        // The session is already running even if a preference cannot be persisted.
+        let _ = self.store.record_recent_directory(&record.cwd);
         if record.checkout_id.is_none() {
             self.vcs.session_opened(&id);
         }

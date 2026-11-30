@@ -171,6 +171,10 @@ tower-cli attention clear SESSION_ID
 tower-cli events
 ```
 
+Tower records recent session working directories on the host. Clients use their
+own filesystem transport (for example, SSH) to browse directories, complete paths,
+and check picker input. They pass the selected working directory to `session.open`.
+
 ### 3. Messaging & Approvals
 
 Route messages and resolve permission boundaries safely:

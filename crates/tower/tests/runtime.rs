@@ -1584,3 +1584,95 @@ fn an_approval_watch_returns_when_the_approval_is_decided() {
     assert!(decided.elapsed() < Duration::from_secs(5));
     let _ = std::fs::remove_file(&socket);
 }
+
+#[test]
+fn recent_workdirs_use_operator_authority_and_persist_across_daemon_restarts() {
+    let f = Fixture::new();
+    let home = f.dir.path();
+    let rpc = |method: &str, p: Value| f.run(&["rpc", method, &p.to_string()]);
+    let recent =
+        |method: &str, cwd: &str| rpc(method, json!({ "cwd": cwd }))["ok"].as_bool().unwrap();
+    assert!(recent("host.record_recent_dir", "~/.system-fixture/"));
+    assert!(recent("host.record_recent_dir", "~/.config-fixture"));
+    assert!(recent(
+        "host.record_recent_dir",
+        home.join(".system-fixture").to_str().unwrap()
+    ));
+    f.stop();
+    assert_eq!(
+        rpc("host.recent_dirs", json!({}))["cwds"],
+        json!(["~/.system-fixture", "~/.config-fixture"])
+    );
+    assert!(recent("host.forget_recent_dir", "~/.system-fixture/"));
+    assert!(!recent("host.forget_recent_dir", "~/.system-fixture"));
+    assert_eq!(
+        rpc("host.recent_dirs", json!({}))["cwds"],
+        json!(["~/.config-fixture"])
+    );
+
+    let token = f.run(&["token", "issue", "reader", "--scope", "read"]);
+    for (method, p) in [
+        ("host.recent_dirs", json!({})),
+        ("host.record_recent_dir", json!({"cwd":"~"})),
+        ("host.forget_recent_dir", json!({"cwd":"~"})),
+        ("conversation.list", json!({"include_details":true})),
+        ("checkout.resolve", json!({"directory":"~"})),
+    ] {
+        failure(
+            f.command(&["--json", "rpc", method, &p.to_string()])
+                .env("TOWER_BEARER_TOKEN", token["token"].as_str().unwrap())
+                .output()
+                .unwrap(),
+            "denied",
+        );
+    }
+}
+
+#[test]
+fn host_filesystem_browsing_stays_on_the_client_transport() {
+    let f = Fixture::new();
+    for (method, params) in [
+        ("host.complete_path", json!({"prefix": "~/"})),
+        ("host.check_dir", json!({"path": "~"})),
+    ] {
+        failure(
+            f.command(&["--json", "rpc", method, &params.to_string()])
+                .output()
+                .unwrap(),
+            "method_not_found",
+        );
+    }
+}
+
+#[test]
+fn conversation_previews_are_opt_in_even_after_a_detailed_inventory_was_cached() {
+    let f = Fixture::new();
+    let project = f.dir.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let rows = [
+        json!({"type":"user","cwd":"/work","gitBranch":"branch","isMeta":true,"message":{"content":"skip meta"}}),
+        json!({"type":"user","cwd":"/work","message":{"content":"<local-command-stdout>skip wrapper</local-command-stdout>"}}),
+        json!({"type":"user","cwd":"/work","message":{"content":[{"type":"text","text":"first question"}]}}),
+        json!({"type":"user","cwd":"/work","message":{"content":"later"}}),
+    ];
+    std::fs::write(
+        project.join("native-id.jsonl"),
+        rows.map(|r| r.to_string()).join("\n"),
+    )
+    .unwrap();
+    let list = |details| {
+        f.run(&[
+            "rpc",
+            "conversation.list",
+            &json!({"harness":"claude-code","include_details":details}).to_string(),
+        ])
+    };
+    let detailed = list(true);
+    let row = &detailed["conversations"][0];
+    assert_eq!(row["first_prompt"], "first question", "{detailed}");
+    assert_eq!(row["git_branch"], "branch");
+    let ordinary = list(false);
+    let row = &ordinary["conversations"][0];
+    assert_eq!(row["native_session_id"], "native-id");
+    assert!(row.get("first_prompt").is_none() && row.get("git_branch").is_none());
+}

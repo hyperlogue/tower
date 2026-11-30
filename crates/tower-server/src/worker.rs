@@ -122,7 +122,10 @@ impl ServiceWorker {
             "host.metrics" => self.host_metrics(request, peer).await,
             "message.send" => self.send_message(request, peer).await,
             "approval.watch" => self.approval_watch(request, peer).await,
-            "conversation.list" => self.conversations(request, peer).await,
+            "conversation.list"
+            | "host.recent_dirs"
+            | "host.record_recent_dir"
+            | "host.forget_recent_dir" => self.host_inventory(request, peer).await,
             "allgather.enrollment.begin" => self.enroll(request, peer).await,
             method if Service::reads(method) && self.service.settled() => {
                 self.read(request, peer).await
@@ -429,7 +432,7 @@ impl ServiceWorker {
             }
         }
     }
-    pub(crate) async fn conversations(
+    async fn host_inventory(
         &self,
         request: tower_protocol::Request,
         peer: tower_pal::Peer,
@@ -443,7 +446,11 @@ impl ServiceWorker {
         let service = self.service.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            service.conversations(&request, peer)
+            if request.method == "conversation.list" {
+                service.conversations(&request, peer)
+            } else {
+                service.recent_dirs(&request, peer)
+            }
         })
         .await
         .map_err(|_| Error::Other("inventory worker failed".into()))

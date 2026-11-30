@@ -252,6 +252,12 @@ pub fn canonical_remote(value: &str) -> Option<String> {
 pub fn validate_binding(binding: &Binding) -> Result<()> {
     native::check_identity(binding)
 }
+/// Resolve the checkout containing this path without inspecting sibling worktrees.
+pub async fn resolve(path: &std::path::Path) -> Result<Binding> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), native::binding(path))
+        .await
+        .map_err(|_| Error::new("inspection_timed_out", false))?
+}
 pub async fn discover(path: &std::path::Path) -> Result<Discovery> {
     tokio::time::timeout(std::time::Duration::from_secs(30), native::discover(path))
         .await

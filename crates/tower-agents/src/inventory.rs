@@ -19,6 +19,8 @@ pub struct Candidate {
     pub native: NativeSession,
     pub cwd: String,
     pub title: Option<String>,
+    pub first_prompt: Option<String>,
+    pub git_branch: Option<String>,
     pub updated_at: u64,
     pub namespace: Option<String>,
 }
@@ -51,13 +53,27 @@ impl Inventory {
         selected: &[Harness],
         refresh: bool,
     ) -> InventoryResult {
+        self.list_selected_with_details(env, selected, refresh, false)
+    }
+    pub fn list_selected_with_details(
+        &mut self,
+        env: &Environment,
+        selected: &[Harness],
+        refresh: bool,
+        include_details: bool,
+    ) -> InventoryResult {
         let mut result = InventoryResult::default();
         let until = Instant::now() + Duration::from_secs(5);
         for h in Harness::ALL {
             if !selected.contains(&h) {
                 continue;
             }
-            let key = format!("{}:{:?}:{:?}", h.id(), roots(h, env), namespace(h, env));
+            let key = format!(
+                "{}:{:?}:{:?}:{include_details}",
+                h.id(),
+                roots(h, env),
+                namespace(h, env)
+            );
             let cached = self
                 .caches
                 .get(&key)
@@ -72,7 +88,7 @@ impl Inventory {
                         .push(format!("{}: inventory_budget_exhausted", h.id()));
                     continue;
                 }
-                let mut entries = scan(h, env, until);
+                let mut entries = scan(h, env, until, include_details);
                 for c in &mut entries.candidates {
                     c.namespace = namespace(h, env);
                 }
@@ -304,6 +320,41 @@ fn string<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
 }
+pub(crate) fn preview(s: Option<&str>) -> Option<String> {
+    let preview: String = s?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    (!preview.is_empty()).then_some(preview)
+}
+
+fn claude_prompt(row: &Value) -> Option<String> {
+    if row["type"] != "user" || row["isMeta"] == true || row["isSidechain"] == true {
+        return None;
+    }
+    let content = &row["message"]["content"];
+    let text = content.as_str().or_else(|| {
+        content
+            .as_array()?
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .find_map(|b| b["text"].as_str())
+    })?;
+    if [
+        "<local-command-",
+        "<command-name>",
+        "<command-message>",
+        "<command-args>",
+    ]
+    .iter()
+    .any(|tag| text.contains(tag))
+    {
+        return None;
+    }
+    preview(Some(text))
+}
 fn title(s: Option<&str>) -> Option<String> {
     s.map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect())
 }
@@ -332,10 +383,12 @@ fn candidate(
         },
         cwd: cwd.into(),
         title: title(name),
+        first_prompt: None,
+        git_branch: None,
         updated_at,
     })
 }
-fn scan(h: Harness, env: &Environment, budget: Instant) -> InventoryResult {
+fn scan(h: Harness, env: &Environment, budget: Instant, include_details: bool) -> InventoryResult {
     if h == Harness::Opencode {
         return opencode(env, budget);
     }
@@ -492,7 +545,20 @@ fn scan(h: Harness, env: &Environment, budget: Instant) -> InventoryResult {
                                     .and_then(|r| string(r, "/aiTitle"))
                             });
                         cwd.and_then(|cwd| {
-                            candidate(h, name.trim_end_matches(".jsonl"), cwd, custom, mtime, None)
+                            let mut entry = candidate(
+                                h,
+                                name.trim_end_matches(".jsonl"),
+                                cwd,
+                                custom,
+                                mtime,
+                                None,
+                            )?;
+                            if include_details {
+                                entry.first_prompt = records.iter().find_map(claude_prompt);
+                                entry.git_branch =
+                                    preview(records.iter().find_map(|r| string(r, "/gitBranch")));
+                            }
+                            Some(entry)
                         })
                     }
                     Harness::Codex => records
@@ -506,7 +572,27 @@ fn scan(h: Harness, env: &Environment, budget: Instant) -> InventoryResult {
                             {
                                 return None;
                             }
-                            candidate(h, string(p, "/id")?, string(p, "/cwd")?, None, mtime, None)
+                            let mut entry = candidate(
+                                h,
+                                string(p, "/id")?,
+                                string(p, "/cwd")?,
+                                None,
+                                mtime,
+                                None,
+                            )?;
+                            if include_details {
+                                entry.git_branch = preview(string(p, "/git/branch"));
+                                entry.first_prompt = preview(
+                                    records
+                                        .iter()
+                                        .find(|r| {
+                                            r["type"] == "event_msg"
+                                                && r["payload"]["type"] == "user_message"
+                                        })
+                                        .and_then(|r| string(r, "/payload/message")),
+                                );
+                            }
+                            Some(entry)
                         }),
                     _ => records
                         .first()

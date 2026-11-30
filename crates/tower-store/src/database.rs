@@ -128,6 +128,13 @@ impl Database {
             SCHEMA_VERSION => {}
             _ => return Err(Error::Schema),
         }
+        // Additive host preferences must stay readable by older pool workers
+        // that reopen this database after their daemon has been upgraded.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recent_directories (
+            sequence INTEGER PRIMARY KEY, cwd TEXT NOT NULL UNIQUE
+        )",
+        )?;
         conn.commit_hook(Some(|| {
             touch();
             false

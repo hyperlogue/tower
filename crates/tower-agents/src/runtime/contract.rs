@@ -298,6 +298,14 @@ pub fn codex_candidate(
     row: &serde_json::Value,
     endpoint: &Path,
 ) -> Option<crate::inventory::Candidate> {
+    codex_candidate_with_details(row, endpoint, false)
+}
+/// Assembles optional picker details only when requested by the caller.
+pub fn codex_candidate_with_details(
+    row: &serde_json::Value,
+    endpoint: &Path,
+    include_details: bool,
+) -> Option<crate::inventory::Candidate> {
     if row["ephemeral"] == true
         || !row["parentThreadId"].is_null()
         || row["threadSource"]
@@ -325,6 +333,28 @@ pub fn codex_candidate(
             .filter(|name| !name.is_empty())
             .map(|name| name.chars().take(200).collect()),
         updated_at,
+        first_prompt: include_details
+            .then(|| crate::inventory::preview(row["preview"].as_str()))
+            .flatten(),
+        git_branch: include_details
+            .then(|| crate::inventory::preview(row["gitInfo"]["branch"].as_str()))
+            .flatten(),
         namespace: Some(format!("codex-endpoint:{}", endpoint.display())),
     })
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_and_branch_require_details_and_are_bounded_by_characters() {
+        let row = serde_json::json!({"id":"thread","cwd":"/work","updatedAt":3,"name":"title","preview":"提".repeat(201),"gitInfo":{"branch":"topic"}});
+        let endpoint = Path::new("/endpoint");
+        let ordinary = codex_candidate(&row, endpoint).unwrap();
+        assert!(ordinary.first_prompt.is_none() && ordinary.git_branch.is_none());
+        let detailed = codex_candidate_with_details(&row, endpoint, true).unwrap();
+        assert_eq!(detailed.first_prompt, Some("提".repeat(200)));
+        assert_eq!(detailed.git_branch.as_deref(), Some("topic"));
+    }
 }
