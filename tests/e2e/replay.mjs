@@ -100,7 +100,7 @@ async function fixture(agent, name, content = "fixture-value\n") {
       const args = agent === "claude"
         ? ["--print", "--model", models.claude, "--system-prompt", "Use the requested tool.", "--allowedTools", "Bash", "--tools", "Bash", "--strict-mcp-config", "--setting-sources", "", prompt]
         : ["exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompt];
-      return await rpc("open", agent, "--headless", ...(agent === "codex" ? ["--mode", "native"] : []), "--", ...args);
+      return await rpc("launch", agent, "--headless", ...(agent === "codex" ? ["--mode", "native"] : []), "--", ...args);
     },
     async wait(id) {
       const deadline = Date.now() + 45000;
