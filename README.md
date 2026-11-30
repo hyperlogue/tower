@@ -95,9 +95,16 @@ tower-cli launch codex --cwd "$PWD"
 tower-cli launch claude --headless --cwd "$PWD"
 tower-cli launch codex --mode native --cwd "$PWD"
 
+# List Codex threads available to resume on this host’s configured app-server
+tower-cli agents conversations --mode app-server
+
 # Attach to an existing session (detach with Ctrl-Space, then Ctrl-Q)
 tower-cli attach SESSION_ID
 ```
+
+`agents conversations --mode native` reads the host’s Codex rollouts. Omitting
+`--mode` includes both Codex sources. RPC clients can check `hello` for
+`sessions.conversations-mode.v1` before passing `mode` to `conversation.list`.
 
 ### Native ACP clients
 

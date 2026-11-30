@@ -359,6 +359,9 @@ enum AgentsCommand {
     Conversations {
         #[arg(long)]
         harness: Option<String>,
+        /// List conversations resumable in this Codex mode on the host.
+        #[arg(long, value_parser = ["app-server", "native"])]
+        mode: Option<String>,
         #[arg(long)]
         cwd_prefix: Option<String>,
         #[arg(long, default_value_t = 100)]
@@ -1206,17 +1209,27 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             command:
                 AgentsCommand::Conversations {
                     harness,
+                    mode,
                     cwd_prefix,
                     limit,
                     refresh,
                 },
         } => {
+            if mode.is_some()
+                && !connection
+                    .capabilities()
+                    .iter()
+                    .any(|cap| cap == ConversationListParams::MODE_CAPABILITY)
+            {
+                return Err("Upgrade the Tower daemon to list Codex conversations by mode".into());
+            }
             print_json(
                 &client
                     .call(
                         "conversation.list",
                         &ConversationListParams {
                             harness,
+                            mode,
                             cwd_prefix,
                             limit: Some(limit),
                             refresh,

@@ -808,8 +808,19 @@ impl Service {
                     .into_owned(),
             );
         }
-        if let Some(protocol) = &p.protocol {
-            self.backends.select(Some(protocol))?;
+        if p.mode.is_some() || p.protocol.is_some() {
+            let backend = self.backends.select(p.protocol.as_deref())?;
+            if p.mode.is_some()
+                && !backend
+                    .features()
+                    .contains(&ConversationListParams::MODE_CAPABILITY)
+            {
+                return Err(app(
+                    "unsupported",
+                    "Backend cannot list conversations by mode",
+                ));
+            }
+            p.protocol = Some(backend.protocol().into());
         }
         let known = self.all()?;
         let mut result = ConversationList::default();

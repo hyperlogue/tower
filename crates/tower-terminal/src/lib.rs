@@ -19,7 +19,7 @@ pub struct TerminalBackend {
     inventory: std::sync::Mutex<tower_agents::inventory::Inventory>,
     codex_inventory: std::sync::Mutex<
         Option<(
-            std::path::PathBuf,
+            tower_agents::codex_service::Config,
             std::time::Instant,
             tower_agents::inventory::InventoryResult,
         )>,
@@ -154,15 +154,17 @@ impl TerminalBackend {
             .codex_inventory
             .lock()
             .map_err(|_| error("internal_error", "Codex inventory unavailable"))?;
-        if let Some((endpoint, at, found)) = &*cache
+        if let Some((source, at, found)) = &*cache
             && !refresh
-            && endpoint == &config.endpoint
+            && source.endpoint == config.endpoint
+            && source.managed == config.managed
             && at.elapsed() < std::time::Duration::from_secs(2)
         {
             return Ok(found.clone());
         }
         let found = contract::codex_block(async {
-            let host = tower_agents::codex_host::ensure(&self.paths).await?;
+            let host =
+                tower_agents::codex_host::ensure_configured(&self.paths, config.clone()).await?;
             let mut client =
                 tower_agents::codex_service::Client::connect(&host.config.endpoint).await?;
             let mut found = tower_agents::inventory::InventoryResult::default();
@@ -216,7 +218,7 @@ impl TerminalBackend {
             found.truncated = true;
             Ok(found)
         })?;
-        *cache = Some((config.endpoint, std::time::Instant::now(), found.clone()));
+        *cache = Some((config, std::time::Instant::now(), found.clone()));
         Ok(found)
     }
     fn codex_conversation(&self, id: &str) -> Result<tower_agents::inventory::Candidate> {
@@ -701,8 +703,23 @@ impl ManagedBackend for TerminalBackend {
                     .ok_or_else(|| error("unsupported", "Unknown harness"))
             })
             .transpose()?;
+        let mode = request.mode.as_deref();
+        let harness = match mode {
+            None => harness,
+            Some("app-server" | "native")
+                if harness.is_none_or(|h| h == tower_agents::Harness::Codex) =>
+            {
+                Some(tower_agents::Harness::Codex)
+            }
+            Some(_) => {
+                return Err(error(
+                    "invalid_params",
+                    "Conversation mode must be app-server or native and requires Codex",
+                ));
+            }
+        };
         let mut found = tower_agents::inventory::InventoryResult::default();
-        if harness.is_none_or(|h| h == tower_agents::Harness::Codex) {
+        if mode != Some("native") && harness.is_none_or(|h| h == tower_agents::Harness::Codex) {
             match self.codex_history(request.refresh) {
                 Ok(codex) => found = codex,
                 Err(_) => found
@@ -710,7 +727,7 @@ impl ManagedBackend for TerminalBackend {
                     .push("codex: host_inventory_unavailable".into()),
             }
         }
-        {
+        if mode != Some("app-server") {
             let mut inventory = self
                 .inventory
                 .lock()
@@ -834,6 +851,7 @@ impl ManagedBackend for TerminalBackend {
             "sessions.agents.v1",
             "sessions.resume.v1",
             "sessions.conversations.v1",
+            tower_protocol::ConversationListParams::MODE_CAPABILITY,
             "sessions.restart-options.v1",
         ]
     }

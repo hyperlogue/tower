@@ -66,6 +66,9 @@ impl TestBackend {
     }
 }
 impl ManagedBackend for TestBackend {
+    fn features(&self) -> &'static [&'static str] {
+        &["sessions.conversations.v1"]
+    }
     fn protocol(&self) -> &str {
         &self.protocol
     }
@@ -76,13 +79,16 @@ impl ManagedBackend for TestBackend {
     ) -> tower_sessions::Result<PreparedSession> {
         Ok(PreparedSession {
             cwd: request.cwd.clone(),
-            native_session_id: None,
+            native_session_id: request
+                .resume
+                .as_ref()
+                .map(|seed| seed.native_session_id.clone()),
             harness: request.harness.clone(),
             binding: value(
                 serde_json::json!({"conversation":format!("remote:{id}"),"private":"backend-private-data"}),
             )?,
             launch: value(serde_json::json!({"prepared":true}))?,
-            mode: None,
+            mode: request.mode.clone(),
             caps: self.observation(id, "starting").caps,
             terminal: None,
         })
@@ -368,6 +374,27 @@ fn management_does_not_override_a_backends_stop_capability() {
     assert_eq!(store.agent(&id).unwrap().record.status, "idle");
     assert!(store.managed_session(&id).unwrap().launch.is_some());
 }
+#[test]
+fn reopening_an_ended_conversation_checks_policy_for_a_mode_change() {
+    let (_dir, store, mut s) = setup();
+    let backend = Arc::new(TestBackend::new("terminal", store.clone()));
+    backend.resumes.store(true, Ordering::Relaxed);
+    install(&mut s, "terminal", vec![backend.clone()]);
+    let mut open = serde_json::json!({"harness":"codex","cwd":"~/work","mode":"native","resume":{"native_session_id":"saved"}});
+    let id = call(&s, "session.open", open.clone(), human()).unwrap()["id"].clone();
+    call(&s, "session.kill", serde_json::json!({"id":id}), human()).unwrap();
+    store.set_enrollment("allgather", None).unwrap();
+    store.apply_policy(1, &[]).unwrap();
+    call(&s, "rules.replace", serde_json::json!({"rules":[
+        {"id":"allow","kind":"session","from":"*","to":"*","action":"allow","created_by":"fixture","created_at":1}
+    ]}), human()).unwrap();
+    open["mode"] = "app-server".into();
+    let denied = call(&s, "session.open", open, human()).unwrap_err();
+    assert_eq!(denied.data.code, "denied");
+    assert!(denied.message.contains("Reconnect to Allgather"));
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn pool_upgrade_can_require_idle_terminal_sessions() {
     let (_dir, store, mut s) = setup();

@@ -482,10 +482,16 @@ pub struct ConversationSeed {
 pub struct ConversationListParams {
     pub protocol: Option<String>,
     pub harness: Option<String>,
+    /// A Codex execution mode selects its resumable inventory on the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub cwd_prefix: Option<String>,
     pub limit: Option<usize>,
     #[serde(default)]
     pub refresh: bool,
+}
+impl ConversationListParams {
+    pub const MODE_CAPABILITY: &'static str = "sessions.conversations-mode.v1";
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {

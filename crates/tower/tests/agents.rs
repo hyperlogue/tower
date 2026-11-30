@@ -586,6 +586,129 @@ fn native_discovery_reserves_identity_before_start_and_keeps_history_external() 
 }
 
 #[test]
+fn codex_conversations_select_the_store_used_by_that_mode() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let native = root.join(".codex/sessions/2026/01/01");
+    std::fs::create_dir_all(&native).unwrap();
+    let rollout = |id: &str| {
+        std::fs::write(
+            native.join(format!("rollout-{id}.jsonl")),
+            json!({"type": "session_meta", "payload": {"id": id, "cwd": root, "source": "cli"}})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    rollout("native-only");
+    let ids = |args: &[&str]| -> Vec<String> {
+        let found = f.call(&[&["agents", "conversations"][..], args].concat());
+        assert_eq!(found["errors"], json!([]), "{found}");
+        let mut ids = found["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["native_session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&["--mode", "native"]), ["native-only"]);
+    assert!(
+        !root
+            .join(".codex/app-server-control/fixture-daemon.pid")
+            .exists()
+    );
+
+    let opened = f.call(&["launch", "codex", "--headless"]);
+    let tower_id = opened["id"].as_str().unwrap();
+    let app_id = f.wait(tower_id, "idle")["native_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.phase("work");
+    f.wait(tower_id, "working");
+    f.phase("idle");
+    assert_eq!(f.wait(tower_id, "idle")["caps"]["resume"], true);
+    assert_eq!(ids(&["--mode", "app-server"]), [app_id.as_str()]);
+    assert_eq!(
+        ids(&["--harness", "codex"]),
+        [app_id.as_str(), "native-only"]
+    );
+
+    // A conversation present in both stores can already have an ended Tower ID
+    // in the other mode. Importing it must honor the caller's selection.
+    rollout(&app_id);
+    f.call(&["kill", tower_id]);
+    f.wait(tower_id, "exited");
+    let reopened = f.call(&[
+        "launch", "codex", "--mode", "native", "--resume", &app_id, "--defer",
+    ]);
+    assert_eq!(reopened["id"], tower_id);
+    assert_eq!(reopened["mode"], "native");
+    f.call(&["kill", tower_id]);
+
+    f.config("[codex]\nendpoint = 'unix://~/absent.sock'");
+    let broken = f.call(&["agents", "conversations", "--mode", "app-server"]);
+    assert_eq!(broken["conversations"], json!([]));
+    assert_eq!(
+        broken["errors"],
+        json!(["codex: host_inventory_unavailable"])
+    );
+    assert_eq!(
+        ids(&["--mode", "native", "--refresh"]),
+        [app_id.as_str(), "native-only"]
+    );
+    let wrong = f
+        .command(&[
+            "--json",
+            "agents",
+            "conversations",
+            "--harness",
+            "claude",
+            "--mode",
+            "native",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    let body: Value = serde_json::from_slice(&wrong.stdout).unwrap();
+    assert_eq!(body["error"]["data"]["code"], "invalid_params");
+}
+
+#[test]
+fn mode_scoped_cli_refuses_an_older_daemon_before_requesting_history() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    let socket = f.root.path().join("older.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let peer = thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "hello");
+        let reply = json!({"jsonrpc":"2.0", "id":hello["id"], "result":{"protocol_version": tower_protocol::PROTOCOL_VERSION, "capabilities":["sessions.conversations.v1"]}});
+        writeln!(stream.get_mut(), "{reply}").unwrap();
+        line.clear();
+        assert_eq!(stream.read_line(&mut line).unwrap(), 0, "{line}");
+    });
+    let output = f
+        .command(&[
+            "--no-start",
+            "agents",
+            "conversations",
+            "--mode",
+            "app-server",
+        ])
+        .env("TOWER_SOCKET", socket)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Upgrade the Tower daemon"));
+    peer.join().unwrap();
+}
+
+#[test]
 fn native_inventory_does_not_block_registry_requests() {
     let f = Fixture::new();
     let path = f.root.path().join("bin/opencode");

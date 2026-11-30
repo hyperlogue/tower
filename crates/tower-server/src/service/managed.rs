@@ -46,6 +46,16 @@ impl Service {
         require(actor, "admin")?;
         let p: SessionRestartParams = params(&request.params)?;
         let record = self.resolve(&p.id)?.record;
+        self.check_resume_settings(actor, &record, &p)?;
+        Ok(p)
+    }
+
+    fn check_resume_settings(
+        &self,
+        actor: &Actor,
+        record: &AgentRecord,
+        p: &SessionRestartParams,
+    ) -> std::result::Result<(), RpcError> {
         self.session_policy(
             actor,
             crate::policy::Subject {
@@ -66,7 +76,7 @@ impl Service {
                 "Reconnect to Allgather before changing launch settings",
             ));
         }
-        Ok(p)
+        Ok(())
     }
     /// `session.restart`: stops a running session and starts it again as
     /// `session.resume` would. The lock is not held while the session stops,
@@ -391,22 +401,13 @@ impl Service {
                         && record.caps.resume
                         && matches!(record.status.as_str(), "exited" | "lost")
                     {
-                        self.session_policy(
-                            actor,
-                            crate::policy::Subject {
-                                id: &record.id,
-                                harness: Some(&record.harness),
-                                cwd: Some(&record.cwd),
-                            },
-                        )?;
-                        return self.managed_resume(
-                            SessionRestartParams {
-                                id: record.id,
-                                mode: None,
-                                args: None,
-                            },
-                            p.terminal.as_ref(),
-                        );
+                        let resume = SessionRestartParams {
+                            id: record.id.clone(),
+                            mode: p.mode,
+                            args: None,
+                        };
+                        self.check_resume_settings(actor, &record, &resume)?;
+                        return self.managed_resume(resume, p.terminal.as_ref());
                     }
                     let mut error = app(
                         "already_managed",
