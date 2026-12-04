@@ -1,6 +1,6 @@
 use crate::{
-    Binding, CheckoutTarget, Error, Expectation, Intent, Operation, Outcome, Prepared, Result,
-    Review, Root, Tracking,
+    Binding, CheckoutTarget, Commit, Error, Expectation, Intent, Operation, Outcome, Prepared,
+    Result, Review, Root, Tracking,
     native::{self, fail},
 };
 use std::{
@@ -408,6 +408,56 @@ async fn ancestor(b: &Binding, old: &str, new: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Commits reachable from `oid` but not from the remote's current value. A
+/// reference the remote lacks counts from every remote-tracking reference.
+async fn outgoing(b: &Binding, oid: &str, old: Option<&str>) -> Result<(Vec<Commit>, u64)> {
+    // Both object IDs are validated hex, so neither can be read as an option.
+    let exclude = ["--not", old.unwrap_or("--remotes")];
+    let mut args = vec!["rev-list", "--count", oid];
+    args.extend(&exclude);
+    let (code, bytes) = native::probe(b, &args).await?;
+    if code != 0 {
+        return Err(fail("git_failed"));
+    }
+    let count = native::text(bytes)?
+        .parse()
+        .map_err(|_| fail("git_protocol"))?;
+    let limit = format!("--max-count={}", crate::REVIEW_COMMIT_LIMIT);
+    // Explicit formatting ignores log.date, color and signature settings.
+    let mut args = vec![
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "-z",
+        "--format=%H%x00%cI%x00%an%x00%s",
+        &limit,
+        oid,
+    ];
+    args.extend(&exclude);
+    args.push("--");
+    let (code, bytes) = native::probe(b, &args).await?;
+    if code != 0 {
+        return Err(fail("git_failed"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut fields = text.split_terminator('\0');
+    let mut commits = Vec::new();
+    while let Some(oid) = fields.next() {
+        let mut next = || fields.next().ok_or_else(|| fail("git_protocol"));
+        let (time, author, subject) = (next()?, next()?, next()?);
+        if !native::oid(oid) {
+            return Err(fail("git_protocol"));
+        }
+        commits.push(Commit {
+            oid: oid.into(),
+            time: time.into(),
+            author: author.chars().take(200).collect(),
+            subject: subject.chars().take(500).collect(),
+        });
+    }
+    Ok((commits, count))
+}
 fn require_worktree(b: &Binding) -> Result<&Path> {
     b.directory.as_deref().ok_or_else(|| fail("not_checkout"))
 }
@@ -507,6 +557,8 @@ pub(crate) async fn prepare(
         target: None,
         remote: None,
         warnings: vec!["Tower disables Git hooks for this operation.".into()],
+        commits: Vec::new(),
+        commit_count: None,
     };
     let intent = match &operation {
         Operation::Push {
@@ -521,6 +573,9 @@ pub(crate) async fn prepare(
                 fetch(&actual, &remote.url, &remote.reference, old, auth).await?;
                 ancestor(&actual, old, &oid).await?;
             }
+            let (commits, count) = outgoing(&actual, &oid, old.as_deref()).await?;
+            review.commits = commits;
+            review.commit_count = Some(count);
             review.target = Some(oid.clone());
             review.branch = Some(remote.reference.clone());
             review.remote = native::public_remote(&remote.url);

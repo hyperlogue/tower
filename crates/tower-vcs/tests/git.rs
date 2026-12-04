@@ -405,6 +405,7 @@ async fn pull_and_push_pin_commits_and_never_force_divergent_history() {
     assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), remote_head);
     let status = tower_vcs::status(&b).await.unwrap();
     assert_eq!((status.ahead, status.behind), (Some(0), Some(0)));
+    let first = commit(&f.repo, "first");
     let local = commit(&f.repo, "local");
     let p = prepare(
         &f,
@@ -415,6 +416,20 @@ async fn pull_and_push_pin_commits_and_never_force_divergent_history() {
         },
     )
     .await;
+    let review = p.review();
+    assert_eq!(review.commit_count, Some(2));
+    assert_eq!(
+        review
+            .commits
+            .iter()
+            .map(|c| (c.oid.as_str(), c.author.as_str(), c.subject.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (local.as_str(), "Fixture", "Next"),
+            (first.as_str(), "Fixture", "Next")
+        ]
+    );
+    assert!(review.commits[0].time.contains('T'));
     assert!(
         !tower_vcs::execute(&p, |_| Ok(()))
             .await
@@ -433,6 +448,8 @@ async fn pull_and_push_pin_commits_and_never_force_divergent_history() {
         },
     )
     .await;
+    assert_eq!(p.review().commit_count, Some(0));
+    assert!(p.review().commits.is_empty());
     let divergent = commit(&producer, "different");
     git(&remote, &["fetch", producer.to_str().unwrap(), "main"]);
     git(&remote, &["update-ref", "refs/heads/main", &divergent]);

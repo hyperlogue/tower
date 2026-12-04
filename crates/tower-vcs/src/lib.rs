@@ -154,6 +154,21 @@ pub struct Review {
     pub target: Option<String>,
     pub remote: Option<String>,
     pub warnings: Vec<String>,
+    /// Newest first: commits a push sends, at most `REVIEW_COMMIT_LIMIT`.
+    #[serde(default)]
+    pub commits: Vec<Commit>,
+    /// Every commit the push sends, including those past the listed ones.
+    #[serde(default)]
+    pub commit_count: Option<u64>,
+}
+pub const REVIEW_COMMIT_LIMIT: usize = 100;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Commit {
+    pub oid: String,
+    /// Committer time in strict ISO 8601, with the commit's own offset.
+    pub time: String,
+    pub author: String,
+    pub subject: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Prepared {
