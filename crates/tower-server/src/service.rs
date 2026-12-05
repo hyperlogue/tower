@@ -1195,6 +1195,9 @@ impl Service {
             "daemon.info" => {
                 require(&actor, "read")?;
                 let host = self.store.host().map_err(storage)?;
+                let origin = (host.mode == "allgather")
+                    .then(|| tower_allgather::configured_origin(&self.paths, None).ok())
+                    .flatten();
                 value(DaemonInfo {
                     version: VERSION.into(),
                     protocol_version: PROTOCOL_VERSION,
@@ -1207,6 +1210,7 @@ impl Service {
                         connected: self.connected.load(std::sync::atomic::Ordering::Relaxed),
                         policy_current: self.policy_ready(),
                         policy_revision: host.policy_revision,
+                        origin,
                     },
                     startup: self.startup.clone(),
                     socket: Some(self.paths.socket.to_string_lossy().into_owned()),

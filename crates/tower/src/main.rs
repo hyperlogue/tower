@@ -217,6 +217,12 @@ enum Command {
         key_stdin: bool,
         #[arg(
             long,
+            conflicts_with_all = ["key_stdin", "pairing_code"],
+            help = "Read the owner-created pairing code from stdin"
+        )]
+        pairing_code_stdin: bool,
+        #[arg(
+            long,
             conflicts_with = "key_stdin",
             help = "Suggested node display name"
         )]
@@ -560,11 +566,17 @@ fn execute(mut cli: Cli) -> Result<()> {
     if let Command::Login {
         pairing_code,
         key_stdin: false,
+        pairing_code_stdin,
         ..
     } = &mut cli.command
         && pairing_code.is_none()
     {
-        *pairing_code = Some(tower_pal::prompt_secret("Pairing code: ", 128)?);
+        *pairing_code = Some(if *pairing_code_stdin {
+            let bytes = tower_pal::read_stdin_bounded(4096, std::time::Duration::from_secs(30))?;
+            String::from_utf8(bytes)?.trim().to_owned()
+        } else {
+            tower_pal::prompt_secret("Pairing code: ", 128)?
+        });
     }
     if let Command::Hook { harness, event } = &cli.command {
         if std::env::var_os("TOWER_LAUNCHER_SOCKET").is_some() {
@@ -679,6 +691,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             key_stdin,
             name,
             read_only,
+            ..
         } => {
             if key_stdin {
                 client
@@ -1414,9 +1427,38 @@ mod tests {
             Command::Login {
                 pairing_code: None,
                 key_stdin: false,
+                pairing_code_stdin: false,
                 ..
             }
         ));
+        let cli = Cli::try_parse_from([
+            "tower-cli",
+            "login",
+            "https://allgather.example",
+            "--pairing-code-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Login {
+                pairing_code: None,
+                key_stdin: false,
+                pairing_code_stdin: true,
+                ..
+            }
+        ));
+        for conflicting in ["--key-stdin", &"A".repeat(43)] {
+            assert!(
+                Cli::try_parse_from([
+                    "tower-cli",
+                    "login",
+                    "https://allgather.example",
+                    "--pairing-code-stdin",
+                    conflicting,
+                ])
+                .is_err()
+            );
+        }
         for args in [
             vec!["tower-cli", "login", "--key-stdin"],
             vec![

@@ -258,7 +258,26 @@ async fn pairing_retries_lost_create_and_confirm_across_cli_and_daemon_restart()
     f.stop();
     let creates_before_final_restart = creates.lock().unwrap().len();
     allow_confirm.store(true, Ordering::SeqCst);
-    let third = launch();
+    let mut third = tokio::process::Command::from(f.command(&[
+        "--json",
+        "login",
+        &origin,
+        "--pairing-code-stdin",
+    ]))
+    .kill_on_drop(true)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = third.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{CODE}\n").as_bytes())
+            .await
+            .unwrap();
+    }
     let completed = tokio::time::timeout(Duration::from_secs(25), third.wait_with_output())
         .await
         .unwrap()
@@ -287,6 +306,9 @@ async fn pairing_retries_lost_create_and_confirm_across_cli_and_daemon_restart()
         std::fs::read(state.join("allgather.key")).unwrap(),
         KEY.as_bytes()
     );
+    let status = f.run(&["daemon", "status"]);
+    assert_eq!(status["mode"], "allgather");
+    assert_eq!(status["allgather"]["origin"], origin.as_str());
     f.stop();
     server.abort();
 }

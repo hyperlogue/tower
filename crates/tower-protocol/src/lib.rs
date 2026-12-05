@@ -221,6 +221,8 @@ pub struct AllgatherInfo {
     #[serde(default)]
     pub policy_current: bool,
     pub policy_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Strings remain open for future harnesses, statuses, capabilities and sources.
