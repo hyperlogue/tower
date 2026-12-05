@@ -167,29 +167,19 @@ pub(crate) async fn watch(paths: Paths, wake: std::sync::Arc<dyn Fn() + Send + S
                 return;
             }
         };
-        let Ok(mut stream) = tower_pal::connect(&socket).await else {
-            replaced.changed().await;
-            continue;
-        };
-        let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
-            let capabilities = wire::hello_capabilities(&mut stream).await?;
-            if !capabilities.iter().any(|c| c == "watch.v1") {
-                return Err(Error::other("pool cannot report changes"));
-            }
-            wire::write(&mut stream, &Request::Watch).await?;
-            wire::read(&mut stream).await?.json::<Reply>()?.checked()
-        })
-        .await;
-        if matches!(subscribed, Ok(Ok(Reply::Ok))) {
-            retry = RETRY;
-            // Changes made while disconnected are read on the first wake.
-            wake();
-            while let Ok(frame) = wire::read(&mut stream).await {
-                if let Frame::Json(_) = frame {
-                    wake();
+        // On macOS a pool that closes the connection at once also fails the
+        // connect, because the peer check needs a connected peer.
+        match tower_pal::connect(&socket).await {
+            Ok(stream) => {
+                if subscribe(stream, &*wake).await {
+                    retry = RETRY;
                 }
             }
-            wake();
+            Err(e) if absent(&e) => {
+                replaced.changed().await;
+                continue;
+            }
+            Err(_) => {}
         }
         tokio::select! {
             () = replaced.changed() => {}
@@ -197,6 +187,31 @@ pub(crate) async fn watch(paths: Paths, wake: std::sync::Arc<dyn Fn() + Send + S
         }
         retry = (retry * 2).min(Duration::from_secs(30));
     }
+}
+
+/// Reports changes until the subscription ends, and whether it was accepted.
+async fn subscribe(mut stream: tower_pal::IpcStream, wake: &(dyn Fn() + Send + Sync)) -> bool {
+    let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
+        let capabilities = wire::hello_capabilities(&mut stream).await?;
+        if !capabilities.iter().any(|c| c == "watch.v1") {
+            return Err(Error::other("pool cannot report changes"));
+        }
+        wire::write(&mut stream, &Request::Watch).await?;
+        wire::read(&mut stream).await?.json::<Reply>()?.checked()
+    })
+    .await;
+    if !matches!(subscribed, Ok(Ok(Reply::Ok))) {
+        return false;
+    }
+    // Changes made while disconnected are read on the first wake.
+    wake();
+    while let Ok(frame) = wire::read(&mut stream).await {
+        if let Frame::Json(_) = frame {
+            wake();
+        }
+    }
+    wake();
+    true
 }
 
 #[cfg(test)]
