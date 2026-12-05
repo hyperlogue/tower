@@ -2,20 +2,31 @@ use std::path::Path;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+    // A missing git binary or a failing command both yield None, so the
+    // build never depends on git being available.
+    let out = Command::new("git")
+        .args(args)
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn main() {
-    let base = std::env::var("CARGO_PKG_VERSION").unwrap();
-    let version = match git(&["rev-parse", "--short=12", "HEAD"]) {
-        // Builds outside a git checkout, such as from a source archive, keep
-        // the package version.
-        None => base,
-        Some(_) if git(&["describe", "--tags", "--exact-match", "HEAD"]).is_some() => base,
-        Some(hash) => format!("{base}+g{hash}"),
+    let base = env!("CARGO_PKG_VERSION");
+    // Builds without git or outside a checkout, such as from a source
+    // archive, keep the package version.
+    let commit = git(&["log", "-1", "--format=%cd %H", "--date=format-local:%Y%m%d"]);
+    let version = match commit.as_deref().and_then(|c| c.split_once(' ')) {
+        Some((date, hash))
+            if hash.len() >= 8
+                && git(&["describe", "--tags", "--exact-match", "HEAD"]).is_none() =>
+        {
+            format!("{base}+{date}.g{}", &hash[..8])
+        }
+        _ => base.to_owned(),
     };
     println!("cargo:rustc-env=TOWER_VERSION={version}");
 
