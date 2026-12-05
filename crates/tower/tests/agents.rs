@@ -180,7 +180,7 @@ last=
 while :; do
   phase=$(cat "$HOME/phase" 2>/dev/null || :)
   if [ "$phase" != "$last" ]; then
-    case $phase in work) report PreInvocation;; idle) report Stop;; esac
+    case $phase in work) report PreInvocation;; esac
     last=$phase
   fi
   sleep 0.03
@@ -222,30 +222,23 @@ fn antigravity_messages_reach_the_conversation_once_its_agent_runs_a_tower_comma
         "{call}"
     );
 
-    // Antigravity adds every message to a running turn, so one that should
-    // wait for the turn is kept until the conversation is idle.
+    // Antigravity has no queue: a busy conversation takes a message into
+    // its turn whether or not the sender asks to steer.
     let calls = || std::fs::read_to_string(root.join("agentapi.call")).unwrap();
     f.phase("work");
     f.wait(id, "working");
-    let waiting = f.call(&["send", id, "waiting message"]);
-    assert_eq!(waiting["method"], "queue");
-    assert_eq!(waiting["acknowledgement"], "tower");
-    let steered = f.call(&["send", "--steer", id, "steering message"]);
-    assert_eq!(steered["method"], "native");
-    assert!(calls().contains("steering message"));
-    assert!(!calls().contains("waiting message"));
-    f.phase("idle");
-    let until = Instant::now() + Duration::from_secs(30);
-    while !calls().contains("waiting message") {
-        assert!(Instant::now() < until, "{}", calls());
-        thread::sleep(Duration::from_millis(40));
+    for (args, text) in [
+        (&["send"][..], "plain message"),
+        (&["send", "--steer"][..], "steering message"),
+    ] {
+        let receipt = f.call(&[args, &[id, text]].concat());
+        assert_eq!(receipt["method"], "native", "{text}");
+        assert_eq!(receipt["acknowledgement"], "harness", "{text}");
+        assert!(calls().contains(text), "{}", calls());
     }
 
     std::fs::write(root.join("server.token"), "restarted").unwrap();
-    let rejected = f
-        .command(&["send", "--steer", id, "lost"])
-        .output()
-        .unwrap();
+    let rejected = f.command(&["send", id, "lost"]).output().unwrap();
     assert!(!rejected.status.success());
     assert!(!String::from_utf8_lossy(&rejected.stderr).contains("shell-token"));
     f.call(&["kill", id]);

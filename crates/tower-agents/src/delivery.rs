@@ -171,13 +171,6 @@ fn steers(harness: &str, endpoint: &DeliveryEndpoint) -> bool {
     }
 }
 
-/// Whether a message that should wait for a session's turn has to be held
-/// by its sender: the harness has no queue and hands every message over at
-/// once.
-pub fn needs_hold(harness: &str) -> bool {
-    harness == "antigravity"
-}
-
 /// The inbox line that carries `text`. Claude Code reads a message between
 /// the tool calls of a running turn unless it is marked to wait for the end.
 fn claude_message(text: &str, steer: bool) -> serde_json::Value {
@@ -193,7 +186,7 @@ fn claude_message(text: &str, steer: bool) -> serde_json::Value {
 
 /// Hands `text` to the session. It reaches an idle session at once. A busy
 /// one takes it after the turn it is running, or into that turn when `steer`.
-/// A harness that [`needs_hold`] always takes it at once.
+/// Antigravity has no queue, so its turn always takes the message.
 pub async fn send(
     harness: &str,
     endpoint: &DeliveryEndpoint,
@@ -768,9 +761,6 @@ mod tests {
         let steering = claude_message("hello", true);
         assert!(steering.get("priority").is_none());
         assert_eq!(steering["type"], "user");
-        // Only a harness without a queue leaves the waiting to its sender.
-        assert!(needs_hold("antigravity"));
-        assert!(!needs_hold("claude-code") && !needs_hold("codex"));
     }
 
     #[test]

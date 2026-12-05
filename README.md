@@ -202,7 +202,7 @@ Route messages and resolve permission boundaries safely:
 
 ```sh
 # Send a message to an active terminal agent session. A busy session takes
-# it after the turn it is running.
+# it after the turn it is running; Antigravity takes it into that turn.
 tower-cli send SESSION_ID "Investigate and fix the failing test suite."
 
 # Add the message to the running turn instead (Claude Code, Antigravity and
