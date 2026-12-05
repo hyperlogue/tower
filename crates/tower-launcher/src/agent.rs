@@ -267,11 +267,13 @@ async fn serve(
     let mut child_exit = None;
     let mut stop_confirmed = false;
     let mut stop_signal = false;
+    let mut held = Held::default();
     loop {
         tokio::select! {
             _ = commands.stop() => {
                 stop_signal = true;
             }
+            _ = held.settled(), if !held.messages.is_empty() => {}
             _ = activity.changed() => {}
             result = child.wait(), if child_exit.is_none() => {
                 child_exit = Some(result?.code().unwrap_or(128));
@@ -360,59 +362,27 @@ async fn serve(
                         }
                         continue;
                     }
-                    let thread = state.native.as_ref().map(|n| n.id.clone());
+                    let mut steer = report.steer;
+                    let harness = plan.spec.harness.id();
+                    // Only a message its own channel can carry later is kept;
+                    // any other has to find its route now.
+                    if !steer
+                        && tower_agents::delivery::needs_hold(harness)
+                        && tower_agents::delivery::capabilities(harness, &endpoint(state), false)
+                            .message
+                            == "native"
+                    {
+                        if held.blocked(state) || !held.messages.is_empty() {
+                            let _ = ack.send(held.keep(text).map(Some));
+                            continue;
+                        }
+                        held.delivered();
+                        steer = true;
+                    }
                     let relay = server.as_ref().map(|s| s.messages.clone());
-                    let mut endpoint = state
-                        .private
-                        .get("delivery")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    let endpoint: &mut tower_protocol::DeliveryEndpoint = &mut endpoint;
-                    endpoint.thread_id = thread.clone();
-                    let endpoint = endpoint.clone();
-                    let env = invocation.env.clone();
-                    let cwd = plan.spec.cwd.clone();
-                    let harness = plan.spec.harness;
-                    let steer = report.steer;
+                    let send = deliver(state, plan, &invocation, relay, text, steer);
                     tokio::spawn(async move {
-                        let result = if let (Some(relay), Some(thread)) = (relay, thread) {
-                            let (sender, receiver) = oneshot::channel();
-                            if relay
-                                .try_send(super::app_server::Submission {
-                                    thread,
-                                    text,
-                                    steer,
-                                    result: sender,
-                                })
-                                .is_err()
-                            {
-                                Err(tower_protocol::RpcError::application(
-                                    "delivery_failed",
-                                    "Relay is unavailable or busy",
-                                ))
-                            } else {
-                                match tokio::time::timeout(Duration::from_secs(10), receiver).await
-                                {
-                                    Ok(Ok(result)) => result,
-                                    _ => Err(tower_protocol::RpcError::application(
-                                        "delivery_unknown",
-                                        "Relay submission outcome is unknown; do not automatically retry",
-                                    )),
-                                }
-                            }
-                        } else {
-                            tower_agents::delivery::send(
-                                harness.id(),
-                                &endpoint,
-                                &text,
-                                steer,
-                                &env,
-                                Path::new(&cwd),
-                            )
-                            .await
-                        };
-                        let _ = ack.send(result.map(Some));
+                        let _ = ack.send(send.await.map(Some));
                     });
                     continue;
                 }
@@ -528,6 +498,12 @@ async fn serve(
         if server.is_none() && activity.refresh(state, now()) {
             publisher.publish(state).await?;
         }
+        if !held.messages.is_empty() && !state.stop_requested && !held.blocked(state) {
+            let text = held.messages.pop_front().unwrap_or_default();
+            held.delivered();
+            // Its sender was answered when the message was kept.
+            tokio::spawn(deliver(state, plan, &invocation, None, text, true));
+        }
         if stop_signal && !stop_confirmed {
             state.stop_requested = true;
             state.updated_at = now();
@@ -565,6 +541,118 @@ async fn serve(
             state.seq = state.seq.saturating_add(1);
             state.updated_at = now();
             publisher.publish(state).await?;
+        }
+    }
+}
+
+/// Messages waiting for the turn of a session whose harness cannot keep them
+/// until then. They last only as long as this launcher.
+#[derive(Default)]
+struct Held {
+    messages: std::collections::VecDeque<String>,
+    /// Until when the last delivered message may still be starting its turn.
+    settling: Option<tokio::time::Instant>,
+}
+impl Held {
+    /// Whether a message would join a turn instead of starting one.
+    fn blocked(&mut self, state: &RuntimeState) -> bool {
+        let busy = matches!(
+            state.status.as_str(),
+            "working" | "waiting_approval" | "waiting_input"
+        );
+        if busy
+            || self
+                .settling
+                .is_some_and(|t| t <= tokio::time::Instant::now())
+        {
+            self.settling = None;
+        }
+        busy || self.settling.is_some()
+    }
+    fn delivered(&mut self) {
+        // The harness reports the turn a message starts a moment later.
+        self.settling = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+    async fn settled(&self) {
+        match self.settling {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+    fn keep(&mut self, text: String) -> tower_sessions::Result<tower_protocol::DeliveryReceipt> {
+        if self.messages.len() >= 16 {
+            return Err(tower_protocol::RpcError::application(
+                "delivery_failed",
+                "Too many messages are waiting for this session",
+            ));
+        }
+        self.messages.push_back(text);
+        Ok(tower_protocol::DeliveryReceipt {
+            method: "queue".into(),
+            acknowledgement: "tower".into(),
+        })
+    }
+}
+
+/// Where the session's harness takes messages, as far as it has said.
+fn endpoint(state: &RuntimeState) -> tower_protocol::DeliveryEndpoint {
+    let mut endpoint: tower_protocol::DeliveryEndpoint = state
+        .private
+        .get("delivery")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    endpoint.thread_id = state.native.as_ref().map(|n| n.id.clone());
+    endpoint
+}
+
+/// The send of `text` over the session's own channel.
+fn deliver(
+    state: &RuntimeState,
+    plan: &LauncherPlan,
+    invocation: &tower_agents::config::Invocation,
+    relay: Option<mpsc::Sender<super::app_server::Submission>>,
+    text: String,
+    steer: bool,
+) -> impl Future<Output = tower_sessions::Result<tower_protocol::DeliveryReceipt>> + use<> {
+    let endpoint = endpoint(state);
+    let thread = endpoint.thread_id.clone();
+    let env = invocation.env.clone();
+    let cwd = plan.spec.cwd.clone();
+    let harness = plan.spec.harness;
+    async move {
+        let (Some(relay), Some(thread)) = (relay, thread) else {
+            return tower_agents::delivery::send(
+                harness.id(),
+                &endpoint,
+                &text,
+                steer,
+                &env,
+                Path::new(&cwd),
+            )
+            .await;
+        };
+        let (sender, receiver) = oneshot::channel();
+        if relay
+            .try_send(super::app_server::Submission {
+                thread,
+                text,
+                steer,
+                result: sender,
+            })
+            .is_err()
+        {
+            return Err(tower_protocol::RpcError::application(
+                "delivery_failed",
+                "Relay is unavailable or busy",
+            ));
+        }
+        match tokio::time::timeout(Duration::from_secs(10), receiver).await {
+            Ok(Ok(result)) => result,
+            _ => Err(tower_protocol::RpcError::application(
+                "delivery_unknown",
+                "Relay submission outcome is unknown; do not automatically retry",
+            )),
         }
     }
 }

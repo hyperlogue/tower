@@ -161,8 +161,39 @@ pub fn capabilities(harness: &str, endpoint: &DeliveryEndpoint, queue: bool) -> 
     }
 }
 
+/// Whether the harness can take a message into the turn a session is running.
+fn steers(harness: &str, endpoint: &DeliveryEndpoint) -> bool {
+    match harness {
+        "claude-code" | "antigravity" => true,
+        // Only an app-server connection can address the turn in progress.
+        "codex" => endpoint.app_server.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a message that should wait for a session's turn has to be held
+/// by its sender: the harness has no queue and hands every message over at
+/// once.
+pub fn needs_hold(harness: &str) -> bool {
+    harness == "antigravity"
+}
+
+/// The inbox line that carries `text`. Claude Code reads a message between
+/// the tool calls of a running turn unless it is marked to wait for the end.
+fn claude_message(text: &str, steer: bool) -> serde_json::Value {
+    let mut message = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": text},
+    });
+    if !steer {
+        message["priority"] = "later".into();
+    }
+    message
+}
+
 /// Hands `text` to the session. It reaches an idle session at once. A busy
 /// one takes it after the turn it is running, or into that turn when `steer`.
+/// A harness that [`needs_hold`] always takes it at once.
 pub async fn send(
     harness: &str,
     endpoint: &DeliveryEndpoint,
@@ -172,8 +203,7 @@ pub async fn send(
     cwd: &Path,
 ) -> Result<DeliveryReceipt> {
     validate_inner(endpoint, false)?;
-    // Only an app-server connection can address the turn in progress.
-    if steer && !(harness == "codex" && endpoint.app_server.is_some()) {
+    if steer && !steers(harness, endpoint) {
         return Err(error(
             "unsupported",
             "Target cannot add a message to its running turn",
@@ -208,10 +238,8 @@ pub async fn send(
                 .map_err(|_| error("internal_error", "Cannot encode delivery"))?;
             bytes.push(b'\n');
             bytes.extend(
-                serde_json::to_vec(
-                    &serde_json::json!({"type":"user","message":{"role":"user","content":text}}),
-                )
-                .map_err(|_| error("internal_error", "Cannot encode delivery"))?,
+                serde_json::to_vec(&claude_message(text, steer))
+                    .map_err(|_| error("internal_error", "Cannot encode delivery"))?,
             );
             bytes.push(b'\n');
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -700,39 +728,49 @@ mod tests {
     }
 
     #[test]
-    fn only_a_codex_app_server_session_can_be_steered() {
-        let runtime = runtime().unwrap();
+    fn a_harness_steers_only_over_a_channel_into_its_running_turn() {
         let mut endpoint = DeliveryEndpoint {
             thread_id: Some("thread".into()),
             ..Default::default()
         };
-        for harness in ["codex", "claude-code", "antigravity"] {
-            let refused = runtime
+        assert!(steers("claude-code", &endpoint));
+        assert!(steers("antigravity", &endpoint));
+        assert!(!steers("opencode", &endpoint));
+        assert!(!steers("codex", &endpoint));
+        let runtime = runtime().unwrap();
+        let steer = |endpoint: &DeliveryEndpoint| {
+            runtime
                 .block_on(send(
-                    harness,
-                    &endpoint,
+                    "codex",
+                    endpoint,
                     "hello",
                     true,
                     &Environment::new(),
                     Path::new("/"),
                 ))
-                .unwrap_err();
-            assert_eq!(refused.data.code, "unsupported", "{harness}");
-        }
+                .unwrap_err()
+                .data
+                .code
+        };
+        assert_eq!(steer(&endpoint), "unsupported");
         // With a connection the request is attempted, and never falls back
         // to the queue command.
         endpoint.app_server = Some("unix:///nonexistent/tower-test.sock".into());
-        let unreachable = runtime
-            .block_on(send(
-                "codex",
-                &endpoint,
-                "hello",
-                true,
-                &Environment::new(),
-                Path::new("/"),
-            ))
-            .unwrap_err();
-        assert_eq!(unreachable.data.code, "channel_unavailable");
+        assert!(steers("codex", &endpoint));
+        assert_eq!(steer(&endpoint), "channel_unavailable");
+    }
+
+    #[test]
+    fn a_claude_message_waits_for_the_turn_unless_it_steers() {
+        let waiting = claude_message("hello", false);
+        assert_eq!(waiting["priority"], "later");
+        assert_eq!(waiting["message"]["content"], "hello");
+        let steering = claude_message("hello", true);
+        assert!(steering.get("priority").is_none());
+        assert_eq!(steering["type"], "user");
+        // Only a harness without a queue leaves the waiting to its sender.
+        assert!(needs_hold("antigravity"));
+        assert!(!needs_hold("claude-code") && !needs_hold("codex"));
     }
 
     #[test]

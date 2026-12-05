@@ -237,7 +237,8 @@ enum Command {
         #[arg(long, help = "Read message text from stdin")]
         stdin: bool,
         /// Add the message to the turn the target is running instead of
-        /// leaving it for the next one. Only Codex app-server sessions can.
+        /// leaving it for the next one. Claude Code, Antigravity and Codex
+        /// app-server sessions can.
         #[arg(long)]
         steer: bool,
     },

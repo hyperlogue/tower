@@ -205,7 +205,8 @@ Route messages and resolve permission boundaries safely:
 # it after the turn it is running.
 tower-cli send SESSION_ID "Investigate and fix the failing test suite."
 
-# Add the message to the running turn instead (Codex app-server sessions only)
+# Add the message to the running turn instead (Claude Code, Antigravity and
+# Codex app-server sessions)
 tower-cli send --steer SESSION_ID "Stop: that branch is already merged."
 
 # Inspect and resolve pending message approvals

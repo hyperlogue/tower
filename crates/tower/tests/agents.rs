@@ -158,7 +158,7 @@ done
 // agent's shell commands, and agentapi accepts no other credential.
 const AGY: &str = r#"#!/bin/sh
 if [ "$1" = agentapi ]; then
-  { printf '%s\n' "$@"; printf 'address=%s\ntoken=%s\nconversation=%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$ANTIGRAVITY_CONVERSATION_ID"; } > "$HOME/agentapi.call"
+  { printf '%s\n' "$@"; printf 'address=%s\ntoken=%s\nconversation=%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$ANTIGRAVITY_CONVERSATION_ID"; } >> "$HOME/agentapi.call"
   if [ "$ANTIGRAVITY_CSRF_TOKEN" = "$(cat "$HOME/server.token")" ]; then
     printf '{"response":{"sendMessage":{"recipientId":"%s"}}}\n' "$ANTIGRAVITY_CONVERSATION_ID"
   else
@@ -170,12 +170,21 @@ shell() {
   ANTIGRAVITY_LS_ADDRESS=$1 ANTIGRAVITY_CSRF_TOKEN=$2 ANTIGRAVITY_CONVERSATION_ID=$3 \
     "$TOWER_TEST_BIN" get "$TOWER_AGENT_ID" >/dev/null 2>&1
 }
-printf '{"conversationId":"native-antigravity"}' | "$TOWER_TEST_BIN" hook antigravity SessionStart
+report() { printf '{"conversationId":"native-antigravity"}' | "$TOWER_TEST_BIN" hook antigravity "$1"; }
+report SessionStart
 while [ ! -f "$HOME/prompted" ]; do sleep 0.03; done
 shell localhost:4242 shell-token native-antigravity
 shell localhost:4343 foreign-token another-conversation
 touch "$HOME/commanded"
-while :; do sleep 1; done
+last=
+while :; do
+  phase=$(cat "$HOME/phase" 2>/dev/null || :)
+  if [ "$phase" != "$last" ]; then
+    case $phase in work) report PreInvocation;; idle) report Stop;; esac
+    last=$phase
+  fi
+  sleep 0.03
+done
 "#;
 
 #[test]
@@ -212,8 +221,31 @@ fn antigravity_messages_reach_the_conversation_once_its_agent_runs_a_tower_comma
         ),
         "{call}"
     );
+
+    // Antigravity adds every message to a running turn, so one that should
+    // wait for the turn is kept until the conversation is idle.
+    let calls = || std::fs::read_to_string(root.join("agentapi.call")).unwrap();
+    f.phase("work");
+    f.wait(id, "working");
+    let waiting = f.call(&["send", id, "waiting message"]);
+    assert_eq!(waiting["method"], "queue");
+    assert_eq!(waiting["acknowledgement"], "tower");
+    let steered = f.call(&["send", "--steer", id, "steering message"]);
+    assert_eq!(steered["method"], "native");
+    assert!(calls().contains("steering message"));
+    assert!(!calls().contains("waiting message"));
+    f.phase("idle");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !calls().contains("waiting message") {
+        assert!(Instant::now() < until, "{}", calls());
+        thread::sleep(Duration::from_millis(40));
+    }
+
     std::fs::write(root.join("server.token"), "restarted").unwrap();
-    let rejected = f.command(&["send", id, "lost"]).output().unwrap();
+    let rejected = f
+        .command(&["send", "--steer", id, "lost"])
+        .output()
+        .unwrap();
     assert!(!rejected.status.success());
     assert!(!String::from_utf8_lossy(&rejected.stderr).contains("shell-token"));
     f.call(&["kill", id]);

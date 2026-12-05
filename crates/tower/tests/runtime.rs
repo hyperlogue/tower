@@ -1006,6 +1006,8 @@ fn native_messaging_approval_retry_and_persistent_privacy() {
         json!({"type":"auth","token":"fixture-inbox-token"})
     );
     let message: Value = serde_json::from_str(&lines[1]).unwrap();
+    // Without a request to steer, the message waits for a running turn.
+    assert_eq!(message["priority"], "later");
     assert!(
         message["message"]["content"]
             .as_str()
