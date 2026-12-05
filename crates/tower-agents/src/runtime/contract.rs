@@ -27,6 +27,9 @@ pub struct Report {
     pub message: Option<String>,
     #[serde(default)]
     pub pty_only: bool,
+    /// Add `message` to the running turn instead of leaving it for the next.
+    #[serde(default)]
+    pub steer: bool,
 }
 /// A fresh launch of `id` running `spec`, with its directories created below
 /// `paths`. An embedded launch has no daemon socket.
@@ -125,6 +128,7 @@ pub fn stop(plan: &LauncherPlan, token: &str) -> io::Result<()> {
             delivery: None,
             message: None,
             pty_only: false,
+            steer: false,
         },
     )
 }
@@ -133,6 +137,7 @@ pub fn send_message(
     token: &str,
     text: &str,
     pty_only: bool,
+    steer: bool,
 ) -> Result<tower_protocol::DeliveryReceipt> {
     let report = Report {
         token: token.into(),
@@ -142,6 +147,7 @@ pub fn send_message(
         delivery: None,
         message: Some(text.into()),
         pty_only,
+        steer,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

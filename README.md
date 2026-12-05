@@ -201,8 +201,12 @@ and check picker input. They pass the selected working directory to `session.ope
 Route messages and resolve permission boundaries safely:
 
 ```sh
-# Send a message to an active terminal agent session
+# Send a message to an active terminal agent session. A busy session takes
+# it after the turn it is running.
 tower-cli send SESSION_ID "Investigate and fix the failing test suite."
+
+# Add the message to the running turn instead (Codex app-server sessions only)
+tower-cli send --steer SESSION_ID "Stop: that branch is already merged."
 
 # Inspect and resolve pending message approvals
 tower-cli approval status APPROVAL_ID

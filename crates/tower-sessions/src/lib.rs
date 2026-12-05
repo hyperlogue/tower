@@ -63,10 +63,13 @@ pub trait ManagedBackend: Send + Sync {
         Ok(None)
     }
 
+    /// `steer` adds the message to the turn the session is running; without
+    /// it the message waits for that turn to end.
     fn send_message(
         &self,
         _session: &ManagedSession,
         _text: &str,
+        _steer: bool,
     ) -> Result<tower_protocol::DeliveryReceipt> {
         Err(RpcError::application(
             "unsupported",

@@ -11,5 +11,6 @@ pub trait RegisteredDelivery: Send + Sync {
         agent: &AgentRecord,
         endpoint: &DeliveryEndpoint,
         text: &str,
+        steer: bool,
     ) -> Result<DeliveryReceipt>;
 }

@@ -24,13 +24,14 @@ impl RegisteredDelivery for Delivery {
         _: &AgentRecord,
         _: &DeliveryEndpoint,
         _: &str,
+        steer: bool,
     ) -> std::result::Result<DeliveryReceipt, RpcError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match self.outcome {
             1 => Err(app("delivery_failed", "Known failure")),
             2 => Err(app("delivery_unknown", "Unknown outcome")),
             _ => Ok(DeliveryReceipt {
-                method: "native".into(),
+                method: if steer { "steered" } else { "native" }.into(),
                 acknowledgement: "harness".into(),
             }),
         }
@@ -75,6 +76,15 @@ fn send(
     body: &str,
     context: CallerContext,
 ) -> std::result::Result<serde_json::Value, RpcError> {
+    send_with(s, to, body, false, context)
+}
+fn send_with(
+    s: &Service,
+    to: &str,
+    body: &str,
+    steer: bool,
+    context: CallerContext,
+) -> std::result::Result<serde_json::Value, RpcError> {
     s.send_message(
         &Request {
             jsonrpc: "2.0".into(),
@@ -83,6 +93,7 @@ fn send(
             params: value(MessageSendParams {
                 to: to.into(),
                 body: body.into(),
+                steer,
                 ..Default::default()
             })
             .unwrap(),
@@ -94,6 +105,13 @@ fn send(
         },
     )
     .map(|v| serde_json::to_value(v).unwrap())
+}
+#[test]
+fn a_message_steers_only_when_its_sender_asks() {
+    let (_dir, _store, s, _calls, _a, b, _ctx) = messaging(0);
+    assert_eq!(send(&s, &b, "wait", human()).unwrap()["method"], "native");
+    let steered = send_with(&s, &b, "now", true, human()).unwrap();
+    assert_eq!(steered["method"], "steered");
 }
 #[test]
 fn approval_resend_throttle_and_body_privacy() {
@@ -310,6 +328,7 @@ fn concurrent_identical_sends_reserve_one_submission_without_blocking_registry_r
             _: &AgentRecord,
             _: &DeliveryEndpoint,
             _: &str,
+            _: bool,
         ) -> std::result::Result<DeliveryReceipt, RpcError> {
             self.entered.send(()).unwrap();
             self.release

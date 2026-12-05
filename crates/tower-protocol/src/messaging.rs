@@ -63,6 +63,10 @@ pub struct MessageSendParams {
     pub from_token: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_label: Option<String>,
+    /// Add the message to the turn the target is running instead of leaving
+    /// it for the target's next turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

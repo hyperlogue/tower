@@ -374,6 +374,7 @@ async fn serve(
                     let env = invocation.env.clone();
                     let cwd = plan.spec.cwd.clone();
                     let harness = plan.spec.harness;
+                    let steer = report.steer;
                     tokio::spawn(async move {
                         let result = if let (Some(relay), Some(thread)) = (relay, thread) {
                             let (sender, receiver) = oneshot::channel();
@@ -381,6 +382,7 @@ async fn serve(
                                 .try_send(super::app_server::Submission {
                                     thread,
                                     text,
+                                    steer,
                                     result: sender,
                                 })
                                 .is_err()
@@ -404,6 +406,7 @@ async fn serve(
                                 harness.id(),
                                 &endpoint,
                                 &text,
+                                steer,
                                 &env,
                                 Path::new(&cwd),
                             )

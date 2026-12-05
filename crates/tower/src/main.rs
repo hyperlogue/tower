@@ -236,6 +236,10 @@ enum Command {
         body: Option<String>,
         #[arg(long, help = "Read message text from stdin")]
         stdin: bool,
+        /// Add the message to the turn the target is running instead of
+        /// leaving it for the next one. Only Codex app-server sessions can.
+        #[arg(long)]
+        steer: bool,
     },
     Approve {
         id: String,
@@ -733,7 +737,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 )
                 .await?,
         )?,
-        Command::Send { to, body, stdin } => {
+        Command::Send {
+            to,
+            body,
+            stdin,
+            steer,
+        } => {
             let body = if stdin {
                 let bytes = tokio::task::spawn_blocking(|| {
                     tower_pal::read_stdin_bounded(32 * 1024, std::time::Duration::from_secs(30))
@@ -750,6 +759,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         &MessageSendParams {
                             to,
                             body,
+                            steer,
                             ..Default::default()
                         },
                     )

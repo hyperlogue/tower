@@ -254,6 +254,13 @@ export async function serve(endpoint) {
     // Like Codex, a thread without subscribers unloads once it is idle.
     if (!thread.subscribers.size) thread.loaded = false;
     persist();
+    drain(thread);
+  }
+  // Like Codex, an idle thread starts a turn for its oldest queued message.
+  function drain(thread) {
+    if (thread.active || !thread.queue?.length) return;
+    const next = thread.queue.shift();
+    dispatchPrompt(thread, next.peer, next.params);
   }
   function unsubscribe(peer, thread) {
     const had = peer.subscriptions.delete(thread.id); thread.subscribers.delete(peer);
@@ -305,15 +312,20 @@ export async function serve(endpoint) {
     if (params.input.some(block => !block || !['text', 'localImage', 'image'].includes(block.type) || (block.type === 'text' && typeof block.text !== 'string'))) invalid('unsupported input');
     const text = params.input.filter(block => block.type === 'text').map(block => block.text).join('');
     if (Buffer.byteLength(text) > 32 * 1024) invalid('fixture prompt too large');
-    if (thread.active) throw new RpcFailure(-32000, 'thread is busy');
     if (thread.turns.length >= 512) throw new RpcFailure(-32000, 'fixture turn capacity');
     const dispatchFile = path.join(home, 'dispatches');
     if (fs.existsSync(dispatchFile) && fs.statSync(dispatchFile).size > 16 * 1024 * 1024) throw new RpcFailure(-32000, 'fixture dispatch capacity');
+    // Like Codex, a turn request for a busy thread joins the turn it is running.
+    if (thread.active) {
+      fs.appendFileSync(dispatchFile, `codex-steer:${text}\n`, {mode: 0o600});
+      peer.reply(rpcId, {turn: clone(thread.active)});
+      return;
+    }
     fs.appendFileSync(dispatchFile, `codex:${text}\n`, {mode: 0o600});
     const turn = {id: `turn-${++nextTurn}`, status: 'inProgress', items: []};
     thread.turns.push(turn); thread.active = turn; thread.flags = []; thread.updatedAt = Math.floor(Date.now() / 1000);
     if (params.model !== undefined) thread.model = params.model;
-    peer.reply(rpcId, {turn: clone(turn)});
+    if (rpcId !== undefined) peer.reply(rpcId, {turn: clone(turn)});
     notify(thread, 'turn/started', {turn: clone(turn)}); statusChanged(thread); persist();
     if (text === 'approve-backlog') {
       for (let index = 0; index < 450; index++) notify(thread, 'item/started', {turnId: turn.id, item: {id: `tool-${index}`, type: 'commandExecution', command: 'fixture'}});
@@ -400,6 +412,19 @@ export async function serve(endpoint) {
           result = page(params.sortDirection === 'asc' ? thread.turns : [...thread.turns].reverse(), params); break;
         }
         case 'turn/start': dispatchPrompt(lookup(params.threadId, true), peer, params, id); return;
+        case 'thread/queue/add': {
+          // An older Codex answers a method it does not know this way.
+          if (fs.existsSync(path.join(home, 'no-queue'))) throw new RpcFailure(-32600, 'Invalid request: unknown variant `thread/queue/add`');
+          const thread = lookup(params.threadId, true);
+          if (typeof params.clientUserMessageId !== 'string' || !Array.isArray(params.input) || !params.input.length) invalid('queued submission required');
+          thread.queue ??= [];
+          if (thread.queue.length >= 16) throw new RpcFailure(-32000, 'fixture queue capacity');
+          thread.queue.push({peer, params});
+          peer.reply(id, {queuedSubmission: {id: `queued-${thread.turns.length}-${thread.queue.length}`, input: params.input, clientUserMessageId: params.clientUserMessageId, responsesapiClientMetadata: null}});
+          notify(thread, 'thread/queue/changed', {threadId: thread.id});
+          drain(thread);
+          return;
+        }
         case 'turn/interrupt': {
           const thread = lookup(params.threadId, true);
           if (!thread.active || thread.active.id !== params.turnId) throw new RpcFailure(-32600, 'turn is not active');

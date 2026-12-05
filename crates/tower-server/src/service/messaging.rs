@@ -534,12 +534,12 @@ impl Service {
             self.backends
                 .get(&session.protocol)
                 .ok_or_else(|| app("unsupported", "Session backend is unavailable"))
-                .and_then(|b| b.send_message(&session, &text))
+                .and_then(|b| b.send_message(&session, &text, p.steer))
         } else {
             self.backends
                 .delivery()
                 .ok_or_else(|| app("unsupported", "External delivery is unavailable"))
-                .and_then(|b| b.send(&target, &endpoint, &text))
+                .and_then(|b| b.send(&target, &endpoint, &text, p.steer))
         };
         let outcome = match &result {
             Ok(_) => Some(true),

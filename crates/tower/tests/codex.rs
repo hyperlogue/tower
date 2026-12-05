@@ -269,7 +269,7 @@ trust_level = "trusted"
     let id = opened["id"].as_str().unwrap();
     let first = f.response(id, 0).await;
     let delivery = f.call(&["send", id, "A Tower-delivered message: reply with ready."]);
-    assert_eq!(delivery["method"], "native");
+    assert_eq!(delivery["method"], "queue");
     assert_eq!(delivery["acknowledgement"], "harness");
     let first = f.response(id, first).await;
     let mut a = f.attach(id);
@@ -536,7 +536,7 @@ trust_level="trusted"
     let id = registered["id"].as_str().unwrap();
     f.call(&["rpc","agent.delivery",&json!({"id":id,"token":registered["token"],"delivery":{"thread_id":thread,"app_server":endpoint,"codex_home":home}}).to_string()]);
     let sent = f.call(&["send", id, "Exercise the native approval path."]);
-    assert_eq!(sent["method"], "native");
+    assert_eq!(sent["method"], "queue");
     let observed = tokio::time::timeout(Duration::from_secs(10), async {
         while !approval.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;

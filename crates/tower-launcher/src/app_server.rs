@@ -20,11 +20,56 @@ use tower_agents::{
     runtime::LauncherPlan,
 };
 
+type Outcome =
+    tokio::sync::oneshot::Sender<tower_sessions::Result<tower_protocol::DeliveryReceipt>>;
 pub(crate) struct Submission {
     pub thread: String,
     pub text: String,
-    pub result:
-        tokio::sync::oneshot::Sender<tower_sessions::Result<tower_protocol::DeliveryReceipt>>,
+    /// Add the message to the running turn instead of queueing it behind it.
+    pub steer: bool,
+    pub result: Outcome,
+}
+/// A message Codex has not answered for yet.
+struct Delivery {
+    thread: String,
+    text: String,
+    /// False while the message is queued, which Codex may be unable to do.
+    steer: bool,
+    result: Outcome,
+}
+/// Writes `message` to Codex under the next reserved request ID.
+async fn submit(
+    upstream: &mut codex_service::Socket,
+    shared: &Shared,
+    connection: u64,
+    monitor: &mut Monitor,
+    messages: &mut BTreeMap<String, Delivery>,
+    next: &mut u64,
+    message: Delivery,
+) -> io::Result<()> {
+    let id = format!("tower:message:{next}");
+    *next = next.saturating_add(1);
+    let request = match tower_agents::delivery::codex_request(
+        id.as_str(),
+        &message.thread,
+        &message.text,
+        message.steer,
+    ) {
+        Ok(request) => request,
+        Err(e) => {
+            let _ = message.result.send(Err(e));
+            return Ok(());
+        }
+    };
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .insert((connection, json!(id).to_string()));
+    messages.insert(id, message);
+    monitor.observe(&request, false);
+    send(upstream, &request).await
 }
 #[derive(Default)]
 struct State {
@@ -560,25 +605,19 @@ async fn bridge(
                     let _ = submission.result.send(Err(delivery_unavailable()));
                     continue;
                 }
-                let id = format!("tower:message:{next_message}");
-                next_message = next_message.saturating_add(1);
-                let request = json!({
-                    "id": id,
-                    "method": "turn/start",
-                    "params": {
-                        "threadId": submission.thread,
-                        "input": [{"type": "text", "text": submission.text, "text_elements": []}],
-                    },
-                });
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .pending
-                    .insert((connection, json!(id).to_string()));
-                messages.insert(id, submission.result);
-                monitor.observe(&request, false);
-                send(&mut upstream, &request).await?;
+                let Submission { thread, text, steer, result } = submission;
+                // An ephemeral thread has no queue.
+                let steer = steer || monitor.ephemeral;
+                submit(
+                    &mut upstream,
+                    &shared,
+                    connection,
+                    &mut monitor,
+                    &mut messages,
+                    &mut next_message,
+                    Delivery { thread, text, steer, result },
+                )
+                .await?;
             }
             frame = client.next(), if client_open => {
                 let Some(Ok(frame)) = frame else {
@@ -726,37 +765,49 @@ async fn bridge(
                         }
                         continue;
                     }
-                    if let Some(reply) = value["id"].as_str().and_then(|id| messages.remove(id)) {
+                    if let Some(message) = value["id"].as_str().and_then(|id| messages.remove(id)) {
+                        use tower_agents::delivery::CodexReply;
                         shared
                             .state
                             .lock()
                             .unwrap()
                             .pending
                             .remove(&(connection, key));
-                        let result = if value.get("error").is_some() {
-                            Err(tower_protocol::RpcError::application(
-                                "delivery_failed",
-                                "Codex rejected the turn",
-                            ))
-                        } else if value
-                            .pointer("/result/turn/id")
-                            .and_then(Value::as_str)
-                            .is_some()
-                        {
-                            Ok(tower_protocol::DeliveryReceipt {
-                                method: "native".into(),
-                                acknowledgement: "harness".into(),
-                            })
-                        } else {
-                            Err(tower_protocol::RpcError::application(
+                        let reply = tower_agents::delivery::codex_reply(&value, message.steer);
+                        if matches!(reply, CodexReply::CannotQueue) {
+                            if shared.paused.load(Ordering::Acquire)
+                                || monitor.thread.as_deref() != Some(&message.thread)
+                            {
+                                let _ = message.result.send(Err(delivery_unavailable()));
+                                continue;
+                            }
+                            submit(
+                                &mut upstream,
+                                &shared,
+                                connection,
+                                &mut monitor,
+                                &mut messages,
+                                &mut next_message,
+                                Delivery { steer: true, ..message },
+                            )
+                            .await?;
+                            continue;
+                        }
+                        let result = match reply {
+                            CodexReply::Accepted(receipt) => Ok(receipt),
+                            CodexReply::Unknown => Err(tower_protocol::RpcError::application(
                                 "delivery_unknown",
-                                "Unexpected Codex turn response; do not automatically retry",
-                            ))
+                                "Unexpected Codex response; do not automatically retry",
+                            )),
+                            _ => Err(tower_protocol::RpcError::application(
+                                "delivery_failed",
+                                "Codex rejected the message",
+                            )),
                         };
                         if let Some(event) = monitor.observe(&value, true) {
                             publish(&events, &shared.state, connection, event).await?;
                         }
-                        let _ = reply.send(result);
+                        let _ = message.result.send(result);
                         continue;
                     }
                     requests.remove(&key);
@@ -1011,7 +1062,14 @@ impl Monitor {
             return None;
         }
         match method? {
-            "turn/started" => self.event("UserPromptSubmit", json!({})),
+            "turn/started" => {
+                let mut event = self.event("UserPromptSubmit", json!({}))?;
+                // A queued message starts its turn without a request to answer.
+                if !self.ephemeral {
+                    event.resumable = Some(true);
+                }
+                Some(event)
+            }
             "turn/completed" => self.event(
                 if p["turn"]["status"] == "failed" {
                     "StopFailure"

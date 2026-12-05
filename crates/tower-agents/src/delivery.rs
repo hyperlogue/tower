@@ -140,8 +140,7 @@ pub fn capabilities(harness: &str, endpoint: &DeliveryEndpoint, queue: bool) -> 
         "claude-code" if endpoint.messaging_token.is_none() => ("none", Some("no_messaging_token")),
         "claude-code" => ("native", None),
         "codex" if endpoint.thread_id.is_none() => ("none", Some("no_thread_id")),
-        // Either channel reaches an idle thread at once. They differ for a busy
-        // one: the app-server adds to the running turn, the queue waits for it.
+        // The app-server and the queue command feed the same thread queue.
         "codex" if endpoint.app_server.is_some() || queue => ("native", None),
         "codex" => ("none", Some("codex_too_old")),
         "antigravity" if endpoint.thread_id.is_none() => ("none", Some("no_conversation_id")),
@@ -162,14 +161,24 @@ pub fn capabilities(harness: &str, endpoint: &DeliveryEndpoint, queue: bool) -> 
     }
 }
 
+/// Hands `text` to the session. It reaches an idle session at once. A busy
+/// one takes it after the turn it is running, or into that turn when `steer`.
 pub async fn send(
     harness: &str,
     endpoint: &DeliveryEndpoint,
     text: &str,
+    steer: bool,
     env: &Environment,
     cwd: &Path,
 ) -> Result<DeliveryReceipt> {
     validate_inner(endpoint, false)?;
+    // Only an app-server connection can address the turn in progress.
+    if steer && !(harness == "codex" && endpoint.app_server.is_some()) {
+        return Err(error(
+            "unsupported",
+            "Target cannot add a message to its running turn",
+        ));
+    }
     match harness {
         "claude-code" => {
             let path = endpoint
@@ -229,9 +238,9 @@ pub async fn send(
         }
         "codex" => {
             if endpoint.app_server.is_some() {
-                match app_server(endpoint, text).await {
+                match app_server(endpoint, text, steer).await {
                     Ok(receipt) => return Ok(receipt),
-                    Err(e) if e.data.code == "channel_unavailable" => {}
+                    Err(e) if e.data.code == "channel_unavailable" && !steer => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -385,12 +394,14 @@ impl RegisteredDelivery for NativeDelivery {
         agent: &AgentRecord,
         endpoint: &DeliveryEndpoint,
         text: &str,
+        steer: bool,
     ) -> Result<DeliveryReceipt> {
         runtime()?
             .block_on(send(
                 &agent.harness,
                 endpoint,
                 text,
+                steer,
                 &tower_pal::environment(),
                 Path::new("/"),
             ))
@@ -403,10 +414,116 @@ impl RegisteredDelivery for NativeDelivery {
     }
 }
 
-async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryReceipt> {
+/// The app-server request that hands `text` to a Codex thread: added to the
+/// turn it is running when `steer`, otherwise queued until the thread is idle.
+pub fn codex_request(
+    id: impl Into<serde_json::Value>,
+    thread: &str,
+    text: &str,
+    steer: bool,
+) -> Result<serde_json::Value> {
+    let mut params = serde_json::json!({
+        "threadId": thread,
+        "input": [{"type": "text", "text": text, "text_elements": []}],
+    });
+    if !steer {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| error("internal_error", "Random source unavailable"))?;
+        bytes[6] = bytes[6] & 0x0f | 0x40;
+        bytes[8] = bytes[8] & 0x3f | 0x80;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        params["clientUserMessageId"] = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+        .into();
+    }
+    Ok(serde_json::json!({
+        "id": id.into(),
+        "method": if steer { "turn/start" } else { "thread/queue/add" },
+        "params": params,
+    }))
+}
+
+/// What Codex answered to a [`codex_request`].
+pub enum CodexReply {
+    Accepted(DeliveryReceipt),
+    /// This Codex or this thread has no queue; the message was not taken.
+    CannotQueue,
+    Rejected,
+    Unknown,
+}
+
+pub fn codex_reply(reply: &serde_json::Value, steer: bool) -> CodexReply {
+    if let Some(e) = reply.get("error") {
+        // An older Codex does not know the method, and an ephemeral thread or
+        // a connection without the experimental API is refused it.
+        let refused = matches!(e["code"].as_i64(), Some(-32600 | -32601));
+        return if !steer && refused {
+            CodexReply::CannotQueue
+        } else {
+            CodexReply::Rejected
+        };
+    }
+    let (identity, method) = if steer {
+        ("/result/turn/id", "native")
+    } else {
+        ("/result/queuedSubmission/id", "queue")
+    };
+    match reply.pointer(identity).and_then(serde_json::Value::as_str) {
+        Some(_) => CodexReply::Accepted(DeliveryReceipt {
+            method: method.into(),
+            acknowledgement: "harness".into(),
+        }),
+        None => CodexReply::Unknown,
+    }
+}
+
+async fn app_server(
+    endpoint: &DeliveryEndpoint,
+    text: &str,
+    steer: bool,
+) -> Result<DeliveryReceipt> {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+    type Socket = tokio_tungstenite::WebSocketStream<tower_pal::IpcStream>;
+    async fn call(
+        socket: &mut Socket,
+        request: &Value,
+        failed: &(dyn Fn(&'static str) -> RpcError + Sync),
+    ) -> Result<Value> {
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .map_err(|_| failed("App-server request write failed"))?;
+        loop {
+            let frame = socket
+                .next()
+                .await
+                .ok_or_else(|| failed("App-server connection closed"))?
+                .map_err(|_| failed("App-server read failed"))?;
+            match frame {
+                Message::Text(text) => {
+                    let value: Value = serde_json::from_str(&text)
+                        .map_err(|_| failed("Invalid app-server response"))?;
+                    if value["id"] == request["id"] && value.get("method").is_none() {
+                        return Ok(value);
+                    }
+                }
+                Message::Ping(_) => socket
+                    .flush()
+                    .await
+                    .map_err(|_| failed("App-server keepalive failed"))?,
+                _ => {}
+            }
+        }
+    }
     let path = endpoint
         .app_server
         .as_ref()
@@ -416,7 +533,7 @@ async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryR
         .thread_id
         .as_ref()
         .ok_or_else(|| error("unsupported", "no_thread_id"))?;
-    // Once the turn request is written its outcome is unknown until answered.
+    // Once the message is written its outcome is unknown until answered.
     let submitted = std::sync::atomic::AtomicBool::new(false);
     let failed = |message| {
         error(
@@ -428,6 +545,7 @@ async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryR
             message,
         )
     };
+    let rejected = || error("delivery_failed", "App-server rejected the request");
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let stream = tower_pal::connect(Path::new(path))
             .await
@@ -440,72 +558,43 @@ async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryR
                 .await
                 .map_err(|_| failed("App-server handshake failed"))?;
         let initialize = json!({
-            "clientInfo": {"name": "tower", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {"experimentalApi": true},
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "tower", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true},
+            },
         });
-        let turn = json!({
-            "threadId": thread,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
-        });
-        for (id, method, params) in [(1, "initialize", initialize), (3, "turn/start", turn)] {
-            let submit = id == 3;
-            if submit {
-                submitted.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            let request = json!({"id": id, "method": method, "params": params});
-            socket
-                .send(Message::Text(request.to_string().into()))
-                .await
-                .map_err(|_| failed("App-server request write failed"))?;
-            loop {
-                let frame = socket
-                    .next()
-                    .await
-                    .ok_or_else(|| failed("App-server connection closed"))?
-                    .map_err(|_| failed("App-server read failed"))?;
-                match frame {
-                    Message::Text(text) => {
-                        let value: Value = serde_json::from_str(&text)
-                            .map_err(|_| failed("Invalid app-server response"))?;
-                        if value["id"] != id || value.get("method").is_some() {
-                            continue;
-                        }
-                        if value.get("error").is_some() {
-                            return Err(error(
-                                "delivery_failed",
-                                "App-server rejected the request",
-                            ));
-                        }
-                        let started = value.pointer("/result/turn/id").and_then(Value::as_str);
-                        if submit && started.is_none() {
-                            return Err(error(
-                                "delivery_unknown",
-                                "App-server returned no turn identity",
-                            ));
-                        }
-                        break;
-                    }
-                    Message::Ping(_) => socket
-                        .flush()
-                        .await
-                        .map_err(|_| failed("App-server keepalive failed"))?,
-                    _ => {}
+        if call(&mut socket, &initialize, &failed)
+            .await?
+            .get("error")
+            .is_some()
+        {
+            return Err(rejected());
+        }
+        socket
+            .send(Message::Text(
+                json!({"method": "initialized"}).to_string().into(),
+            ))
+            .await
+            .map_err(|_| error("channel_unavailable", "App-server initialization failed"))?;
+        // A thread that cannot queue still takes the message as a turn.
+        for (id, steer) in [(2, steer), (3, true)] {
+            let request = codex_request(id, thread, text, steer)?;
+            submitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            match codex_reply(&call(&mut socket, &request, &failed).await?, steer) {
+                CodexReply::Accepted(receipt) => return Ok(receipt),
+                CodexReply::CannotQueue => {}
+                CodexReply::Rejected => return Err(rejected()),
+                CodexReply::Unknown => {
+                    return Err(error(
+                        "delivery_unknown",
+                        "App-server did not confirm the message",
+                    ));
                 }
             }
-            if !submit {
-                let initialized = json!({"method": "initialized"});
-                socket
-                    .send(Message::Text(initialized.to_string().into()))
-                    .await
-                    .map_err(|_| {
-                        error("channel_unavailable", "App-server initialization failed")
-                    })?;
-            }
         }
-        Ok(DeliveryReceipt {
-            method: "native".into(),
-            acknowledgement: "harness".into(),
-        })
+        Err(rejected())
     })
     .await;
     result.unwrap_or_else(|_| Err(failed("App-server operation timed out")))
@@ -567,6 +656,83 @@ mod tests {
         endpoint.thread_id = None;
         let caps = capabilities("codex", &endpoint, true);
         assert_eq!(caps.message_reason.as_deref(), Some("no_thread_id"));
+    }
+
+    #[test]
+    fn a_codex_message_is_queued_unless_it_steers_or_the_thread_has_no_queue() {
+        let queued = codex_request("q", "thread", "hello", false).unwrap();
+        assert_eq!(queued["method"], "thread/queue/add");
+        assert_eq!(queued["params"]["threadId"], "thread");
+        assert_eq!(queued["params"]["input"][0]["text"], "hello");
+        let id = queued["params"]["clientUserMessageId"].as_str().unwrap();
+        assert_eq!((id.len(), &id[14..15]), (36, "4"));
+        let steered = codex_request(3, "thread", "hello", true).unwrap();
+        assert_eq!(steered["method"], "turn/start");
+        assert!(steered["params"].get("clientUserMessageId").is_none());
+
+        let method = |reply, steer| match codex_reply(&reply, steer) {
+            CodexReply::Accepted(receipt) => receipt.method,
+            CodexReply::CannotQueue => "cannot-queue".into(),
+            CodexReply::Rejected => "rejected".into(),
+            CodexReply::Unknown => "unknown".into(),
+        };
+        let json = |text| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(
+            method(json(r#"{"result":{"queuedSubmission":{"id":"s"}}}"#), false),
+            "queue"
+        );
+        assert_eq!(
+            method(json(r#"{"result":{"turn":{"id":"t"}}}"#), true),
+            "native"
+        );
+        // A turn reply does not confirm a queued message, nor the reverse.
+        assert_eq!(
+            method(json(r#"{"result":{"turn":{"id":"t"}}}"#), false),
+            "unknown"
+        );
+        for code in [-32600, -32601] {
+            let refused = serde_json::json!({"error": {"code": code, "message": "no queue"}});
+            assert_eq!(method(refused.clone(), false), "cannot-queue");
+            assert_eq!(method(refused, true), "rejected");
+        }
+        let failed = json(r#"{"error":{"code":-32603,"message":"failed to read thread"}}"#);
+        assert_eq!(method(failed, false), "rejected");
+    }
+
+    #[test]
+    fn only_a_codex_app_server_session_can_be_steered() {
+        let runtime = runtime().unwrap();
+        let mut endpoint = DeliveryEndpoint {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        };
+        for harness in ["codex", "claude-code", "antigravity"] {
+            let refused = runtime
+                .block_on(send(
+                    harness,
+                    &endpoint,
+                    "hello",
+                    true,
+                    &Environment::new(),
+                    Path::new("/"),
+                ))
+                .unwrap_err();
+            assert_eq!(refused.data.code, "unsupported", "{harness}");
+        }
+        // With a connection the request is attempted, and never falls back
+        // to the queue command.
+        endpoint.app_server = Some("unix:///nonexistent/tower-test.sock".into());
+        let unreachable = runtime
+            .block_on(send(
+                "codex",
+                &endpoint,
+                "hello",
+                true,
+                &Environment::new(),
+                Path::new("/"),
+            ))
+            .unwrap_err();
+        assert_eq!(unreachable.data.code, "channel_unavailable");
     }
 
     #[test]

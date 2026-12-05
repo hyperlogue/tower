@@ -73,6 +73,7 @@ fn send_hook(harness: &str, event: &str) -> io::Result<()> {
             }),
             message: None,
             pty_only: false,
+            steer: false,
         },
     )
 }
@@ -102,6 +103,7 @@ fn send_endpoint() -> io::Result<()> {
             delivery: Some(endpoint),
             message: None,
             pty_only: false,
+            steer: false,
         },
     )
 }

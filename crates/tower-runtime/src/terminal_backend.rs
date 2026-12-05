@@ -155,8 +155,10 @@ impl ManagedBackend for TerminalBackend {
         &self,
         s: &ManagedSession,
         text: &str,
+        steer: bool,
     ) -> Result<tower_protocol::DeliveryReceipt> {
-        self.native.send_message(&self.session(s, true)?, text)
+        self.native
+            .send_message(&self.session(s, true)?, text, steer)
     }
     fn conversations(
         &self,

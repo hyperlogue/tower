@@ -1140,6 +1140,13 @@ cat
     assert!(!second.status.success());
     let error: Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(error["error"]["data"]["reason"], "target_busy_pty");
+    // Typed input cannot join a running turn.
+    let steered = f
+        .command(&["--json", "send", "--steer", id, "STEERED-PTY-MESSAGE"])
+        .output()
+        .unwrap();
+    let error: Value = serde_json::from_slice(&steered.stdout).unwrap();
+    assert_eq!(error["error"]["data"]["code"], "unsupported");
     // A configuration change reaches running sessions without a restart.
     f.config("[inject.opencode]\npty=false\n");
     let until = Instant::now() + Duration::from_secs(5);
@@ -1406,6 +1413,13 @@ fn codex_native_mode_uses_hooks_queue_and_its_own_process_without_a_host() {
     f.wait(id, "working");
     let receipt = f.call(&["send", id, "native fixture message"]);
     assert_eq!(receipt["method"], "queue");
+    // Without an app-server there is no way into the turn in progress.
+    let steered = f
+        .command(&["--json", "send", "--steer", id, "steered fixture message"])
+        .output()
+        .unwrap();
+    let error: Value = serde_json::from_slice(&steered.stdout).unwrap();
+    assert_eq!(error["error"]["data"]["code"], "unsupported");
     assert_eq!(
         std::fs::read_to_string(f.root.path().join("queued-thread"))
             .unwrap()
@@ -1424,6 +1438,61 @@ fn codex_native_mode_uses_hooks_queue_and_its_own_process_without_a_host() {
     assert_eq!(resumed["mode"], "native");
     assert_eq!(resumed["native_session_id"], native);
     assert_ne!(resumed["pid"], row["pid"]);
+    f.call(&["kill", id]);
+}
+
+#[test]
+fn a_codex_message_waits_for_the_running_turn_unless_it_steers() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let dispatches = || std::fs::read_to_string(root.join("dispatches")).unwrap_or_default();
+    let opened = f.call(&["launch", "codex", "--headless", "--", "hold"]);
+    let id = opened["id"].as_str().unwrap();
+    f.wait(id, "working");
+
+    let queued = f.call(&["send", id, "QUEUED-MARKER"]);
+    assert_eq!(queued["method"], "queue");
+    assert_eq!(queued["acknowledgement"], "harness");
+    let steered = f.call(&["send", "--steer", id, "STEERED-MARKER"]);
+    assert_eq!(steered["method"], "native");
+    let during = dispatches();
+    assert!(during.contains("codex-steer:[tower]"), "{during}");
+    assert!(during.contains("STEERED-MARKER"), "{during}");
+    assert!(!during.contains("QUEUED-MARKER"), "{during}");
+
+    std::fs::write(root.join("release-turn"), "").unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while !dispatches().contains("QUEUED-MARKER") {
+        assert!(Instant::now() < until, "{}", dispatches());
+        thread::sleep(Duration::from_millis(40));
+    }
+    let row = f.wait(id, "idle");
+    assert_eq!(row["caps"]["resume"], true);
+    let after = dispatches();
+    assert_eq!(after.matches("\ncodex:[tower]").count(), 1, "{after}");
+
+    // A Codex without a queue takes the message as a turn.
+    std::fs::write(root.join("no-queue"), "").unwrap();
+    let fallback = f.call(&["send", id, "FALLBACK-MARKER"]);
+    assert_eq!(fallback["method"], "native");
+    assert!(dispatches().contains("FALLBACK-MARKER"));
+    f.wait(id, "idle");
+    f.call(&["kill", id]);
+}
+
+#[test]
+fn a_queued_message_makes_a_fresh_codex_thread_resumable() {
+    let f = Fixture::new();
+    let opened = f.call(&["launch", "codex", "--headless"]);
+    let id = opened["id"].as_str().unwrap();
+    let row = f.wait(id, "idle");
+    assert_eq!(row["caps"]["resume"], false);
+    assert_eq!(f.call(&["send", id, "first input"])["method"], "queue");
+    let until = Instant::now() + Duration::from_secs(30);
+    while f.call(&["get", id])["caps"]["resume"] != true {
+        assert!(Instant::now() < until, "{}", f.call(&["get", id]));
+        thread::sleep(Duration::from_millis(40));
+    }
     f.call(&["kill", id]);
 }
 

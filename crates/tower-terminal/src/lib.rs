@@ -665,6 +665,7 @@ impl ManagedBackend for TerminalBackend {
         &self,
         session: &ManagedSession,
         text: &str,
+        steer: bool,
     ) -> Result<tower_protocol::DeliveryReceipt> {
         let binding = binding(session)?;
         let state =
@@ -689,14 +690,16 @@ impl ManagedBackend for TerminalBackend {
         .map_err(|_| error("internal_error", "Session credential is unavailable"))?;
         let token = String::from_utf8(token)
             .map_err(|_| error("internal_error", "Invalid session credential"))?;
-        match contract::send_message(&binding.plan, &token, text, false) {
+        match contract::send_message(&binding.plan, &token, text, false, steer) {
+            // Typed input waits for an idle prompt, so it cannot steer.
             Err(e)
-                if matches!(e.data.code.as_str(), "channel_unavailable" | "unsupported")
+                if !steer
+                    && matches!(e.data.code.as_str(), "channel_unavailable" | "unsupported")
                     && contract::injection_allowed(&self.paths, binding.plan.spec.harness)
                     && state.private.get("pty_supported")
                         == Some(&serde_json::Value::Bool(true)) =>
             {
-                contract::send_message(&binding.plan, &token, text, true)
+                contract::send_message(&binding.plan, &token, text, true, false)
             }
             Err(mut e) if e.data.code == "channel_unavailable" => {
                 e.data.code = "delivery_failed".into();
