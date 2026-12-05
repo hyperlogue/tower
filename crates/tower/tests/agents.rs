@@ -1392,7 +1392,7 @@ fn codex_native_mode_uses_hooks_queue_and_its_own_process_without_a_host() {
     assert_eq!(row["mode"], "native");
     assert_eq!(row["shared_process"], false);
     assert!(row["pid"].is_number());
-    assert_eq!(row["caps"]["message"], "queue");
+    assert_eq!(row["caps"]["message"], "native");
     assert!(
         !f.root
             .path()

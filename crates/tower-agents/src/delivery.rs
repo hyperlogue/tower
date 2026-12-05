@@ -140,9 +140,10 @@ pub fn capabilities(harness: &str, endpoint: &DeliveryEndpoint, queue: bool) -> 
         "claude-code" if endpoint.messaging_token.is_none() => ("none", Some("no_messaging_token")),
         "claude-code" => ("native", None),
         "codex" if endpoint.thread_id.is_none() => ("none", Some("no_thread_id")),
-        "codex" if endpoint.app_server.is_some() => ("native", None),
-        "codex" if !queue => ("none", Some("codex_too_old")),
-        "codex" => ("queue", None),
+        // Either channel reaches an idle thread at once. They differ for a busy
+        // one: the app-server adds to the running turn, the queue waits for it.
+        "codex" if endpoint.app_server.is_some() || queue => ("native", None),
+        "codex" => ("none", Some("codex_too_old")),
         "antigravity" if endpoint.thread_id.is_none() => ("none", Some("no_conversation_id")),
         "antigravity"
             if endpoint.antigravity_address.is_none() || endpoint.antigravity_token.is_none() =>
@@ -550,6 +551,22 @@ mod tests {
         endpoint.thread_id = None;
         let caps = capabilities("antigravity", &endpoint, false);
         assert_eq!(caps.message_reason.as_deref(), Some("no_conversation_id"));
+    }
+
+    #[test]
+    fn codex_reports_one_message_channel_whichever_way_it_is_reached() {
+        let mut endpoint = DeliveryEndpoint {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        };
+        assert_eq!(capabilities("codex", &endpoint, true).message, "native");
+        let caps = capabilities("codex", &endpoint, false);
+        assert_eq!(caps.message_reason.as_deref(), Some("codex_too_old"));
+        endpoint.app_server = Some("unix:///run/codex.sock".into());
+        assert_eq!(capabilities("codex", &endpoint, false).message, "native");
+        endpoint.thread_id = None;
+        let caps = capabilities("codex", &endpoint, true);
+        assert_eq!(caps.message_reason.as_deref(), Some("no_thread_id"));
     }
 
     #[test]
