@@ -718,7 +718,11 @@ fn relocated_bundle_preserves_owned_session_and_attach_streams_on_restart() {
     output(&mut a, b"READY");
     let mut b = attach();
     output(&mut b, b"READY");
-    wait_for(|| f.run(&["get", id])["attach_count"] == 2);
+    // The launcher publishes the agent pid after the harness may already print.
+    wait_for(|| {
+        let r = f.run(&["get", id]);
+        r["attach_count"] == 2 && r["pid"].is_u64()
+    });
     let record = f.run(&["get", id]);
     assert_eq!(record["ownership"], "owned");
     assert_eq!(record["attach_count"], 2);
