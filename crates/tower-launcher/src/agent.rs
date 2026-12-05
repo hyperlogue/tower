@@ -489,6 +489,18 @@ async fn serve(
                                 .private
                                 .insert("delivery".into(), serde_json::to_value(endpoint)?);
                         }
+                        if plan.spec.harness == tower_agents::Harness::Antigravity
+                            && !state.private.contains_key("delivery")
+                            && let Some(endpoint) = tower_agents::delivery::antigravity_endpoint(
+                                &invocation.env,
+                                &invocation.argv,
+                                Path::new(&plan.spec.cwd),
+                            )
+                        {
+                            state
+                                .private
+                                .insert("delivery".into(), serde_json::to_value(endpoint)?);
+                        }
                     }
                 }
                 publisher.publish(state).await?;

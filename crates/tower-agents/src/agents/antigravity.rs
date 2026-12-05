@@ -1,3 +1,4 @@
+pub(crate) mod messaging;
 mod observation;
 use crate::config::shell_quote;
 use crate::config::{home, hook, json_file, mirror, save_json};
@@ -200,6 +201,6 @@ impl AgentDefinition for Definition {
             "--gemini_dir".into(),
             overlay.to_string_lossy().into_owned(),
         ]);
-        Ok(())
+        messaging::configure(dir, env, argv)
     }
 }

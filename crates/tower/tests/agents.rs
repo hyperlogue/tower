@@ -154,6 +154,58 @@ while :; do
 done
 "#;
 
+// Antigravity's language server: its log names the HTTP port, and agentapi
+// accepts only the credential the launcher handed to agy.
+const AGY_LANGUAGE_SERVER: &str = r#"
+if [ "$1" = agentapi ]; then
+  { printf '%s\n' "$@"; printf 'address=%s\ntoken=%s\nconversation=%s\nserver=%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$ANTIGRAVITY_CONVERSATION_ID" "${ANTIGRAVITY_SERVER_CSRF_TOKEN:+leaked}"; } > "$HOME/agentapi.call"
+  if [ "$ANTIGRAVITY_CSRF_TOKEN" = "$(cat "$HOME/server.token")" ]; then
+    printf '{"response":{"sendMessage":{"recipientId":"%s"}}}\n' "$ANTIGRAVITY_CONVERSATION_ID"
+  else
+    printf '{"response":{},"error":"rpc error: code = Unauthenticated desc = invalid CSRF token"}\n'
+  fi
+  exit 0
+fi
+log=; previous=
+for arg in "$@"; do [ "$previous" = --log-file ] && log=$arg; previous=$arg; done
+printf '%s' "$ANTIGRAVITY_SERVER_CSRF_TOKEN" > "$HOME/server.token"
+printf 'I1204 server.go:1308] Language server listening on random port at 4241 for HTTPS (gRPC)\nI1204 server.go:1316] Language server listening on random port at 4242 for HTTP\n' > "$log"
+"#;
+
+#[test]
+fn antigravity_messages_reach_the_conversation_through_its_language_server() {
+    let f = Fixture::new();
+    let bin = f.root.path().join("bin/agy");
+    let body = FAKE.split_once('\n').unwrap().1;
+    std::fs::write(&bin, format!("#!/bin/sh{AGY_LANGUAGE_SERVER}{body}")).unwrap();
+    tower_pal::make_executable(&bin).unwrap();
+    let opened = f.call(&["launch", "agy", "--headless"]);
+    let id = opened["id"].as_str().unwrap();
+    let row = f.wait(id, "idle");
+    assert_eq!(row["caps"]["message"], "native");
+    let receipt = f.call(&["send", id, "fixture message"]);
+    assert_eq!(receipt["method"], "native");
+    let token = std::fs::read_to_string(f.root.path().join("server.token")).unwrap();
+    assert_eq!(token.len(), 64);
+    let call = std::fs::read_to_string(f.root.path().join("agentapi.call")).unwrap();
+    assert!(
+        call.starts_with("agentapi\nsend-message\n--title=tower\n--\nnative-antigravity\n"),
+        "{call}"
+    );
+    assert!(
+        call.ends_with(&format!(
+            "fixture message\naddress=127.0.0.1:4242\ntoken={token}\n\
+             conversation=native-antigravity\nserver=\n"
+        )),
+        "{call}"
+    );
+    std::fs::write(f.root.path().join("server.token"), "restarted").unwrap();
+    let rejected = f.command(&["send", id, "lost"]).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(&token));
+    f.call(&["kill", id]);
+}
+
 #[test]
 fn open_returns_while_git_is_blocked_and_later_links_the_nested_checkout() {
     let f = Fixture::new();

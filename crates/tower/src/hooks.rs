@@ -72,6 +72,7 @@ pub(crate) fn report(harness: &str, event: &str) -> Result<()> {
         codex_home: std::env::var("CODEX_HOME")
             .ok()
             .filter(|_| h == Harness::Codex),
+        ..Default::default()
     };
     let phase = match parsed.kind {
         EventKind::Compacting => Some("compacting"),

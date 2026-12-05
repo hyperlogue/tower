@@ -70,6 +70,21 @@ fn validate_inner(endpoint: &DeliveryEndpoint, check_sockets: bool) -> Result<()
     {
         return Err(error("invalid_params", "Invalid inbox credential"));
     }
+    if endpoint
+        .antigravity_address
+        .as_ref()
+        .is_some_and(|s| !loopback(s))
+    {
+        return Err(error(
+            "invalid_params",
+            "Antigravity requires a loopback host:port address",
+        ));
+    }
+    if endpoint.antigravity_token.as_ref().is_some_and(|s| {
+        s.0.trim().is_empty() || s.0.len() > 4096 || s.0.contains(['\0', '\r', '\n'])
+    }) {
+        return Err(error("invalid_params", "Invalid Antigravity credential"));
+    }
     if endpoint.thread_id.as_ref().is_some_and(|s| {
         s.is_empty()
             || s.len() > 512
@@ -90,6 +105,18 @@ fn validate_inner(endpoint: &DeliveryEndpoint, check_sockets: bool) -> Result<()
         ));
     }
     Ok(())
+}
+// agentapi speaks plaintext to the address with the server credential, so it
+// must never leave this machine.
+fn loopback(address: &str) -> bool {
+    ["localhost:", "127.0.0.1:", "[::1]:"].iter().any(|host| {
+        address.strip_prefix(host).is_some_and(|port| {
+            !port.is_empty()
+                && !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        })
+    })
 }
 fn error(code: &str, message: &str) -> RpcError {
     RpcError::application(code, message)
@@ -116,6 +143,13 @@ pub fn capabilities(harness: &str, endpoint: &DeliveryEndpoint, queue: bool) -> 
         "codex" if endpoint.app_server.is_some() => ("native", None),
         "codex" if !queue => ("none", Some("codex_too_old")),
         "codex" => ("queue", None),
+        "antigravity" if endpoint.thread_id.is_none() => ("none", Some("no_conversation_id")),
+        "antigravity"
+            if endpoint.antigravity_address.is_none() || endpoint.antigravity_token.is_none() =>
+        {
+            ("none", Some("no_language_server"))
+        }
+        "antigravity" => ("native", None),
         _ => ("none", Some("harness_unsupported")),
     };
     Capabilities {
@@ -241,11 +275,92 @@ pub async fn send(
                 )),
             }
         }
+        "antigravity" => antigravity(endpoint, text, env, cwd).await,
         _ => Err(error(
             "unsupported",
             "Harness has no native message channel",
         )),
     }
+}
+
+/// The language server endpoint a launched Antigravity session reports in its
+/// log, for the launcher that started it.
+pub fn antigravity_endpoint(
+    env: &Environment,
+    argv: &[String],
+    cwd: &Path,
+) -> Option<DeliveryEndpoint> {
+    let (address, token) = crate::agents::antigravity::messaging::endpoint(env, argv, cwd)?;
+    Some(DeliveryEndpoint {
+        antigravity_address: Some(address),
+        antigravity_token: Some(token),
+        ..Default::default()
+    })
+}
+
+async fn antigravity(
+    endpoint: &DeliveryEndpoint,
+    text: &str,
+    env: &Environment,
+    cwd: &Path,
+) -> Result<DeliveryReceipt> {
+    let (Some(conversation), Some(address), Some(token)) = (
+        endpoint.thread_id.as_ref(),
+        endpoint.antigravity_address.as_ref(),
+        endpoint.antigravity_token.as_ref(),
+    ) else {
+        return Err(error("unsupported", "no_language_server"));
+    };
+    let mut env = env.clone();
+    env.remove(crate::agents::antigravity::messaging::SERVER_TOKEN);
+    env.remove("ANTIGRAVITY_SOURCE_METADATA");
+    env.insert("ANTIGRAVITY_LS_ADDRESS".into(), address.clone());
+    env.insert("ANTIGRAVITY_CSRF_TOKEN".into(), token.0.clone());
+    env.insert("ANTIGRAVITY_CONVERSATION_ID".into(), conversation.clone());
+    // agentapi echoes the content back, escaped, in its JSON reply.
+    let limit = 64 * 1024 + 8 * text.len();
+    let result = tower_pal::capture(
+        &[
+            "agy".into(),
+            "agentapi".into(),
+            "send-message".into(),
+            "--title=tower".into(),
+            "--".into(),
+            conversation.clone(),
+            text.into(),
+        ],
+        &env,
+        cwd,
+        Duration::from_secs(10),
+        limit,
+    )
+    .await;
+    let (code, bytes) = result.map_err(|_| {
+        error(
+            "delivery_unknown",
+            "Antigravity delivery outcome is unknown; do not automatically retry",
+        )
+    })?;
+    // agentapi exits 0 after an RPC failure and reports it in the reply. Its
+    // output can carry connection details, so none of it is passed on.
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let failed = reply
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|e| !e.is_empty());
+    if failed {
+        return Err(error("delivery_failed", "Antigravity rejected the message"));
+    }
+    if code != 0 || reply.pointer("/response/sendMessage").is_none() {
+        return Err(error(
+            "delivery_unknown",
+            "Antigravity delivery outcome is unknown; do not automatically retry",
+        ));
+    }
+    Ok(DeliveryReceipt {
+        method: "native".into(),
+        acknowledgement: "harness".into(),
+    })
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
@@ -395,4 +510,47 @@ async fn app_server(endpoint: &DeliveryEndpoint, text: &str) -> Result<DeliveryR
     })
     .await;
     result.unwrap_or_else(|_| Err(failed("App-server operation timed out")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_protocol::Secret;
+
+    #[test]
+    fn antigravity_delivery_needs_a_conversation_and_a_loopback_server() {
+        let mut endpoint = DeliveryEndpoint {
+            thread_id: Some("3fd1a2c4-0000-4000-8000-000000000000".into()),
+            antigravity_address: Some("127.0.0.1:4242".into()),
+            antigravity_token: Some(Secret("server-token".into())),
+            ..Default::default()
+        };
+        assert!(validate_inner(&endpoint, false).is_ok());
+        assert_eq!(
+            capabilities("antigravity", &endpoint, false).message,
+            "native"
+        );
+        for address in [
+            "example.com:4242",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:042",
+            "127.0.0.1:70000",
+            "127.0.0.1:42/x",
+            "127.0.0.1.example.com:42",
+        ] {
+            endpoint.antigravity_address = Some(address.into());
+            assert!(validate_inner(&endpoint, false).is_err(), "{address}");
+        }
+        endpoint.antigravity_address = Some("[::1]:4242".into());
+        endpoint.antigravity_token = Some(Secret("token\nInjected: header".into()));
+        assert!(validate_inner(&endpoint, false).is_err());
+        endpoint.antigravity_token = None;
+        let caps = capabilities("antigravity", &endpoint, false);
+        assert_eq!(caps.message, "none");
+        assert_eq!(caps.message_reason.as_deref(), Some("no_language_server"));
+        endpoint.thread_id = None;
+        let caps = capabilities("antigravity", &endpoint, false);
+        assert_eq!(caps.message_reason.as_deref(), Some("no_conversation_id"));
+    }
 }
