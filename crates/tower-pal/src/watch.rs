@@ -138,7 +138,8 @@ impl TreeWatch {
     }
 }
 
-/// Recursive watch below `root` that reports which paths changed.
+/// Recursive watch below `root` that reports which paths changed, named
+/// through `root`'s canonical path.
 pub struct PathWatch {
     _watcher: notify::RecommendedWatcher,
     #[cfg(target_os = "macos")]
@@ -178,8 +179,10 @@ impl PathWatch {
                 updates.send_modify(|revision| *revision = revision.wrapping_add(1));
             })
             .map_err(io::Error::other)?;
+        // Events name paths as they were registered, so a canonical root
+        // reports canonical paths on every backend.
         watcher
-            .watch(root, notify::RecursiveMode::Recursive)
+            .watch(&observable_path(root), notify::RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         Ok(Self {
             _watcher: watcher,
