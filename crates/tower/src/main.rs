@@ -584,6 +584,7 @@ fn execute(mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
+    tower_launcher::announce();
     if let Command::Hooks { command }
     | Command::Mcp {
         command: Some(command),

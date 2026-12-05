@@ -7,4 +7,4 @@ mod injection;
 mod launcher;
 pub mod local;
 mod session;
-pub use launcher::{hook, project_environment, run};
+pub use launcher::{announce, hook, project_environment, run};

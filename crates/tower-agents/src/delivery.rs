@@ -106,8 +106,8 @@ fn validate_inner(endpoint: &DeliveryEndpoint, check_sockets: bool) -> Result<()
     }
     Ok(())
 }
-// agentapi speaks plaintext to the address with the server credential, so it
-// must never leave this machine.
+// agentapi speaks plaintext to the address with the session's credential, so
+// it must never leave this machine.
 fn loopback(address: &str) -> bool {
     ["localhost:", "127.0.0.1:", "[::1]:"].iter().any(|host| {
         address.strip_prefix(host).is_some_and(|port| {
@@ -283,17 +283,15 @@ pub async fn send(
     }
 }
 
-/// The language server endpoint a launched Antigravity session reports in its
-/// log, for the launcher that started it.
-pub fn antigravity_endpoint(
-    env: &Environment,
-    argv: &[String],
-    cwd: &Path,
-) -> Option<DeliveryEndpoint> {
-    let (address, token) = crate::agents::antigravity::messaging::endpoint(env, argv, cwd)?;
+/// The language server connection of the Antigravity conversation whose shell
+/// command runs with `env`. `agy` gives it to nothing else in a session: not
+/// to hooks, the status line or MCP servers.
+pub fn antigravity_endpoint(env: &Environment) -> Option<DeliveryEndpoint> {
+    let var = |key| env.get(key).filter(|v| !v.trim().is_empty()).cloned();
     Some(DeliveryEndpoint {
-        antigravity_address: Some(address),
-        antigravity_token: Some(token),
+        thread_id: Some(var("ANTIGRAVITY_CONVERSATION_ID")?),
+        antigravity_address: Some(var("ANTIGRAVITY_LS_ADDRESS")?),
+        antigravity_token: Some(tower_protocol::Secret(var("ANTIGRAVITY_CSRF_TOKEN")?)),
         ..Default::default()
     })
 }
@@ -312,7 +310,7 @@ async fn antigravity(
         return Err(error("unsupported", "no_language_server"));
     };
     let mut env = env.clone();
-    env.remove(crate::agents::antigravity::messaging::SERVER_TOKEN);
+    // An inherited one would attribute the message to another tool call.
     env.remove("ANTIGRAVITY_SOURCE_METADATA");
     env.insert("ANTIGRAVITY_LS_ADDRESS".into(), address.clone());
     env.insert("ANTIGRAVITY_CSRF_TOKEN".into(), token.0.clone());
@@ -522,7 +520,7 @@ mod tests {
         let mut endpoint = DeliveryEndpoint {
             thread_id: Some("3fd1a2c4-0000-4000-8000-000000000000".into()),
             antigravity_address: Some("127.0.0.1:4242".into()),
-            antigravity_token: Some(Secret("server-token".into())),
+            antigravity_token: Some(Secret("shell-token".into())),
             ..Default::default()
         };
         assert!(validate_inner(&endpoint, false).is_ok());
@@ -552,5 +550,29 @@ mod tests {
         endpoint.thread_id = None;
         let caps = capabilities("antigravity", &endpoint, false);
         assert_eq!(caps.message_reason.as_deref(), Some("no_conversation_id"));
+    }
+
+    #[test]
+    fn an_antigravity_endpoint_needs_the_whole_shell_command_environment() {
+        let mut env: Environment = [
+            ("ANTIGRAVITY_CONVERSATION_ID", "3fd1a2c4"),
+            ("ANTIGRAVITY_LS_ADDRESS", "localhost:4242"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "shell-token"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+        let endpoint = antigravity_endpoint(&env).unwrap();
+        assert_eq!(endpoint.thread_id.as_deref(), Some("3fd1a2c4"));
+        assert_eq!(
+            endpoint.antigravity_address.as_deref(),
+            Some("localhost:4242")
+        );
+        assert_eq!(endpoint.antigravity_token.unwrap().0, "shell-token");
+        // Hooks and the status line see the conversation alone.
+        env.insert("ANTIGRAVITY_CSRF_TOKEN".into(), " ".into());
+        assert!(antigravity_endpoint(&env).is_none());
+        env.remove("ANTIGRAVITY_CSRF_TOKEN");
+        env.remove("ANTIGRAVITY_LS_ADDRESS");
+        assert!(antigravity_endpoint(&env).is_none());
     }
 }

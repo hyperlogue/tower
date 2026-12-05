@@ -489,18 +489,23 @@ async fn serve(
                                 .private
                                 .insert("delivery".into(), serde_json::to_value(endpoint)?);
                         }
-                        if plan.spec.harness == tower_agents::Harness::Antigravity
-                            && !state.private.contains_key("delivery")
-                            && let Some(endpoint) = tower_agents::delivery::antigravity_endpoint(
-                                &invocation.env,
-                                &invocation.argv,
-                                Path::new(&plan.spec.cwd),
-                            )
-                        {
-                            state
-                                .private
-                                .insert("delivery".into(), serde_json::to_value(endpoint)?);
-                        }
+                    }
+                } else if plan.spec.harness == tower_agents::Harness::Antigravity
+                    && let Some(mut endpoint) = report.delivery
+                    && endpoint.antigravity_address.is_some()
+                    && endpoint.antigravity_token.is_some()
+                    // A command of another conversation, such as one that
+                    // launched this session, speaks for another server.
+                    && endpoint.thread_id.is_some()
+                    && endpoint.thread_id.as_ref() == state.native.as_ref().map(|n| &n.id)
+                    && tower_agents::delivery::validate(&endpoint).is_ok()
+                {
+                    endpoint.thread_id = None;
+                    let endpoint = serde_json::to_value(endpoint)?;
+                    if state.private.get("delivery") != Some(&endpoint) {
+                        state.private.insert("delivery".into(), endpoint);
+                        state.seq = state.seq.saturating_add(1);
+                        state.updated_at = now();
                     }
                 }
                 publisher.publish(state).await?;

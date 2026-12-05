@@ -154,11 +154,11 @@ while :; do
 done
 "#;
 
-// Antigravity's language server: its log names the HTTP port, and agentapi
-// accepts only the credential the launcher handed to agy.
-const AGY_LANGUAGE_SERVER: &str = r#"
+// Antigravity gives its language server's address and credential only to the
+// agent's shell commands, and agentapi accepts no other credential.
+const AGY: &str = r#"#!/bin/sh
 if [ "$1" = agentapi ]; then
-  { printf '%s\n' "$@"; printf 'address=%s\ntoken=%s\nconversation=%s\nserver=%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$ANTIGRAVITY_CONVERSATION_ID" "${ANTIGRAVITY_SERVER_CSRF_TOKEN:+leaked}"; } > "$HOME/agentapi.call"
+  { printf '%s\n' "$@"; printf 'address=%s\ntoken=%s\nconversation=%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$ANTIGRAVITY_CONVERSATION_ID"; } > "$HOME/agentapi.call"
   if [ "$ANTIGRAVITY_CSRF_TOKEN" = "$(cat "$HOME/server.token")" ]; then
     printf '{"response":{"sendMessage":{"recipientId":"%s"}}}\n' "$ANTIGRAVITY_CONVERSATION_ID"
   else
@@ -166,43 +166,56 @@ if [ "$1" = agentapi ]; then
   fi
   exit 0
 fi
-log=; previous=
-for arg in "$@"; do [ "$previous" = --log-file ] && log=$arg; previous=$arg; done
-printf '%s' "$ANTIGRAVITY_SERVER_CSRF_TOKEN" > "$HOME/server.token"
-printf 'I1204 server.go:1308] Language server listening on random port at 4241 for HTTPS (gRPC)\nI1204 server.go:1316] Language server listening on random port at 4242 for HTTP\n' > "$log"
+shell() {
+  ANTIGRAVITY_LS_ADDRESS=$1 ANTIGRAVITY_CSRF_TOKEN=$2 ANTIGRAVITY_CONVERSATION_ID=$3 \
+    "$TOWER_TEST_BIN" get "$TOWER_AGENT_ID" >/dev/null 2>&1
+}
+printf '{"conversationId":"native-antigravity"}' | "$TOWER_TEST_BIN" hook antigravity SessionStart
+while [ ! -f "$HOME/prompted" ]; do sleep 0.03; done
+shell localhost:4242 shell-token native-antigravity
+shell localhost:4343 foreign-token another-conversation
+touch "$HOME/commanded"
+while :; do sleep 1; done
 "#;
 
 #[test]
-fn antigravity_messages_reach_the_conversation_through_its_language_server() {
+fn antigravity_messages_reach_the_conversation_once_its_agent_runs_a_tower_command() {
     let f = Fixture::new();
-    let bin = f.root.path().join("bin/agy");
-    let body = FAKE.split_once('\n').unwrap().1;
-    std::fs::write(&bin, format!("#!/bin/sh{AGY_LANGUAGE_SERVER}{body}")).unwrap();
+    let root = f.root.path();
+    let bin = root.join("bin/agy");
+    std::fs::write(&bin, AGY).unwrap();
     tower_pal::make_executable(&bin).unwrap();
+    std::fs::write(root.join("server.token"), "shell-token").unwrap();
     let opened = f.call(&["launch", "agy", "--headless"]);
     let id = opened["id"].as_str().unwrap();
     let row = f.wait(id, "idle");
-    assert_eq!(row["caps"]["message"], "native");
+    assert_eq!(row["caps"]["message"], "none");
+    assert_eq!(row["caps"]["message_reason"], "no_language_server");
+
+    std::fs::write(root.join("prompted"), "").unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while !root.join("commanded").exists() || f.call(&["get", id])["caps"]["message"] != "native" {
+        assert!(Instant::now() < until, "{}", f.call(&["get", id]));
+        thread::sleep(Duration::from_millis(40));
+    }
     let receipt = f.call(&["send", id, "fixture message"]);
     assert_eq!(receipt["method"], "native");
-    let token = std::fs::read_to_string(f.root.path().join("server.token")).unwrap();
-    assert_eq!(token.len(), 64);
-    let call = std::fs::read_to_string(f.root.path().join("agentapi.call")).unwrap();
+    let call = std::fs::read_to_string(root.join("agentapi.call")).unwrap();
     assert!(
         call.starts_with("agentapi\nsend-message\n--title=tower\n--\nnative-antigravity\n"),
         "{call}"
     );
     assert!(
-        call.ends_with(&format!(
-            "fixture message\naddress=127.0.0.1:4242\ntoken={token}\n\
-             conversation=native-antigravity\nserver=\n"
-        )),
+        call.ends_with(
+            "fixture message\naddress=localhost:4242\ntoken=shell-token\n\
+             conversation=native-antigravity\n"
+        ),
         "{call}"
     );
-    std::fs::write(f.root.path().join("server.token"), "restarted").unwrap();
+    std::fs::write(root.join("server.token"), "restarted").unwrap();
     let rejected = f.command(&["send", id, "lost"]).output().unwrap();
     assert!(!rejected.status.success());
-    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(&token));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("shell-token"));
     f.call(&["kill", id]);
 }
 

@@ -76,6 +76,35 @@ fn send_hook(harness: &str, event: &str) -> io::Result<()> {
         },
     )
 }
+/// Hands the session's launcher the delivery endpoint this process can see
+/// only because the agent ran it as a shell command.
+pub fn announce() {
+    let _ = send_endpoint();
+}
+fn send_endpoint() -> io::Result<()> {
+    let (Ok(socket), Ok(token)) = (
+        std::env::var("TOWER_LAUNCHER_SOCKET"),
+        std::env::var("TOWER_AGENT_TOKEN"),
+    ) else {
+        return Ok(());
+    };
+    let Some(endpoint) = tower_agents::delivery::antigravity_endpoint(&tower_pal::environment())
+    else {
+        return Ok(());
+    };
+    tower_agents::runtime::report(
+        Path::new(&socket),
+        &tower_agents::runtime::Report {
+            token,
+            harness: Harness::Antigravity,
+            event: None,
+            stop: false,
+            delivery: Some(endpoint),
+            message: None,
+            pty_only: false,
+        },
+    )
+}
 pub use tower_agents::environment::project_environment;
 pub async fn run(path: &Path) -> io::Result<i32> {
     if !tower_pal::is_group_leader() {

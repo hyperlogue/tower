@@ -8,7 +8,7 @@ pub struct DeliveryEndpoint {
     pub thread_id: Option<String>,
     pub app_server: Option<String>,
     pub codex_home: Option<String>,
-    /// Loopback `host:port` of the Antigravity language server's HTTP listener.
+    /// Loopback `host:port` of the Antigravity language server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
