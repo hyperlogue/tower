@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use tower_pal::Paths;
 
 #[derive(Parser)]
-#[command(version, about = "Tower terminal pool")]
+#[command(version = tower_protocol::VERSION, about = "Tower terminal pool")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

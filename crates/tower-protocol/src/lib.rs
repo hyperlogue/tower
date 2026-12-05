@@ -1,6 +1,10 @@
 //! Extensible public wire types. This crate deliberately depends only on serde;
 //! the optional `framing` feature adds the local socket's framing.
 
+/// Tower's version: the package version, with `+g<commit>` appended when
+/// built from a git commit that carries no tag.
+pub const VERSION: &str = env!("TOWER_VERSION");
+
 #[cfg(feature = "framing")]
 pub mod framing;
 

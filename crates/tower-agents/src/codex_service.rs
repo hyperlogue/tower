@@ -209,7 +209,7 @@ impl Client {
             .request(
                 "initialize",
                 json!({
-                    "clientInfo": {"name":"tower_maintenance", "version":env!("CARGO_PKG_VERSION")},
+                    "clientInfo": {"name":"tower_maintenance", "version":tower_protocol::VERSION},
                     "capabilities":{"experimentalApi":true}
                 }),
             )

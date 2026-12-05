@@ -1882,7 +1882,7 @@ fn a_session_reports_its_launcher_version_and_a_mismatch_is_warned_about() {
     let row = f.wait(id, "idle");
     assert_eq!(
         row["status_detail"]["launcher_version"],
-        env!("CARGO_PKG_VERSION"),
+        tower_protocol::VERSION,
         "{row}"
     );
     assert!(row["status_detail"]["launcher_mismatch"].is_null(), "{row}");

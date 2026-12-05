@@ -266,7 +266,7 @@ pub(crate) async fn serve(paths: Paths, context: CallerContext, autostart: bool)
                                     "capabilities": {"tools": {}},
                                     "serverInfo": {
                                         "name": "tower",
-                                        "version": env!("CARGO_PKG_VERSION"),
+                                        "version": tower_protocol::VERSION,
                                     },
                                 },
                             })

@@ -527,7 +527,7 @@ impl TerminalBackend {
                     if live {
                         let version = state.version.as_deref().unwrap_or("unknown");
                         detail.insert("launcher_version".into(), version.into());
-                        if version != env!("CARGO_PKG_VERSION") {
+                        if version != tower_protocol::VERSION {
                             detail.insert("launcher_mismatch".into(), true.into());
                         }
                     }

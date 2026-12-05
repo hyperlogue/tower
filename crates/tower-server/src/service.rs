@@ -1196,7 +1196,7 @@ impl Service {
                 require(&actor, "read")?;
                 let host = self.store.host().map_err(storage)?;
                 value(DaemonInfo {
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: VERSION.into(),
                     protocol_version: PROTOCOL_VERSION,
                     pid: tower_pal::pid(),
                     host_id: host.host_id,

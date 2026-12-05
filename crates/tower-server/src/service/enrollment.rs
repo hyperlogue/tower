@@ -141,7 +141,7 @@ impl Service {
             label: p.node_label,
             pairing_code: p.pairing_code,
             request_id: request_id.clone(),
-            tower_version: env!("CARGO_PKG_VERSION").into(),
+            tower_version: VERSION.into(),
         };
         let mut next = pending.clone();
         next.insert(

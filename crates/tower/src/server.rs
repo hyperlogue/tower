@@ -5,7 +5,7 @@ use tower_pal::Paths;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Tower local agent server")]
+#[command(version = tower_protocol::VERSION, about = "Tower local agent server")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

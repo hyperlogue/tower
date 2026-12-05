@@ -561,7 +561,7 @@ async fn app_server(
             "id": 1,
             "method": "initialize",
             "params": {
-                "clientInfo": {"name": "tower", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "tower", "version": tower_protocol::VERSION},
                 "capabilities": {"experimentalApi": true},
             },
         });

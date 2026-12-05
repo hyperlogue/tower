@@ -260,7 +260,7 @@ impl Service {
         }
         Ok(Some(AllgatherHello {
             protocol_version: PROTOCOL_VERSION,
-            tower_version: env!("CARGO_PKG_VERSION").into(),
+            tower_version: VERSION.into(),
             host_id: host.host_id,
             policy_revision: host.policy_revision,
             capabilities,

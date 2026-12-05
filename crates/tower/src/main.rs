@@ -14,7 +14,7 @@ mod wrapper;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Parser)]
-#[command(version, about = "Local agent sessions and registry")]
+#[command(version = tower_protocol::VERSION, about = "Local agent sessions and registry")]
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
