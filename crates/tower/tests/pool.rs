@@ -595,6 +595,45 @@ fn pool_binary_runs_and_stops_without_a_daemon() {
 }
 
 #[test]
+fn stop_asks_a_pool_of_another_version_to_shut_down() {
+    let mut dir = cleanup::fixture_root("tp-");
+    let run = dir.path().join("tower/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(run.join("pool.sock")).unwrap();
+    // A pool that speaks another version answers the greeting and the
+    // requests that every version has.
+    let pool = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        assert!(matches!(
+            wire::read_sync(&mut s).unwrap().json().unwrap(),
+            Request::Hello { .. }
+        ));
+        let hello = Reply::Hello {
+            version: wire::VERSION + 1,
+            capabilities: vec![],
+        };
+        wire::write_sync(&mut s, &hello).unwrap();
+        let request = wire::read_sync(&mut s).unwrap().json().unwrap();
+        wire::write_sync(&mut s, &Reply::Ok).unwrap();
+        matches!(request, Request::Shutdown)
+    });
+    let stop = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
+        .args(["stop"])
+        .env("HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path())
+        .env_remove("TOWER_SOCKET")
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(pool.join().unwrap());
+    cleanup::finish(&mut dir, "", None);
+}
+
+#[test]
 fn injection_requires_fresh_idle_evidence_and_cannot_replace_user_input() {
     let pool = Pool::new();
     pool.launch(

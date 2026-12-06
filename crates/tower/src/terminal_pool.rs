@@ -32,7 +32,8 @@ fn execute(command: Command) -> std::io::Result<()> {
         }
         Command::Stop => {
             let mut stream = tower_pal::connect_blocking(&paths.pool_socket())?;
-            tower_pool_proto::hello_sync(&mut stream)?;
+            // A pool of any version takes the request to shut down.
+            tower_pool_proto::core_hello_sync(&mut stream)?;
             tower_pool_proto::write_sync(&mut stream, &tower_pool_proto::Request::Shutdown)?;
             tower_pool_proto::read_sync(&mut stream)?
                 .json::<tower_pool_proto::Reply>()?
