@@ -100,6 +100,15 @@ impl Keyboard {
         }
     }
 }
+/// What becomes of a control sequence a program wrote.
+enum Effect {
+    /// Attached clients receive it as written.
+    Forward,
+    /// The session answers it, and clients do not receive it.
+    Reply(Vec<u8>),
+    /// Clients receive these bytes in its place.
+    Replace(Vec<u8>),
+}
 pub(crate) struct Output {
     pub bytes: Vec<u8>,
     pub replies: Vec<u8>,
@@ -227,8 +236,9 @@ impl Terminal {
                 self.print(text);
             }
             Token::Control(seq) => match self.control(seq) {
-                Some(reply) => output.replies.extend(reply),
-                None => output.bytes.extend_from_slice(seq),
+                Effect::Forward => output.bytes.extend_from_slice(seq),
+                Effect::Reply(reply) => output.replies.extend(reply),
+                Effect::Replace(bytes) => output.bytes.extend(bytes),
             },
             Token::String(seq) => match self.string(seq) {
                 Some(reply) => output.replies.extend(reply),
@@ -292,7 +302,7 @@ impl Terminal {
         }
         self.limited |= screen.limited;
     }
-    fn control(&mut self, b: &[u8]) -> Option<Vec<u8>> {
+    fn control(&mut self, b: &[u8]) -> Effect {
         if b.len() == 1 {
             let s = &mut self.screens[self.active];
             match b[0] {
@@ -313,7 +323,7 @@ impl Terminal {
                 15 => self.shift = 0,
                 _ => {}
             }
-            return None;
+            return Effect::Forward;
         }
         if b.starts_with(b"\x1b[") {
             return self.csi(b);
@@ -351,6 +361,10 @@ impl Terminal {
                     let colors = self.colors;
                     *self = Self::new(self.size(), self.scrollback);
                     self.colors = colors;
+                    // A client's terminal with more rows than the session
+                    // would scroll at its own last row after the reset.
+                    let rows = self.size().rows;
+                    return Effect::Replace(format!("\x1bc\x1b[1;{rows}r").into_bytes());
                 }
                 _ => {}
             }
@@ -360,10 +374,10 @@ impl Terminal {
         } else {
             self.limited = true;
         }
-        None
+        Effect::Forward
     }
-    fn csi(&mut self, b: &[u8]) -> Option<Vec<u8>> {
-        let action = *b.last()?;
+    fn csi(&mut self, b: &[u8]) -> Effect {
+        let action = b[b.len() - 1];
         let body = &b[2..b.len() - 1];
         if action == b'q'
             && let Some(value) = body.strip_suffix(b" ")
@@ -376,15 +390,17 @@ impl Terminal {
             } else {
                 self.limited = true;
             }
-            return None;
+            return Effect::Forward;
         }
         let prefix = body.first().copied().filter(|b| b"?<=>".contains(b));
         let raw = if prefix.is_some() { &body[1..] } else { body };
         if raw.ends_with(b"$") && action == b'p' {
-            let n = std::str::from_utf8(&raw[..raw.len() - 1])
-                .ok()?
-                .parse::<u16>()
-                .ok()?;
+            let Some(n) = std::str::from_utf8(&raw[..raw.len() - 1])
+                .ok()
+                .and_then(|n| n.parse::<u16>().ok())
+            else {
+                return Effect::Forward;
+            };
             let private = prefix == Some(b'?');
             let set = match n {
                 47 | 1047 | 1049 if private => Some(self.active == 1),
@@ -400,30 +416,30 @@ impl Terminal {
                 None => 0,
             };
             let mark = if private { "?" } else { "" };
-            return Some(format!("\x1b[{mark}{n};{state}$y").into_bytes());
+            return Effect::Reply(format!("\x1b[{mark}{n};{state}$y").into_bytes());
         }
         if action == b'm' && prefix.is_none() {
             self.sgr(raw);
-            return None;
+            return Effect::Forward;
         }
         let Some((params, count)) = numbers(raw, b';') else {
             self.limited = true;
-            return None;
+            return Effect::Forward;
         };
         let p = &params[..count];
         let n = p[0].max(1) as usize;
         if action == b'u' && prefix == Some(b'?') {
-            return Some(format!("\x1b[?{}u", self.keys[self.active].flags).into_bytes());
+            return Effect::Reply(format!("\x1b[?{}u", self.keys[self.active].flags).into_bytes());
         }
         if action == b'c' {
-            return Some(if prefix == Some(b'>') {
+            return Effect::Reply(if prefix == Some(b'>') {
                 b"\x1b[>0;1;0c".to_vec()
             } else {
                 b"\x1b[?62;22c".to_vec()
             });
         }
         if action == b'q' && prefix == Some(b'>') {
-            return Some(b"\x1bP>|tower\x1b\\".to_vec());
+            return Effect::Reply(b"\x1bP>|tower\x1b\\".to_vec());
         }
         if action == b'n' {
             let s = &self.screens[self.active];
@@ -433,7 +449,7 @@ impl Terminal {
             } else {
                 s.row
             };
-            return Some(match p[0] {
+            return Effect::Reply(match p[0] {
                 5 => b"\x1b[0n".to_vec(),
                 6 => format!(
                     "\x1b[{}{};{}R",
@@ -447,7 +463,7 @@ impl Terminal {
         }
         if action == b't' {
             let s = &self.screens[self.active];
-            return Some(match p[0] {
+            return Effect::Reply(match p[0] {
                 18 => format!("\x1b[8;{};{}t", s.rows, s.cols).into_bytes(),
                 14 => b"\x1b[4;0;0t".to_vec(),
                 _ => Vec::new(),
@@ -455,13 +471,13 @@ impl Terminal {
         }
         if action == b'u' && prefix.is_some_and(|v| b"<=>".contains(&v)) {
             self.keys[self.active].apply(prefix.unwrap(), p);
-            return None;
+            return Effect::Forward;
         }
         if action == b'm' {
             if prefix == Some(b'>') && p[0] == 4 {
                 self.modify = p.get(1).copied().unwrap_or(0).min(2);
             }
-            return None;
+            return Effect::Forward;
         }
         if matches!(action, b'h' | b'l') {
             for &mode in p {
@@ -527,11 +543,11 @@ impl Terminal {
                     self.limited = true;
                 }
             }
-            return None;
+            return Effect::Forward;
         }
         if prefix.is_some() {
             self.limited = true;
-            return None;
+            return Effect::Forward;
         }
         if action == b'b' {
             if let Some(ch) = self.printed {
@@ -539,8 +555,9 @@ impl Terminal {
                 let text = String::from(ch).repeat(n.min(s.rows * s.cols));
                 self.print(text.as_bytes());
             }
-            return None;
+            return Effect::Forward;
         }
+        let mut effect = Effect::Forward;
         let origin = self.modes & ORIGIN != 0;
         let s = &mut self.screens[self.active];
         // A relative move that starts inside the scroll region stops at its
@@ -617,19 +634,25 @@ impl Terminal {
                 }
             }
             b'r' => {
+                // As in terminals, a bottom margin that is not given or is
+                // beyond the screen is the last row.
                 let top = n - 1;
                 let bottom = p
                     .get(1)
-                    .copied()
-                    .filter(|v| *v > 0)
-                    .unwrap_or(s.rows as u16) as usize
+                    .filter(|v| **v > 0)
+                    .map_or(s.rows, |v| s.rows.min(*v as usize))
                     - 1;
-                if top < bottom && bottom < s.rows {
-                    s.top = top;
-                    s.bottom = bottom;
-                    s.row = if origin { top } else { 0 };
-                    s.col = 0;
+                if top >= bottom {
+                    // Without effect here, so no client may apply it: one
+                    // with more rows than the session could.
+                    return Effect::Reply(Vec::new());
                 }
+                s.top = top;
+                s.bottom = bottom;
+                s.row = if origin { top } else { 0 };
+                s.col = 0;
+                // The session's last row, not that of a client's terminal.
+                effect = Effect::Replace(format!("\x1b[{};{}r", top + 1, bottom + 1).into_bytes());
             }
             b's' => s.saved = (s.row, s.col, self.style),
             b'u' => {
@@ -641,7 +664,7 @@ impl Terminal {
             _ => self.limited = true,
         }
         self.screens[self.active].wrap = false;
-        None
+        effect
     }
     /// Applies graphic renditions. Colons separate the sub-parameters of one
     /// attribute; a colour is also given as parameters of its own.

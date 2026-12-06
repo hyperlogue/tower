@@ -798,3 +798,36 @@ fn a_terminal_with_more_rows_shows_the_restored_session_at_its_top() {
         );
     }
 }
+#[test]
+fn a_terminal_with_more_rows_scrolls_where_the_session_does() {
+    let mut t = terminal();
+    let mut client = Terminal::new(Size { rows: 8, cols: 12 }, Scrollback::default());
+    client.process(&t.restore_for(8));
+    // Margins are set, reset and reset with the whole terminal; after each
+    // the session scrolls at its last row, and so must the client.
+    for output in [
+        b"\x1b[2;3r\x1b[1;1Ha\r\nb\r\nc\r\nd".as_slice(),
+        b"\x1b[r\x1b[4;1He\r\nf\r\ng",
+        b"\x1b[1;99r\x1b[4;1Hh\r\ni",
+        b"\x1bc1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        b"\x1b[2r\x1b[4;1H7\r\n8",
+    ] {
+        client.process(&t.process(output).bytes);
+        let shown = text(&client);
+        let top: Vec<_> = shown.lines().take(4).collect();
+        assert_eq!(top, text(&t).lines().collect::<Vec<_>>(), "{output:?}");
+        assert!(shown.lines().skip(4).all(|line| line.trim().is_empty()));
+        assert_eq!(
+            (client.screens[0].row, client.screens[0].col),
+            (t.screens[0].row, t.screens[0].col)
+        );
+    }
+    // Margins that are without effect are not sent on, and move nothing.
+    t.process(b"\x1b[2;2Hx");
+    let cursor = (t.screens[0].row, t.screens[0].col);
+    for ignored in [b"\x1b[3;2r".as_slice(), b"\x1b[4r", b"\x1b[9;12r"] {
+        assert!(t.process(ignored).bytes.is_empty(), "{ignored:?}");
+        assert_eq!((t.screens[0].row, t.screens[0].col), cursor);
+    }
+    assert_eq!((t.screens[0].top, t.screens[0].bottom), (1, 3));
+}
