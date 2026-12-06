@@ -1,4 +1,8 @@
-use crate::{input::Input, outbox, terminal::Terminal};
+use crate::{
+    input::{Input, Unit},
+    outbox,
+    terminal::Terminal,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -634,6 +638,9 @@ impl Actor {
                 expired.push((id, unit));
             }
         }
+        if expired.iter().any(|(_, unit)| unit.typed()) {
+            self.last_input = Some(tower_pal::monotonic_ms());
+        }
         let mut overflow = Vec::new();
         for (id, unit) in expired {
             let accepted = self
@@ -815,10 +822,15 @@ impl Actor {
                     return true;
                 }
                 if let Some(client) = self.clients.get_mut(&id) {
-                    if !bytes.is_empty() {
+                    let units = client.input.push(&bytes, Instant::now());
+                    // A terminal that only gained or lost focus, or answered
+                    // a query, leaves the prompt as it was.
+                    if units
+                        .as_ref()
+                        .is_ok_and(|units| units.iter().any(Unit::typed))
+                    {
                         self.last_input = Some(tower_pal::monotonic_ms());
                     }
-                    let units = client.input.push(&bytes, Instant::now());
                     match units {
                         Err(()) => {
                             self.remove_client(id);
@@ -984,5 +996,36 @@ mod tests {
         actor.reported();
         assert!(actor.refuse_message());
         assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
+    }
+
+    #[tokio::test]
+    async fn a_report_from_an_attached_terminal_is_not_the_user_typing() {
+        let mut actor = running();
+        let (out, _connection) = outbox::channel();
+        let client = Client {
+            size: Size::default(),
+            input: Input::default(),
+            out,
+        };
+        actor.clients.insert(1, client);
+        let input = |bytes: &[u8]| Command::Input {
+            id: 1,
+            bytes: bytes.to_vec(),
+        };
+        // The terminal loses focus and reports where the mouse is.
+        assert!(actor.command(input(b"\x1b[O\x1b[<35;10;4M")).await);
+        assert_eq!(actor.last_input, None);
+        actor.clear_input();
+        let (message, _outcome) = submit("text", tower_pal::monotonic_ms() - 1);
+        assert!(actor.command(message).await);
+        assert_eq!(actor.input.len(), 1);
+        assert!(actor.command(input(b"a")).await);
+        assert!(actor.last_input.is_some());
+        // A key left incomplete counts once it is written as it is.
+        actor.last_input = None;
+        assert!(actor.command(input(b"\x1b")).await);
+        assert_eq!(actor.last_input, None);
+        actor.tick(Instant::now() + Duration::from_millis(60));
+        assert!(actor.last_input.is_some());
     }
 }

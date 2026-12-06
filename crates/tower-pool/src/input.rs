@@ -12,6 +12,20 @@ impl Unit {
             paste: false,
         }
     }
+    /// Whether a person typed or pasted this. A terminal also sends what
+    /// nobody typed: focus changes, mouse events and answers to queries.
+    pub(crate) fn typed(&self) -> bool {
+        self.paste
+            || !matches!(
+                self.bytes.as_slice(),
+                // Focus gained and lost, and a mouse event in the old form.
+                b"\x1b[I" | b"\x1b[O" | b"\x1b[M"
+                    // Mouse events, and replies marked as private.
+                    | [27, b'[', b'<' | b'?' | b'>', ..]
+                    // Replies that are strings.
+                    | [27, b']' | b'P' | b'_' | b'^' | b'X', ..]
+            )
+    }
 }
 #[derive(Default)]
 pub(crate) struct Input {
@@ -114,6 +128,39 @@ mod tests {
     impl PartialEq<Vec<u8>> for Unit {
         fn eq(&self, other: &Vec<u8>) -> bool {
             self.bytes == *other
+        }
+    }
+    #[test]
+    fn reports_from_a_terminal_are_not_typed() {
+        let now = Instant::now();
+        let typed = |bytes: &[u8]| {
+            let units = Input::default().push(bytes, now).unwrap();
+            assert_eq!(units.len(), 1, "{bytes:?}");
+            units[0].typed()
+        };
+        for report in [
+            b"\x1b[I".as_slice(),
+            b"\x1b[O",
+            b"\x1b[<35;10;4M",
+            b"\x1b[<0;10;4m",
+            b"\x1b[?62;22c",
+            b"\x1b[>0;1;0c",
+            b"\x1b[?2026;2$y",
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\",
+            b"\x1bP1+r544e\x1b\\",
+        ] {
+            assert!(!typed(report), "{report:?}");
+        }
+        for key in [
+            b"a".as_slice(),
+            b"\r",
+            b"\x1b[A",
+            b"\x1b[32;5u",
+            b"\x1bOP",
+            "中".as_bytes(),
+            b"\x1b[200~\x1b[I\x1b[201~",
+        ] {
+            assert!(typed(key), "{key:?}");
         }
     }
     #[test]
