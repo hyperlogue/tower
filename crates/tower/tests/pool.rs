@@ -563,6 +563,29 @@ fn shutdown_hangs_up_on_sessions_before_it_kills_them() {
 }
 
 #[test]
+fn a_client_with_output_still_to_read_is_told_of_the_exit_at_shutdown() {
+    let mut p = Pool::new();
+    // More output than a connection buffers, so the pool is still writing
+    // it to the client when the session ends.
+    let script = "printf READY; head -c 600000 /dev/zero | tr '\\0' x; printf DONE; sleep 30";
+    p.launch("busy", script, false);
+    let mut attached = p.attach("busy", Size::default());
+    until(&mut attached, b"READY");
+    wait(|| p.snapshot("busy").1.windows(4).any(|v| v == b"DONE"));
+    p.call(Request::Shutdown);
+    thread::sleep(Duration::from_millis(300));
+    let code = loop {
+        if let Frame::Json(bytes) = wire::read_sync(&mut attached).unwrap()
+            && let Reply::Exited { code, .. } = serde_json::from_slice(&bytes).unwrap()
+        {
+            break code;
+        }
+    };
+    assert_eq!(code, 129);
+    p.child.wait().unwrap();
+}
+
+#[test]
 fn pool_binary_runs_and_stops_without_a_daemon() {
     let mut p = Pool::new();
     assert!(!p.dir.path().join("tower/run/towerd.sock").exists());

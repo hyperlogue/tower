@@ -25,6 +25,8 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::new()));
     let changes: session::Changes = Arc::new(tokio::sync::watch::channel(0).0);
     let shutdown = Arc::new(Notify::new());
+    // Set once the sessions have ended, for connections that only watch.
+    let (closing, _) = tokio::sync::watch::channel(false);
     let preferences = Arc::new(Mutex::new(preferences::Preferences::open(
         paths.state.join("terminal.json"),
     )));
@@ -42,8 +44,10 @@ pub async fn run(paths: Paths) -> io::Result<()> {
                     let shutdown = Arc::clone(&shutdown);
                     let preferences = Arc::clone(&preferences);
                     let changes = Arc::clone(&changes);
+                    let closing = closing.subscribe();
                     clients.spawn(async move {
-                        let _ = connection(stream, sessions, shutdown, preferences, changes).await;
+                        let _ = connection(stream, sessions, shutdown, preferences, changes, closing)
+                            .await;
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
@@ -55,8 +59,7 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     // Every session is told that its terminal is going away, all at once,
     // and what is left of it is killed a second later. A hangup, unlike a
     // request to end, leaves no record that the session finished, so it can
-    // be started again. Attached clients stay connected meanwhile and
-    // receive the last output and the exit.
+    // be started again.
     let handles: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
     let mut ending = Vec::new();
     for h in &handles {
@@ -71,14 +74,20 @@ pub async fn run(paths: Paths) -> io::Result<()> {
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(3), ended).await;
-    clients.abort_all();
-    while clients.join_next().await.is_some() {}
     for h in handles {
         let (tx, rx) = oneshot::channel();
         if h.tx.send(Command::Stop(tx)).await.is_ok() {
             let _ = rx.await;
         }
     }
+    // Attached clients are still connected. Each is given a moment to read
+    // the last output and the exit, after which its connection ends by
+    // itself; one that does not read is cut off.
+    closing.send_replace(true);
+    let finished = async { while clients.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
     result
 }
 fn find(sessions: &Sessions, name: &str) -> Option<Handle> {
@@ -137,6 +146,7 @@ async fn connection(
     shutdown: Arc<Notify>,
     preferences: Arc<Mutex<preferences::Preferences>>,
     changes: session::Changes,
+    mut closing: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
     let first = timed(wire::read(&mut stream)).await?;
     // Frozen core: answer Hello from every client version, then serve only
@@ -188,6 +198,9 @@ async fn connection(
                     }
                     // A watcher sends nothing further, so this is it leaving.
                     _ = wire::read(&mut read) => return Ok(()),
+                    () = async { drop(closing.wait_for(|closing| *closing).await) } => {
+                        return Ok(());
+                    }
                 }
             }
         }
