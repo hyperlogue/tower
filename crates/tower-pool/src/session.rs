@@ -109,6 +109,8 @@ struct Actor {
     reply_bytes: usize,
     read_closed: bool,
     pending_exit: Option<i32>,
+    /// When a session that has exited stops waiting for the end of its output.
+    exit_deadline: Option<Instant>,
     killing: Option<Instant>,
     kill_replies: Vec<oneshot::Sender<()>>,
     last_input: Option<u64>,
@@ -163,6 +165,7 @@ fn actor(
         reply_bytes: 0,
         read_closed: false,
         pending_exit: None,
+        exit_deadline: None,
         killing: None,
         kill_replies: Vec::new(),
         last_input: None,
@@ -416,6 +419,7 @@ impl Actor {
             let _ = reply.send(());
         }
         self.killing = None;
+        self.exit_deadline = None;
     }
     fn clear_input(&mut self) {
         for (index, unit) in self.input.drain(..).enumerate() {
@@ -441,7 +445,11 @@ impl Actor {
                     if self.read_closed {
                         self.exited(code);
                     } else {
+                        // What it wrote before it exited is read first. A
+                        // process outside its group can hold the terminal
+                        // open, so the end of that output may never come.
                         self.pending_exit = Some(code);
+                        self.exit_deadline = Some(Instant::now() + Duration::from_secs(1));
                     }
                 }
                 Err(_) => {
@@ -493,6 +501,7 @@ impl Actor {
                 .values()
                 .filter_map(|c| c.input.deadline())
                 .chain(self.killing)
+                .chain(self.exit_deadline)
                 .min();
             tokio::select! {
                 read = async { pty.unwrap().read(&mut bytes).await },
@@ -602,8 +611,9 @@ impl Actor {
         true
     }
     /// Handles the deadlines that have passed: input sequences left
-    /// incomplete are written as they are, and a kill that was not obeyed is
-    /// forced.
+    /// incomplete are written as they are, a session that exited is finished
+    /// although its terminal is still open, and a kill that was not obeyed
+    /// is forced.
     fn tick(&mut self, now: Instant) {
         let closed = self
             .clients
@@ -640,6 +650,12 @@ impl Actor {
         }
         if detached {
             self.resize();
+        }
+        if self.exit_deadline.is_some_and(|deadline| now >= deadline)
+            && let Some(code) = self.pending_exit.take()
+        {
+            self.exited(code);
+            return;
         }
         if self.killing.is_some_and(|deadline| now >= deadline)
             && let Some(p) = &self.pty

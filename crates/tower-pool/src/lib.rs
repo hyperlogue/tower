@@ -462,8 +462,21 @@ async fn connection(
             h.tx.send(Command::Kill(tx))
                 .await
                 .map_err(io::Error::other)?;
-            rx.await.map_err(io::Error::other)?;
-            reply(&mut stream, &Reply::Ok).await
+            // A session is forced to end a second after it is asked to. One
+            // that still has not ended must not hold this connection.
+            match tokio::time::timeout(Duration::from_secs(4), rx).await {
+                Ok(ended) => {
+                    ended.map_err(io::Error::other)?;
+                    reply(&mut stream, &Reply::Ok).await
+                }
+                Err(_) => {
+                    reply(
+                        &mut stream,
+                        &Reply::error("kill_unconfirmed", "session did not end in time"),
+                    )
+                    .await
+                }
+            }
         }
         Request::Snapshot { name } => {
             let Some(h) = find(&sessions, &name) else {

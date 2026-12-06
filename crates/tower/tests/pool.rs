@@ -354,6 +354,31 @@ fn kill_reaps_child_and_terminates_its_process_group() {
     wait(|| !tower_pal::process_identity(pid).is_ok_and(|i| i == identity));
 }
 #[test]
+fn a_session_ends_although_another_process_holds_its_terminal() {
+    let p = Pool::new();
+    // With job control the background job has a process group of its own,
+    // which outlives the session with the terminal as its output.
+    p.launch("held", "set -m; sleep 8 & sleep 0.3; exit 3", true);
+    wait(|| p.list()[0].state == "exited");
+    assert_eq!(p.list()[0].exit_code, Some(3));
+    // A session that ignores the request to end is killed, and its end
+    // does not wait for the job either.
+    p.launch(
+        "stubborn",
+        "trap '' TERM; set -m; sleep 8 & printf READY; while :; do sleep 1; done",
+        true,
+    );
+    wait(|| String::from_utf8_lossy(&p.snapshot("stubborn").1).contains("READY"));
+    assert!(matches!(
+        p.call(Request::Kill {
+            name: "stubborn".into()
+        }),
+        Reply::Ok
+    ));
+    let stubborn = p.list().into_iter().find(|s| s.name == "stubborn").unwrap();
+    assert_eq!(stubborn.state, "exited");
+}
+#[test]
 fn malformed_frames_and_other_versions_do_not_stop_pool() {
     let p = Pool::new();
     p.launch("core", "sleep 30", true);
