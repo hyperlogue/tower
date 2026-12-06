@@ -13,9 +13,16 @@ use std::{
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 use tokio::io::unix::AsyncFd;
+
+/// Held from opening a pseudoterminal until the process is started in it.
+/// `openpty` returns descriptors that are inherited until they are marked
+/// otherwise. A process that another thread started in between would hold
+/// this terminal open, and its end would not be seen until that process
+/// ended too.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 pub struct PtyProcess {
     io: Arc<AsyncFd<File>>,
@@ -34,6 +41,7 @@ impl PtyProcess {
         let program = argv
             .first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
+        let _spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         let pair = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: rows,
