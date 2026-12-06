@@ -27,9 +27,8 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     let shutdown = Arc::new(Notify::new());
     // Set once the sessions have ended, for connections that only watch.
     let (closing, _) = tokio::sync::watch::channel(false);
-    let preferences = Arc::new(Mutex::new(preferences::Preferences::open(
-        paths.state.join("terminal.json"),
-    )));
+    let (preferences, saving) = preferences::Preferences::open(paths.state.join("terminal.json"));
+    let preferences = Arc::new(Mutex::new(preferences));
     let mut clients = tokio::task::JoinSet::new();
     let signals = tower_pal::shutdown_signal();
     tokio::pin!(signals);
@@ -88,6 +87,10 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
     clients.abort_all();
     while clients.join_next().await.is_some() {}
+    // No connection is left to change the preferences; the last change is
+    // saved before the pool exits.
+    drop(preferences);
+    let _ = saving.await;
     result
 }
 fn find(sessions: &Sessions, name: &str) -> Option<Handle> {

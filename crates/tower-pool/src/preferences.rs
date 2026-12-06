@@ -1,4 +1,5 @@
 use std::{io, path::PathBuf};
+use tokio::{sync::watch, task::JoinHandle};
 use tower_pool_proto::{Rgb, Size, valid_term};
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19,13 +20,16 @@ impl Default for Profile {
     }
 }
 pub(crate) struct Preferences {
-    path: PathBuf,
     profile: Profile,
+    /// What the task that writes the file is to save next.
+    changed: watch::Sender<Profile>,
 }
 impl Preferences {
     /// Preferences only make new sessions more convenient, so a file that
-    /// cannot be read or saved never stops the pool or an attach.
-    pub(crate) fn open(path: PathBuf) -> Self {
+    /// cannot be read or saved never stops the pool or an attach. The file
+    /// is written by the task returned, which ends once the preferences are
+    /// dropped and the last change is saved: no connection waits for a disk.
+    pub(crate) fn open(path: PathBuf) -> (Self, JoinHandle<()>) {
         let saved = match tower_pal::read_private(&path) {
             Ok(bytes) => serde_json::from_slice::<Profile>(&bytes)
                 .map_err(io::Error::other)
@@ -45,7 +49,22 @@ impl Preferences {
             eprintln!("tower-terminal-pool: terminal preferences were not read: {error}");
             Profile::default()
         });
-        Self { path, profile }
+        let (changed, mut changes) = watch::channel(profile.clone());
+        let saving = tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let profile = changes.borrow_and_update().clone();
+                let path = path.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    serde_json::to_vec(&profile)
+                        .map_err(io::Error::other)
+                        .and_then(|bytes| tower_pal::write_private(&path, &bytes))
+                });
+                if let Ok(Err(error)) = saved.await {
+                    eprintln!("tower-terminal-pool: terminal preferences were not saved: {error}");
+                }
+            }
+        });
+        (Self { profile, changed }, saving)
     }
     pub(crate) fn current(&self) -> Profile {
         self.profile.clone()
@@ -68,12 +87,7 @@ impl Preferences {
         if profile == self.profile {
             return;
         }
-        let saved = serde_json::to_vec(&profile)
-            .map_err(io::Error::other)
-            .and_then(|bytes| tower_pal::write_private(&self.path, &bytes));
-        if let Err(error) = saved {
-            eprintln!("tower-terminal-pool: terminal preferences were not saved: {error}");
-        }
-        self.profile = profile;
+        self.profile = profile.clone();
+        self.changed.send_replace(profile);
     }
 }
