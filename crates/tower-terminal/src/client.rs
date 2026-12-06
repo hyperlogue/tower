@@ -131,9 +131,11 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
     }
     Ok(())
 }
+/// The terminal's size, whatever it is: the pool keeps a session within
+/// the size one may have and shows it in a corner of a larger terminal.
 fn dimensions(terminal: &LocalTerminal) -> io::Result<Size> {
     let (rows, cols) = terminal.size()?;
-    Size { rows, cols }.bounded()
+    Ok(Size { rows, cols })
 }
 
 /// Whether `bytes` are a terminal's answer to a colour query, such as

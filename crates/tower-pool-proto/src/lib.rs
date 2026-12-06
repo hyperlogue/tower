@@ -45,6 +45,14 @@ impl Size {
             cols: self.cols.max(1),
         })
     }
+    /// The size of a session shown in a terminal of this size, which may
+    /// be larger than a session can be.
+    pub fn clamped(self) -> Self {
+        Self {
+            rows: self.rows.clamp(1, 256),
+            cols: self.cols.clamp(1, 512),
+        }
+    }
 }
 pub fn valid_term(term: &str) -> bool {
     !term.is_empty()
@@ -395,6 +403,25 @@ mod tests {
         assert_eq!(
             Size { rows: 0, cols: 0 }.bounded().unwrap(),
             Size { rows: 1, cols: 1 }
+        );
+        assert!(
+            Size {
+                rows: 257,
+                cols: 80
+            }
+            .bounded()
+            .is_err()
+        );
+        assert_eq!(
+            Size {
+                rows: 300,
+                cols: 600
+            }
+            .clamped(),
+            Size {
+                rows: 256,
+                cols: 512
+            }
         );
     }
 }

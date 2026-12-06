@@ -322,7 +322,6 @@ async fn connection(
             size,
             clipboard,
         } => {
-            let size = size.bounded()?;
             if !wire::valid_term(&term) {
                 return reply(
                     &mut stream,
@@ -386,7 +385,7 @@ async fn connection(
                     }
                 }
             }
-            preferences.lock().unwrap().remember(term, size);
+            preferences.lock().unwrap().remember(term, size.clamped());
             let (read, mut write) = stream.split();
             let mut read = read;
             let reader = async {
@@ -402,10 +401,7 @@ async fn connection(
                         {
                             Request::Resize { size } => handle
                                 .tx
-                                .send(Command::Resize {
-                                    id,
-                                    size: size.bounded()?,
-                                })
+                                .send(Command::Resize { id, size })
                                 .await
                                 .map_err(io::Error::other)?,
                             Request::Colors {

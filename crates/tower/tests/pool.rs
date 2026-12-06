@@ -379,6 +379,47 @@ fn a_session_ends_although_another_process_holds_its_terminal() {
     assert_eq!(stubborn.state, "exited");
 }
 #[test]
+fn a_terminal_larger_than_a_session_may_be_attaches_at_the_limit() {
+    let p = Pool::new();
+    p.launch("large", "stty raw -echo; printf READY; exec cat", false);
+    let huge = Size {
+        rows: 300,
+        cols: 600,
+    };
+    let limit = Size {
+        rows: 256,
+        cols: 512,
+    };
+    let mut a = p.attach("large", huge);
+    until(&mut a, b"READY");
+    assert_eq!(p.list()[0].size, limit);
+    // Growing further, and shrinking below the limit, keep it attached.
+    for (size, session) in [
+        (
+            Size {
+                rows: 400,
+                cols: 700,
+            },
+            limit,
+        ),
+        (
+            Size {
+                rows: 40,
+                cols: 600,
+            },
+            Size {
+                rows: 40,
+                cols: 512,
+            },
+        ),
+    ] {
+        wire::write_sync(&mut a, &Request::Resize { size }).unwrap();
+        wait(|| p.list()[0].size == session);
+    }
+    send(&mut a, b"STILL-ATTACHED");
+    until(&mut a, b"STILL-ATTACHED");
+}
+#[test]
 fn malformed_frames_and_other_versions_do_not_stop_pool() {
     let p = Pool::new();
     p.launch("core", "sleep 30", true);

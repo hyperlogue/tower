@@ -72,6 +72,7 @@ pub(crate) struct Handle {
     pub launch: Launch,
 }
 struct Client {
+    /// The size of its terminal, which may be larger than a session can be.
     size: Size,
     input: Input,
     out: outbox::Sender,
@@ -324,6 +325,7 @@ impl Actor {
                     .min()
                     .unwrap_or(1),
             }
+            .clamped()
         };
         let attached = self.clients.len() as u32;
         let resized = size != self.info.size
@@ -788,7 +790,7 @@ impl Actor {
                 }
                 if self.pty.is_none()
                     && let Err(error) = self
-                        .start(self.launch.size.unwrap_or(size), Some(&term))
+                        .start(self.launch.size.unwrap_or(size.clamped()), Some(&term))
                         .await
                 {
                     let _ = reply.send(Err(error.to_string()));
