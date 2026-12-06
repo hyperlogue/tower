@@ -899,11 +899,15 @@ impl Actor {
                 }
             }
             Command::Snapshot(reply) => {
+                // Scrollback may be set to hold more than a snapshot carries.
+                let (buffer, cut) = self
+                    .terminal
+                    .snapshot_within(tower_pool_proto::MAX_SNAPSHOT);
                 let _ = reply.send(Snapshot {
                     size: self.info.size,
-                    truncated: self.terminal.truncated(),
+                    truncated: self.terminal.truncated() || cut,
                     limited: self.terminal.limited,
-                    buffer: self.terminal.snapshot(),
+                    buffer,
                 });
             }
             Command::Kill(reply) => self.end(false, reply),

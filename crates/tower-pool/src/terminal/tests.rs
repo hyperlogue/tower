@@ -831,3 +831,17 @@ fn a_terminal_with_more_rows_scrolls_where_the_session_does() {
     }
     assert_eq!((t.screens[0].top, t.screens[0].bottom), (1, 3));
 }
+#[test]
+fn a_snapshot_longer_than_its_limit_loses_whole_lines_from_the_top() {
+    let mut t = terminal();
+    for n in 0..20 {
+        t.process(format!("\x1b[3{}mline{n}\r\n", n % 8).as_bytes());
+    }
+    let whole = t.snapshot();
+    assert_eq!(t.snapshot_within(whole.len()), (whole.clone(), false));
+    let (cut, truncated) = t.snapshot_within(100);
+    assert!(truncated && !cut.is_empty() && cut.len() <= 100);
+    assert!(whole.ends_with(&cut));
+    // It begins where a line does, which sets that line's colour.
+    assert!(cut.starts_with(b"\x1b[0;38;5;"), "{cut:?}");
+}

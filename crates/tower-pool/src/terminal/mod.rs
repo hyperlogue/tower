@@ -788,6 +788,22 @@ impl Terminal {
         out.push_str("\x1b[0m");
         out.into_bytes()
     }
+    /// The snapshot, without its oldest lines when it is longer than `limit`
+    /// bytes, and whether any were left out.
+    pub(crate) fn snapshot_within(&self, limit: usize) -> (Vec<u8>, bool) {
+        let mut out = self.snapshot();
+        if out.len() <= limit {
+            return (out, false);
+        }
+        // Whole lines are left out: each line sets its own style.
+        let from = out.len() - limit;
+        let start = out[from..]
+            .windows(2)
+            .position(|pair| pair == b"\r\n")
+            .map_or(out.len(), |at| from + at + 2);
+        out.drain(..start);
+        (out, true)
+    }
     #[cfg(test)]
     pub(crate) fn restore(&self) -> Vec<u8> {
         self.restore_for(self.size().rows)
