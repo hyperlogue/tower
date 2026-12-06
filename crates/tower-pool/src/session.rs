@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_pal::PtyProcess;
-use tower_pool_proto::{Launch, Reply, Session, Size};
+use tower_pool_proto::{Launch, ProgramState, Reply, Session, Size};
 const MAX_INPUT: usize = 1024 * 1024;
 pub(crate) struct Snapshot {
     pub size: Size,
@@ -709,6 +709,13 @@ impl Actor {
         {
             return Err("target_busy_pty");
         }
+        // A program that reports work, or a question it waits on, is not at
+        // an idle prompt, whatever its hooks said last.
+        if self.info.program.as_ref().is_some_and(|program| {
+            matches!(program.state, ProgramState::Working | ProgramState::Blocked)
+        }) {
+            return Err("target_busy_pty");
+        }
         if self
             .last_input
             .is_some_and(|at| at >= proof.idle_since || now.saturating_sub(at) < 2000)
@@ -894,8 +901,8 @@ impl Actor {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_submission_dropped_before_it_is_written_leaves_its_idle_period_unused() {
+    /// A running session whose program takes pastes.
+    fn running() -> Actor {
         let launch = Launch {
             term: None,
             defer: true,
@@ -913,18 +920,26 @@ mod tests {
         actor.info.pid = Some(1);
         actor.info.pid_start_time = Some(1);
         actor.terminal.process(b"\x1b[?2004h");
-        let now = tower_pal::monotonic_ms();
-        let submit = |text: &str| {
-            let (reply, outcome) = oneshot::channel();
-            let proof = tower_pool_proto::InputProof {
-                pid: 1,
-                pid_start_time: 1,
-                idle_since: now - 1,
-                checked_at: now,
-            };
-            let text = text.into();
-            (Command::Inject { proof, text, reply }, outcome)
+        actor
+    }
+    /// A submission that relies on the session being idle since `idle_since`.
+    fn submit(text: &str, idle_since: u64) -> (Command, oneshot::Receiver<Result<(), String>>) {
+        let (reply, outcome) = oneshot::channel();
+        let proof = tower_pool_proto::InputProof {
+            pid: 1,
+            pid_start_time: 1,
+            idle_since,
+            checked_at: tower_pal::monotonic_ms(),
         };
+        let text = text.into();
+        (Command::Inject { proof, text, reply }, outcome)
+    }
+
+    #[tokio::test]
+    async fn a_submission_dropped_before_it_is_written_leaves_its_idle_period_unused() {
+        let mut actor = running();
+        let idle = tower_pal::monotonic_ms() - 1;
+        let submit = |text: &str| submit(text, idle);
         let (first, outcome) = submit("one");
         assert!(actor.command(first).await);
         assert_eq!(actor.input.len(), 1);
@@ -941,6 +956,33 @@ mod tests {
         assert!(!actor.refuse_message());
         let (third, outcome) = submit("three");
         assert!(actor.command(third).await);
+        assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
+    }
+
+    #[tokio::test]
+    async fn a_program_that_reports_work_or_a_question_is_not_typed_into() {
+        let mut actor = running();
+        let idle = tower_pal::monotonic_ms() - 1;
+        for report in ["state=blocked:kind=permission", "state=working"] {
+            actor
+                .terminal
+                .process(format!("\x1b]7501;{report}\x07").as_bytes());
+            actor.reported();
+            let (message, outcome) = submit("text", idle);
+            assert!(actor.command(message).await);
+            assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
+            assert!(actor.input.is_empty());
+        }
+        // A submission already queued is dropped when the report arrives
+        // before any of it is written.
+        actor.terminal.process(b"\x1b]7501;state=idle\x07");
+        actor.reported();
+        let (message, outcome) = submit("text", idle);
+        assert!(actor.command(message).await);
+        assert_eq!(actor.input.len(), 1);
+        actor.terminal.process(b"\x1b]7501;state=working\x07");
+        actor.reported();
+        assert!(actor.refuse_message());
         assert_eq!(outcome.await.unwrap(), Err("target_busy_pty".into()));
     }
 }
