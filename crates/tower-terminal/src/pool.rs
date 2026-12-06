@@ -1,5 +1,8 @@
 use std::io::{Error, Result};
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tower_pal::{Paths, SingletonLock};
 use tower_pool_proto::{self as wire, Frame, Reply, Request, Session};
 
@@ -47,6 +50,21 @@ pub(crate) fn absent(e: &Error) -> bool {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
 }
+/// Takes the lock that makes starting and replacing the pool one at a time.
+/// Another holder is waited for: starting a pool takes a few seconds at most,
+/// and a caller that gave up at once would fail for no fault of its own.
+fn start_lock(paths: &Paths) -> Result<SingletonLock> {
+    let path = paths.run.join("pool-start.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match SingletonLock::acquire(&path) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
+}
 /// Starts a pool if none is running. One with another version is refused
 /// rather than replaced, because replacing it ends its sessions.
 pub(crate) fn ensure(paths: &Paths) -> Result<()> {
@@ -61,7 +79,8 @@ pub(crate) fn ensure(paths: &Paths) -> Result<()> {
         Some(_) => return outdated(),
         None => {}
     }
-    let _lock = SingletonLock::acquire(&paths.run.join("pool-start.lock"))?;
+    // Another caller may have started the pool meanwhile.
+    let _lock = start_lock(paths)?;
     match version(paths)? {
         Some(wire::VERSION) => Ok(()),
         Some(_) => outdated(),
@@ -75,7 +94,7 @@ pub(crate) fn outdated(e: &Error) -> bool {
 /// Replaces the running pool, ending its sessions. `ending` receives their
 /// names while they still run.
 pub(crate) fn restart(paths: &Paths, ending: impl FnOnce(Vec<String>) -> Result<()>) -> Result<()> {
-    let _lock = SingletonLock::acquire(&paths.run.join("pool-start.lock"))?;
+    let _lock = start_lock(paths)?;
     if version(paths)?.is_some() {
         ending(list(paths)?.into_iter().map(|s| s.name).collect())?;
         shutdown(paths)?;
@@ -221,6 +240,25 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn a_caller_waits_for_another_that_is_starting_the_pool() {
+        let dir = tempfile::Builder::new()
+            .prefix("tw-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::rooted(dir.path().join("state")).unwrap();
+        paths.prepare().unwrap();
+        let held = start_lock(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let waited = Instant::now();
+        start_lock(&paths).unwrap();
+        assert!(waited.elapsed() >= Duration::from_millis(150));
+        holder.join().unwrap();
+    }
 
     #[tokio::test]
     async fn a_running_pool_that_ends_a_subscription_is_asked_again() {
