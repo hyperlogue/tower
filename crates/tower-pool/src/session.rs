@@ -368,21 +368,30 @@ impl Actor {
             self.resize();
         }
     }
+    /// Queues what a client typed, unless that is more than a session holds.
     fn enqueue(&mut self, units: Vec<Vec<u8>>) -> bool {
         let total = units.iter().map(Vec::len).sum::<usize>();
-        if total > MAX_INPUT - self.input_bytes || self.input.len() + units.len() > 4096 {
+        if total > MAX_INPUT - self.input_bytes {
             return false;
         }
+        if total == 0 {
+            return true;
+        }
         self.input_bytes += total;
-        self.input.extend(
-            units
-                .into_iter()
-                .filter(|v| !v.is_empty())
-                .map(|bytes| InputUnit {
-                    bytes,
-                    origin: InputOrigin::Client,
-                }),
-        );
+        // Typed input of which nothing is written yet is one unit, however
+        // many keys it took: the queue is bounded by its bytes alone, and
+        // the program is written to once and not once for each key.
+        let writing = self.input.len() == 1 && self.offset > 0;
+        match self.input.back_mut() {
+            Some(InputUnit {
+                bytes,
+                origin: InputOrigin::Client,
+            }) if !writing => bytes.extend(units.into_iter().flatten()),
+            _ => self.input.push_back(InputUnit {
+                bytes: units.concat(),
+                origin: InputOrigin::Client,
+            }),
+        }
         true
     }
     fn enqueue_reply(&mut self, bytes: Vec<u8>) {
@@ -1029,5 +1038,43 @@ mod tests {
         assert_eq!(actor.last_input, None);
         actor.tick(Instant::now() + Duration::from_millis(60));
         assert!(actor.last_input.is_some());
+    }
+
+    #[tokio::test]
+    async fn typed_input_is_queued_by_its_bytes_however_many_keys_it_took() {
+        let mut actor = running();
+        let (out, _connection) = outbox::channel();
+        let client = Client {
+            size: Size::default(),
+            input: Input::default(),
+            out,
+        };
+        actor.clients.insert(1, client);
+        // A paste the terminal did not bracket: every character is a key.
+        let text = "终端".repeat(4096).into_bytes();
+        for chunk in text.chunks(4096) {
+            let bytes = chunk.to_vec();
+            assert!(actor.command(Command::Input { id: 1, bytes }).await);
+        }
+        assert!(actor.clients.contains_key(&1));
+        assert_eq!(actor.input.len(), 1);
+        assert_eq!(actor.input[0].bytes, text);
+        assert_eq!(actor.input_bytes, text.len());
+        // A reply goes before typed input of which nothing is written, and
+        // what is typed after it joins that input.
+        actor.enqueue_reply(b"\x1b[0n".to_vec());
+        assert!(actor.enqueue(vec![b"x".to_vec()]));
+        assert_eq!(actor.input.len(), 2);
+        assert!(actor.input[0].is_reply());
+        // Input that is being written is left as it is.
+        actor.clear_input();
+        assert!(actor.enqueue(vec![b"ab".to_vec()]));
+        actor.offset = 1;
+        assert!(actor.enqueue(vec![b"c".to_vec(), b"d".to_vec()]));
+        assert_eq!(actor.input.len(), 2);
+        assert_eq!(actor.input[1].bytes, b"cd");
+        // More than a session holds is refused.
+        actor.clear_input();
+        assert!(!actor.enqueue(vec![vec![0; MAX_INPUT + 1]]));
     }
 }
