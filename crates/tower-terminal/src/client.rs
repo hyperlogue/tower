@@ -168,6 +168,83 @@ fn color_report(bytes: &[u8]) -> Option<Option<(usize, Rgb)>> {
     }
 }
 
+/// One of the detach keys: Ctrl+Space, its release, and Ctrl+Q.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chord {
+    Start,
+    Release,
+    End,
+}
+/// Which detach key `bytes` are, as a terminal encodes it: `Some(None)` while
+/// they may still become one. The byte a key has always sent, the form of
+/// the kitty keyboard protocol (`CSI key ; modifiers : event u`) and that of
+/// xterm's modifyOtherKeys (`CSI 27 ; modifiers ; key ~`) are all read.
+fn chord(bytes: &[u8]) -> Option<Option<Chord>> {
+    match bytes {
+        b"\0" => return Some(Some(Chord::Start)),
+        b"\x11" => return Some(Some(Chord::End)),
+        _ => {}
+    }
+    let Some(body) = bytes.strip_prefix(b"\x1b[") else {
+        return b"\x1b[".starts_with(bytes).then_some(None);
+    };
+    let parameter = |b: &u8| b.is_ascii_digit() || matches!(b, b';' | b':');
+    let (parameters, last) = match body.split_last() {
+        Some((last, parameters)) if !parameter(last) => (parameters, Some(*last)),
+        _ => (body, None),
+    };
+    if parameters.len() > 24 || !parameters.iter().all(parameter) {
+        return None;
+    }
+    let Some(last) = last else {
+        // Only what begins like one of the keys is held back.
+        let first = parameters.split(|b| !b.is_ascii_digit()).next()?;
+        let whole = first.len() < parameters.len();
+        return [b"32".as_slice(), b"113", b"27"]
+            .iter()
+            .any(|key| {
+                if whole {
+                    *key == first
+                } else {
+                    key.starts_with(first)
+                }
+            })
+            .then_some(None);
+    };
+    // Fields between semicolons, each a number and its sub-parameters; one
+    // left empty has the value 1.
+    let mut fields = parameters.split(|b| *b == b';').map(|field| {
+        let mut numbers = field.split(|b| *b == b':').map(|number| {
+            std::str::from_utf8(number)
+                .ok()
+                .and_then(|number| number.parse::<u32>().ok())
+                .unwrap_or(1)
+        });
+        (numbers.next().unwrap_or(1), numbers.next().unwrap_or(1))
+    });
+    let (key, modifiers, event) = match last {
+        b'u' => {
+            let (key, _) = fields.next()?;
+            let (modifiers, event) = fields.next().unwrap_or((1, 1));
+            (key, modifiers, event)
+        }
+        b'~' if fields.next()?.0 == 27 => {
+            let (modifiers, _) = fields.next()?;
+            (fields.next()?.0, modifiers, 1)
+        }
+        _ => return None,
+    };
+    // Caps Lock and Num Lock are modifiers too, and say nothing of the key.
+    let held = modifiers.wrapping_sub(1) & !(64 | 128);
+    let control = held == 4;
+    match (key, event) {
+        (32, 1) if control => Some(Some(Chord::Start)),
+        (32, 3) if control || held == 0 => Some(Some(Chord::Release)),
+        (113, 1) if control => Some(Some(Chord::End)),
+        _ => None,
+    }
+}
+
 /// Takes the detach keys, and the terminal's colour reports, out of the input.
 #[derive(Default)]
 struct Detach {
@@ -183,9 +260,6 @@ struct Detach {
 }
 impl Detach {
     fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
-        const START: &[&[u8]] = &[b"\0", b"\x1b[32;5u", b"\x1b[32;5:1u"];
-        const RELEASE: &[&[u8]] = &[b"\x1b[32;5:3u", b"\x1b[32;1:3u"];
-        const END: &[&[u8]] = &[b"\x11", b"\x1b[113;5u", b"\x1b[113;5:1u"];
         for &byte in input {
             self.pending.push(byte);
             self.deadline = Some(Instant::now() + Duration::from_millis(50));
@@ -215,16 +289,19 @@ impl Detach {
                         None => {}
                     }
                 }
-                if !self.paste {
-                    if !self.prefix.is_empty() && RELEASE.contains(&self.pending.as_slice()) {
+                let chord = if self.paste {
+                    None
+                } else {
+                    chord(&self.pending)
+                };
+                match chord {
+                    Some(Some(Chord::Release)) if !self.prefix.is_empty() => {
                         self.prefix.append(&mut self.pending);
                         self.deadline = Some(Instant::now() + Duration::from_secs(1));
                         break;
                     }
-                    if !self.prefix.is_empty() && END.contains(&self.pending.as_slice()) {
-                        return true;
-                    }
-                    if START.contains(&self.pending.as_slice()) {
+                    Some(Some(Chord::End)) if !self.prefix.is_empty() => return true,
+                    Some(Some(Chord::Start)) => {
                         if !self.prefix.is_empty() {
                             out.append(&mut self.prefix);
                         }
@@ -232,15 +309,9 @@ impl Detach {
                         self.deadline = Some(Instant::now() + Duration::from_secs(1));
                         break;
                     }
+                    _ => {}
                 }
-                let possible = paste_marker.starts_with(&self.pending)
-                    || (!self.paste
-                        && (START.iter().any(|s| s.starts_with(&self.pending))
-                            || !self.prefix.is_empty()
-                                && END
-                                    .iter()
-                                    .chain(RELEASE)
-                                    .any(|s| s.starts_with(&self.pending))));
+                let possible = paste_marker.starts_with(&self.pending) || chord == Some(None);
                 if possible || self.pending.is_empty() {
                     break;
                 }
@@ -276,6 +347,11 @@ mod tests {
             b"\0\x11".as_slice(),
             b"\x1b[32;5u\x1b[113;5u",
             b"\x1b[32;5u\x1b[32;5:3u\x1b[113;5u",
+            // Num Lock, then Caps Lock, is on.
+            b"\x1b[32;133u\x1b[32;129:3u\x1b[113;133u",
+            b"\x1b[32;69:1u\x1b[113:81;69:1u",
+            // xterm's modifyOtherKeys.
+            b"\x1b[27;5;32~\x1b[27;5;113~",
         ] {
             let mut d = Detach::default();
             let mut out = Vec::new();
@@ -295,6 +371,24 @@ mod tests {
         let keys = b"\x1b[32;5uX";
         assert!(!d.push(keys, &mut out));
         assert_eq!(out, keys);
+        // Other keys, and the second key without the first, are input.
+        for keys in [
+            b"\x1b[32;6u\x1b[113;5u".as_slice(),
+            b"\x1b[113;5u",
+            b"\x1b[32;5:3u",
+            b"\x1b[27;5;65~\x1b[27;5;113~",
+            b"\x1b[32;5u\x1b[113;5:3u",
+            b"\x1b[3~\x1b[1;5A\x1b[27u\x11",
+        ] {
+            let mut d = Detach::default();
+            let mut out = Vec::new();
+            for &b in keys {
+                assert!(!d.push(&[b], &mut out), "{keys:?}");
+            }
+            d.deadline = Some(Instant::now());
+            d.expire(&mut out);
+            assert_eq!(out, keys);
+        }
     }
     #[test]
     fn colour_reports_are_taken_out_of_the_input_and_nothing_else_is() {
