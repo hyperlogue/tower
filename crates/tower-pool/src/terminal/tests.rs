@@ -845,3 +845,14 @@ fn a_snapshot_longer_than_its_limit_loses_whole_lines_from_the_top() {
     // It begins where a line does, which sets that line's colour.
     assert!(cut.starts_with(b"\x1b[0;38;5;"), "{cut:?}");
 }
+#[test]
+fn a_cursor_style_without_a_number_is_the_default() {
+    let mut t = terminal();
+    t.process(b"\x1b[6 q");
+    assert_eq!(t.cursor_style, 6);
+    t.process(b"\x1b[ q");
+    assert_eq!((t.cursor_style, t.limited), (0, false));
+    assert!(String::from_utf8(t.restore()).unwrap().contains("\x1b[0 q"));
+    t.process(b"\x1b[7 q");
+    assert_eq!((t.cursor_style, t.limited), (0, true));
+}

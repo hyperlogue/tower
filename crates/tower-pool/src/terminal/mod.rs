@@ -382,13 +382,17 @@ impl Terminal {
         if action == b'q'
             && let Some(value) = body.strip_suffix(b" ")
         {
-            if let Ok(text) = std::str::from_utf8(value)
-                && let Ok(style) = text.parse::<u16>()
-                && style <= 6
-            {
-                self.cursor_style = style;
+            // Without a number it is the terminal's own style, as zero is.
+            let style = if value.is_empty() {
+                Some(0)
             } else {
-                self.limited = true;
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|text| text.parse::<u16>().ok())
+            };
+            match style {
+                Some(style) if style <= 6 => self.cursor_style = style,
+                _ => self.limited = true,
             }
             return Effect::Forward;
         }
