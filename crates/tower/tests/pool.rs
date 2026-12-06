@@ -672,7 +672,13 @@ fn injection_requires_fresh_idle_evidence_and_cannot_replace_user_input() {
     let idle = proof();
     assert!(matches!(submit(idle.clone(), "MESSAGE"), Reply::Ok));
     wait(|| String::from_utf8_lossy(&pool.snapshot("injection").1).contains("MESSAGE"));
-    assert!(matches!(submit(idle,"AGAIN"),Reply::Error{code,..} if code=="target_busy_pty"));
+    // The same idle period, checked again just now: however long the wait
+    // above took, it is the period that is refused and not the evidence.
+    let again = tower_pool_proto::InputProof {
+        checked_at: tower_pal::monotonic_ms(),
+        ..idle
+    };
+    assert!(matches!(submit(again,"AGAIN"),Reply::Error{code,..} if code=="target_busy_pty"));
     let mut stale = proof();
     stale.pid_start_time += 1;
     assert!(matches!(submit(stale,"STALE"),Reply::Error{code,..} if code=="stale_session"));
