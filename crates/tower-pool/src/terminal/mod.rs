@@ -204,6 +204,14 @@ impl Terminal {
     pub(crate) fn finish(&mut self) {
         self.programs.finish();
     }
+    /// The lines of scrollback held, and the bytes of cell storage of both
+    /// screens with it.
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        (
+            self.screens[0].history(),
+            self.screens.iter().map(Screen::bytes).sum(),
+        )
+    }
     /// Scrollback was dropped to stay within the limits.
     pub(crate) fn truncated(&self) -> bool {
         self.screens[0].truncated

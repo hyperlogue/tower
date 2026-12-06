@@ -586,6 +586,81 @@ fn a_client_with_output_still_to_read_is_told_of_the_exit_at_shutdown() {
 }
 
 #[test]
+fn slow_work_is_logged_and_all_work_once_debug_logging_is_on() {
+    let dir = cleanup::fixture_root("tp-");
+    let log = dir.path().join("pool-stderr.log");
+    let child = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
+        .args(["run"])
+        .env("HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path())
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env_remove("TOWER_SOCKET")
+        .env_remove("TOWER_POOL_DEBUG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let p = Pool { dir, child };
+    p.ready();
+    let logged = || std::fs::read_to_string(&log).unwrap();
+    let line = |session: &str| {
+        let session = format!(" session={session} ");
+        logged()
+            .lines()
+            .find(|l| l.contains(&session))
+            .map(str::to_owned)
+    };
+    let debug = |logging: &str| {
+        let status = Command::new(env!("CARGO_BIN_EXE_tower-terminal-pool"))
+            .args(["debug", logging])
+            .env("HOME", p.dir.path())
+            .env("XDG_STATE_HOME", p.dir.path())
+            .env_remove("TOWER_SOCKET")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let ended = |name: &str| {
+        p.list()
+            .iter()
+            .any(|s| s.name == name && s.state == "exited")
+    };
+    // A session that did nothing slow leaves no line.
+    p.launch("quiet", "printf HELLO", true);
+    wait(|| ended("quiet"));
+    // A client that takes no output falls behind, which is reported.
+    p.launch("flood", "head -c 3000000 /dev/zero | tr '\\0' x", false);
+    let _attached = p.attach("flood", Size::default());
+    wait(|| ended("flood"));
+    wait(|| line("flood").is_some());
+    let flood = line("flood").unwrap();
+    assert!(flood.contains(" slow=") && flood.contains("lag"), "{flood}");
+    assert!(flood.contains(" lags=1 "), "{flood}");
+    assert!(flood.contains(" output_bytes=3000000 "), "{flood}");
+    assert_eq!(line("quiet"), None, "{}", logged());
+    // With debug logging on, so is a session that did nothing slow.
+    debug("on");
+    p.launch("quick", "printf HELLO", true);
+    wait(|| ended("quick"));
+    wait(|| line("quick").is_some());
+    let quick = line("quick").unwrap();
+    assert!(
+        quick.starts_with("tower-terminal-pool: perf at=20"),
+        "{quick}"
+    );
+    assert!(quick.contains(" slow=none output_bytes=5 "), "{quick}");
+    debug("off");
+    p.launch("later", "printf HELLO", true);
+    wait(|| ended("later"));
+    p.call(Request::Remove {
+        name: "later".into(),
+    });
+    assert_eq!(line("later"), None, "{}", logged());
+    assert!(logged().contains(" debug=true\n") && logged().contains(" debug=false\n"));
+}
+
+#[test]
 fn pool_binary_runs_and_stops_without_a_daemon() {
     let mut p = Pool::new();
     assert!(!p.dir.path().join("tower/run/towerd.sock").exists());

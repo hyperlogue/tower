@@ -1,6 +1,7 @@
 mod clipboard;
 mod input;
 mod outbox;
+mod perf;
 mod preferences;
 mod session;
 mod terminal;
@@ -10,7 +11,7 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, oneshot};
 use tower_pal::{IpcStream, Paths, SingletonLock};
@@ -21,6 +22,11 @@ pub async fn run(paths: Paths) -> io::Result<()> {
     paths.prepare()?;
     let _lock = SingletonLock::acquire(&paths.run.join("pool.lock"))?;
     tower_pal::ignore_hangup()?;
+    perf::set_verbose(
+        tower_pal::environment()
+            .get("TOWER_POOL_DEBUG")
+            .is_some_and(|value| !matches!(value.as_str(), "" | "0")),
+    );
     let listener = tower_pal::IpcListener::bind(&paths.pool_socket()).await?;
     let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::new()));
     let changes: session::Changes = Arc::new(tokio::sync::watch::channel(0).0);
@@ -173,6 +179,7 @@ async fn connection(
                 "terminal.kitty.v1".into(),
                 "clipboard.images.v1".into(),
                 "watch.v1".into(),
+                "debug.v1".into(),
             ],
         },
     )
@@ -444,7 +451,11 @@ async fn connection(
             let writer = async {
                 while let Some(item) = output.recv().await {
                     match item {
-                        Out::Data(bytes) => wire::data(&mut write, &bytes).await?,
+                        Out::Data(bytes) => {
+                            let began = Instant::now();
+                            wire::data(&mut write, &bytes).await?;
+                            perf::wrote(&name, id, began, bytes.len());
+                        }
                         Out::Control(reply) => {
                             wire::write(&mut write, &reply).await?;
                             if matches!(reply, Reply::Exited { .. }) {
@@ -511,6 +522,11 @@ async fn connection(
             .await?;
             data(&mut stream, &s.buffer).await?;
             reply(&mut stream, &Reply::End).await
+        }
+        Request::Debug { on } => {
+            perf::set_verbose(on);
+            perf::log(format_args!("debug={on}"));
+            reply(&mut stream, &Reply::Ok).await
         }
         Request::Shutdown => {
             reply(&mut stream, &Reply::Ok).await?;

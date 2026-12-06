@@ -20,5 +20,6 @@ serde_json.workspace = true
 serde.workspace = true
 tokio.workspace = true
 base64.workspace = true
+time = { workspace = true, features = ["formatting"] }
 unicode-width = "0.2"
 unicode-segmentation = "1"

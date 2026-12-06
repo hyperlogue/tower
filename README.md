@@ -190,7 +190,16 @@ tower-cli attention clear SESSION_ID
 
 # Stream real-time agent lifecycle and messaging events
 tower-cli events
+
+# Log the timing of every terminal session's work; `off` logs only slow work
+tower-terminal-pool debug on
 ```
+
+The terminal pool logs one `perf` line for a session whenever some of its work
+in the last ten seconds was slow: processing output, redrawing a client,
+resizing, a snapshot, a client that fell behind, or input its program did not
+read. The lines are in `pool.log` under `~/.local/state/tower/logs/`, or in the
+journal of the pool's service.
 
 Tower records recent session working directories on the host. Clients use their
 own filesystem transport (for example, SSH) to browse directories, complete paths,

@@ -215,7 +215,6 @@ impl Screen {
         }
         screen
     }
-    #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }

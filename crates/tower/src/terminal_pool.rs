@@ -17,6 +17,16 @@ enum Command {
     },
     /// Stop the pool and all its terminal sessions.
     Stop,
+    /// Log the timing of every session's work, or only of what was slow.
+    Debug {
+        #[arg(value_enum)]
+        logging: Logging,
+    },
+}
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Logging {
+    On,
+    Off,
 }
 fn execute(command: Command) -> std::io::Result<()> {
     let paths = Paths::discover()?;
@@ -35,6 +45,16 @@ fn execute(command: Command) -> std::io::Result<()> {
             // A pool of any version takes the request to shut down.
             tower_pool_proto::core_hello_sync(&mut stream)?;
             tower_pool_proto::write_sync(&mut stream, &tower_pool_proto::Request::Shutdown)?;
+            tower_pool_proto::read_sync(&mut stream)?
+                .json::<tower_pool_proto::Reply>()?
+                .checked()?;
+            Ok(())
+        }
+        Command::Debug { logging } => {
+            let mut stream = tower_pal::connect_blocking(&paths.pool_socket())?;
+            tower_pool_proto::hello_sync(&mut stream)?;
+            let on = logging == Logging::On;
+            tower_pool_proto::write_sync(&mut stream, &tower_pool_proto::Request::Debug { on })?;
             tower_pool_proto::read_sync(&mut stream)?
                 .json::<tower_pool_proto::Reply>()?
                 .checked()?;

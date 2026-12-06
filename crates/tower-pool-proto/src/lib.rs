@@ -155,6 +155,11 @@ pub enum Request {
     /// Streams `Reply::Changed` whenever any session's state changes
     /// (capability `watch.v1`).
     Watch,
+    /// Whether every session logs the timing of its work, and not only
+    /// what was slow (capability `debug.v1`).
+    Debug {
+        on: bool,
+    },
     #[serde(other)]
     Unknown,
 }

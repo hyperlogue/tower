@@ -1,6 +1,6 @@
 use crate::{
     input::{Input, Unit},
-    outbox,
+    outbox, perf,
     terminal::Terminal,
 };
 use std::{
@@ -120,6 +120,14 @@ struct Actor {
     kill_replies: Vec<oneshot::Sender<()>>,
     last_input: Option<u64>,
     consumed_idle: Option<u64>,
+    stats: perf::Stats,
+}
+/// The screen and its history as a client of `rows` rows is sent them.
+fn painted(terminal: &Terminal, stats: &mut perf::Stats, rows: u16) -> Arc<[u8]> {
+    let began = Instant::now();
+    let screen = terminal.restore_for(rows);
+    stats.redraw(began, screen.len());
+    screen.into()
 }
 /// Pool-wide revision, bumped whenever any session's state changes.
 pub(crate) type Changes = Arc<watch::Sender<u64>>;
@@ -175,6 +183,7 @@ fn actor(
         kill_replies: Vec::new(),
         last_input: None,
         consumed_idle: None,
+        stats: perf::Stats::default(),
     };
     let handle = Handle {
         tx,
@@ -335,7 +344,9 @@ impl Actor {
                 .is_none_or(|pty| pty.resize(size.rows, size.cols).is_ok());
         if resized {
             self.info.size = size;
+            let began = Instant::now();
             self.terminal.resize(size);
+            self.stats.resize(began);
             for (_, client) in self
                 .clients
                 .iter_mut()
@@ -356,11 +367,15 @@ impl Actor {
         }
         let bytes: Arc<[u8]> = bytes.into();
         let before = self.clients.len();
-        let gone = self
-            .clients
-            .iter_mut()
-            .filter_map(|(id, c)| (!c.out.output(&bytes)).then_some(*id))
-            .collect::<Vec<_>>();
+        let mut gone = Vec::new();
+        for (id, c) in &mut self.clients {
+            let lagging = c.out.lagging();
+            if !c.out.output(&bytes) {
+                gone.push(*id);
+            } else if c.out.lagging() && !lagging {
+                self.stats.lagged();
+            }
+        }
         for id in gone {
             self.remove_client(id);
         }
@@ -418,8 +433,8 @@ impl Actor {
         // A client that fell behind still ends on the final screen.
         for c in self.clients.values_mut() {
             if c.out.lagging() {
-                let screen = self.terminal.restore_for(c.size.rows);
-                c.out.screen(screen.into());
+                let screen = painted(&self.terminal, &mut self.stats, c.size.rows);
+                c.out.screen(screen);
             }
             c.out.control(Reply::Exited {
                 name: self.info.name.clone(),
@@ -435,6 +450,21 @@ impl Actor {
         }
         self.killing = None;
         self.exit_deadline = None;
+        self.report(Instant::now());
+    }
+    /// Writes what the session did since it last reported to the log, when
+    /// that is asked for or some of it was slow.
+    fn report(&mut self, now: Instant) {
+        let (history, cells) = self.terminal.usage();
+        let held = perf::Held {
+            clients: self.clients.len(),
+            queued: self.input_bytes + self.reply_bytes,
+            history,
+            cells,
+        };
+        if let Some(line) = self.stats.report(now, perf::verbose(), &held) {
+            perf::log(format_args!("session={} {line}", self.info.name));
+        }
     }
     fn clear_input(&mut self) {
         for (index, unit) in self.input.drain(..).enumerate() {
@@ -498,6 +528,7 @@ impl Actor {
             if self.refuse_message() {
                 continue;
             }
+            self.stats.queued(!self.input.is_empty());
             // A paste whose client left before it was written is dropped.
             if self.offset == 0
                 && self.input.front().is_some_and(|unit| {
@@ -517,6 +548,7 @@ impl Actor {
                 .filter_map(|c| c.input.deadline())
                 .chain(self.killing)
                 .chain(self.exit_deadline)
+                .chain(self.stats.due())
                 .min();
             tokio::select! {
                 read = async { pty.unwrap().read(&mut bytes).await },
@@ -531,6 +563,7 @@ impl Actor {
                             }
                         }
                         Ok(n) => {
+                            let began = Instant::now();
                             let out = self.terminal.process(&bytes[..n]);
                             self.reported();
                             if !out.replies.is_empty()
@@ -540,6 +573,7 @@ impl Actor {
                                 self.enqueue_reply(out.replies);
                             }
                             self.broadcast(out.bytes);
+                            self.stats.output(began, n);
                             // A continuously readable PTY can otherwise keep
                             // its writers from draining their bounded queues.
                             tokio::task::yield_now().await;
@@ -550,6 +584,7 @@ impl Actor {
                     if pty.is_some() && pending.is_some() => {
                     match written {
                         Ok(n) if n > 0 => {
+                            self.stats.written(n);
                             self.offset += n;
                             if self.input.front().unwrap().is_reply() {
                                 self.reply_bytes -= n;
@@ -583,8 +618,9 @@ impl Actor {
                     if children.is_some() && pty.is_some() && self.pending_exit.is_none() => {
                     self.reap();
                 }
+                // A session without a program still reports what it did.
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now).into()),
-                    if pty.is_some() && wake.is_some() => {
+                    if wake.is_some() => {
                     self.tick(Instant::now());
                 }
                 event = self.clipboard.receive.recv() => {
@@ -595,7 +631,10 @@ impl Actor {
                 }
                 command = self.rx.recv() => {
                     let Some(command) = command else { break };
-                    if !self.command(command).await { break; }
+                    let began = Instant::now();
+                    let more = self.command(command).await;
+                    self.stats.command(began);
+                    if !more { break; }
                 }
             }
         }
@@ -684,6 +723,9 @@ impl Actor {
             if self.pending_exit.is_none() {
                 self.reap();
             }
+        }
+        if self.stats.due().is_some_and(|due| now >= due) {
+            self.report(now);
         }
     }
     /// Signals the session's processes to leave, by force a second later,
@@ -814,7 +856,7 @@ impl Actor {
                     client_id: id,
                     size: self.info.size,
                 };
-                let screen = self.terminal.restore_for(size.rows).into();
+                let screen = painted(&self.terminal, &mut self.stats, size.rows);
                 let sent = self
                     .clients
                     .get_mut(&id)
@@ -894,15 +936,17 @@ impl Actor {
                 if let Some(client) = self.clients.get_mut(&id)
                     && client.out.lagging()
                 {
-                    let screen = self.terminal.restore_for(client.size.rows);
-                    client.out.screen(screen.into());
+                    let screen = painted(&self.terminal, &mut self.stats, client.size.rows);
+                    client.out.screen(screen);
                 }
             }
             Command::Snapshot(reply) => {
                 // Scrollback may be set to hold more than a snapshot carries.
+                let began = Instant::now();
                 let (buffer, cut) = self
                     .terminal
                     .snapshot_within(tower_pool_proto::MAX_SNAPSHOT);
+                self.stats.snapshot(began, buffer.len());
                 let _ = reply.send(Snapshot {
                     size: self.info.size,
                     truncated: self.terminal.truncated() || cut,
