@@ -21,6 +21,9 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
     if info.clipboard.is_some() && !capabilities.iter().any(|c| c == "clipboard.images.v1") {
         return Err("This pool does not support clipboard attachments".into());
     }
+    // Watched from before the terminal is measured, so that a change of
+    // size while the session is attached to is sent once it has been.
+    let mut resize = tower_pal::terminal_resize_signal()?;
     let size = dimensions(&terminal)?;
     wire::write(
         &mut socket,
@@ -40,7 +43,6 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
     // The session answers programs that ask for the terminal's colours, so
     // it has to be told them. The answers arrive as input.
     terminal.write(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\").await?;
-    let mut resize = tower_pal::terminal_resize_signal()?;
     let (mut read, mut write) = tokio::io::split(socket);
     let output = async {
         loop {
