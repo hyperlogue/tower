@@ -154,9 +154,10 @@ impl Line {
 }
 
 /// Code points that neither extend a preceding cluster nor start one that
-/// later code points join, unless the preceding cell is not plain: Latin
-/// letters, box drawing, block elements, Braille and CJK ideographs. They are
-/// the bulk of non-ASCII terminal output and skip grapheme segmentation.
+/// later code points join, unless the preceding cell holds something that is
+/// neither plain nor ASCII: Latin letters, box drawing, block elements,
+/// Braille and CJK ideographs. They are the bulk of non-ASCII terminal output
+/// and skip grapheme segmentation.
 fn plain(ch: char) -> bool {
     matches!(
         ch,
@@ -521,7 +522,10 @@ impl Screen {
                 prev -= 1;
             }
             let cell = self.line(self.row)[prev];
-            let ascii = cell.head & (CHAR | CLUSTER) < 128;
+            // Whether that cell holds nothing a plain code point could join:
+            // ASCII, or a plain code point itself.
+            let value = cell.head & (CHAR | CLUSTER);
+            let simple = value < 128 || char::from_u32(value).is_some_and(plain);
             // ASCII joins only a cluster that ends in a zero-width joiner.
             let candidate = if ch.is_ascii() {
                 self.col > 0 && {
@@ -530,7 +534,7 @@ impl Screen {
                     text.contains('\u{200d}')
                 }
             } else {
-                !(plain(ch) && ascii)
+                !(plain(ch) && simple)
             };
             if candidate {
                 let mut joined = String::with_capacity(CLUSTER_BYTES);

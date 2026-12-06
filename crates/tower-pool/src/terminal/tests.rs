@@ -856,3 +856,14 @@ fn a_cursor_style_without_a_number_is_the_default() {
     t.process(b"\x1b[7 q");
     assert_eq!((t.cursor_style, t.limited), (0, true));
 }
+#[test]
+fn plain_characters_take_cells_of_their_own_and_marks_still_join_them() {
+    let mut t = terminal();
+    // Ideographs and a box line one after another, then a letter that a
+    // combining accent follows.
+    t.process("中文─ö\u{301}é".as_bytes());
+    let shown = text(&t);
+    assert_eq!(shown.lines().next().unwrap().trim_end(), "中文─ö\u{301}é");
+    assert_eq!(t.screens[0].col, 7);
+    assert!(t.screens[0].whole() && !t.limited);
+}
