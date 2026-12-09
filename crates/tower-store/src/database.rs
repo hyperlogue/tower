@@ -136,6 +136,21 @@ impl Database {
         )",
         )?;
         conn.execute_batch(include_str!("grants.sql"))?;
+        // Pairing enforces session rules on local callers too. The marker
+        // keeps the default removable: it is offered to each database once.
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO counters VALUES('default_human_session',1)",
+            [],
+        )? == 1
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_rules SELECT 'default-human-session',\
+                 coalesce(max(position),-1)+1,?1 FROM local_rules",
+                [r#"{"id":"default-human-session","from":"human","to":"*","action":"allow","kind":"session","created_by":"default","created_at":0}"#],
+            )?;
+        }
+        tx.commit()?;
         conn.commit_hook(Some(|| {
             touch();
             false

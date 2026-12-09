@@ -155,8 +155,23 @@ fn registry_only_upgrade_initializes_an_empty_journal_without_resetting_rules() 
     old.execute_batch("PRAGMA user_version=1; DELETE FROM local_rules;")
         .unwrap();
     let db = Database::open(&path).unwrap();
-    assert!(rows(&db.lock().unwrap(), "local_rules", "*").is_empty());
+    let ids = |db: &Database| {
+        let conn = db.lock().unwrap();
+        let mut q = conn.prepare("SELECT id FROM local_rules").unwrap();
+        q.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(ids(&db), ["default-human-session"]);
     assert!(rows(&db.lock().unwrap(), "runtimes", "*").is_empty());
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM local_rules", [])
+        .unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(ids(&db).is_empty());
     db.lock()
         .unwrap()
         .pragma_update(None, "user_version", SCHEMA_VERSION + 1)

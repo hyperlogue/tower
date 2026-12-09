@@ -430,7 +430,7 @@ fn old_allgather_connections_cannot_act_after_enrollment_rotation() {
         .code,
         "unauthorized"
     );
-    assert_eq!(store.rules().unwrap().local_rules.len(), 2);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
     s.remote_dispatch(
         &request,
         new,
@@ -440,7 +440,7 @@ fn old_allgather_connections_cannot_act_after_enrollment_rotation() {
         },
     )
     .unwrap();
-    assert_eq!(store.rules().unwrap().local_rules.len(), 2);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
     assert!(
         s.sync_activate(&Secret("old-key".into()), "stale-node")
             .is_err()
@@ -564,7 +564,7 @@ fn allgather_cannot_administer_local_state_even_with_admin_scope() {
             "{method}"
         );
     }
-    assert_eq!(store.rules().unwrap().local_rules.len(), 2);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
     assert_eq!(store.host().unwrap().mode, "allgather");
     service
         .sync_policy(
@@ -585,7 +585,7 @@ fn allgather_cannot_administer_local_state_even_with_admin_scope() {
         )
         .unwrap();
     let rules = store.rules().unwrap();
-    assert_eq!(rules.local_rules.len(), 2);
+    assert_eq!(rules.local_rules.len(), 3);
     assert_eq!(rules.allgather_rules[0].id, "remote-deny");
     let (id, _) = register(&service, "unpublished");
     assert!(
@@ -754,6 +754,39 @@ fn private_delivery_updates_merge_atomically_and_ignore_stale_sequences() {
     .unwrap();
     assert!(store.delivery(&b).unwrap().thread_id.is_none());
     assert_eq!(store.agent(&b).unwrap().record.caps.message, "none");
+}
+
+#[test]
+fn pairing_keeps_the_local_human_able_to_start_sessions() {
+    let (_dir, store, service) = setup();
+    store.set_enrollment("allgather", None).unwrap();
+    store.apply_policy(1, &[]).unwrap();
+    let to = crate::policy::Subject {
+        id: "*",
+        harness: Some("claude"),
+        cwd: Some("~/work/repo"),
+    };
+    assert!(service.session_policy(&Actor::Human, to).is_ok());
+    let remote = Actor::Allgather { scope: Vec::new() };
+    assert_eq!(
+        service.session_policy(&remote, to).unwrap_err().data.code,
+        "approval_required"
+    );
+    call(
+        &service,
+        "rules.remove",
+        serde_json::json!({"id":"default-human-session"}),
+        human(),
+    )
+    .unwrap();
+    assert_eq!(
+        service
+            .session_policy(&Actor::Human, to)
+            .unwrap_err()
+            .data
+            .code,
+        "approval_required"
+    );
 }
 
 #[test]
