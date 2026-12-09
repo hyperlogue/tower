@@ -877,11 +877,13 @@ fn immediate_launch_uses_last_attach_preferences_and_explicit_overrides() {
     wait(|| p.snapshot("explicit").1.windows(5).any(|v| v == b"READY"));
     let text = String::from_utf8_lossy(&p.snapshot("explicit").1).into_owned();
     assert!(text.contains("TERM=xterm 20 90"), "{text}");
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(p.dir.path().join("tower/terminal.json")).unwrap())
-            .unwrap();
-    assert_eq!(saved["term"], "screen-256color");
-    assert_eq!(saved["size"]["cols"], 120);
+    // The pool saves preferences in the background.
+    let saved = || -> Option<serde_json::Value> {
+        let bytes = std::fs::read(p.dir.path().join("tower/terminal.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    wait(|| saved().is_some_and(|v| v["term"] == "screen-256color"));
+    assert_eq!(saved().unwrap()["size"]["cols"], 120);
 }
 #[test]
 fn deferred_launch_takes_the_first_attach_term_and_preferences_survive_pool_restart() {
