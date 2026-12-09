@@ -657,3 +657,62 @@ fn resolve_observes_only_the_checkout_containing_the_path() {
     );
     assert_eq!(f.call(&["checkout", "list"]).as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn remote_check_compares_head_with_upstream_without_moving_refs() {
+    let f = Fixture::new();
+    let seed = f.repo();
+    let root = f.root.path();
+    let remote = root.join("remote.git");
+    let (work, other) = (root.join("work"), root.join("other"));
+    for (args, dir) in [
+        (
+            vec![
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+            root,
+        ),
+        (
+            vec!["clone", remote.to_str().unwrap(), work.to_str().unwrap()],
+            root,
+        ),
+        (
+            vec!["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+            root,
+        ),
+    ] {
+        f.git(dir, &args);
+    }
+    for dir in [&work, &other] {
+        f.git(dir, &["config", "user.name", "Fixture"]);
+        f.git(dir, &["config", "user.email", "fixture@example.invalid"]);
+    }
+    std::fs::write(other.join("file"), "remote\n").unwrap();
+    f.git(&other, &["commit", "-am", "Remote change"]);
+    f.git(&other, &["push", "origin", "main"]);
+    std::fs::write(work.join("local"), "local\n").unwrap();
+    f.git(&work, &["add", "local"]);
+    f.git(&work, &["commit", "-m", "Local change"]);
+
+    let row = f.rpc("checkout.resolve", json!({"directory":"~/work"}));
+    let id = row["id"].as_str().unwrap();
+    let tracking = f.git(&work, &["rev-parse", "origin/main"]);
+    let check = f.rpc("vcs.remote", json!({"checkout_id":id}));
+    assert_eq!(check["reference"], "refs/heads/main", "{check}");
+    assert_eq!(check["oid"], f.git(&other, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        (check["ahead"].as_u64(), check["behind"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert!(check["checked_at"].as_u64().unwrap() > 0);
+    assert_eq!(f.git(&work, &["rev-parse", "origin/main"]), tracking);
+    let after = f.rpc("checkout.get", json!({"checkout_id":id}));
+    assert_eq!(after["revision"], row["revision"], "{after}");
+
+    f.git(&remote, &["update-ref", "-d", "refs/heads/main"]);
+    let gone = f.rpc("vcs.remote", json!({"checkout_id":id}));
+    assert_eq!(gone["oid"], Value::Null, "{gone}");
+}

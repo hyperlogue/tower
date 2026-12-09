@@ -99,6 +99,25 @@ pub enum VcsAuth {
         socket: crate::Secret,
     },
 }
+/// Reads only the upstream tip; the checkout record is left untouched.
+pub const VCS_REMOTE_CAPABILITY: &str = "vcs.remote.v1";
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VcsRemoteParams {
+    pub checkout_id: String,
+    #[serde(default)]
+    pub auth: VcsAuth,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VcsRemote {
+    pub checkout_id: String,
+    /// The upstream branch, such as `refs/heads/main`.
+    pub reference: String,
+    /// `None` when the remote no longer has the branch.
+    pub oid: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+    pub checked_at: u64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VcsPrepare {
     pub checkout_id: String,

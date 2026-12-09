@@ -92,6 +92,16 @@ pub struct Snapshot {
     pub remote_urls: Vec<String>,
 }
 
+/// HEAD compared with the current tip of its upstream branch on the remote.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteStatus {
+    pub reference: String,
+    /// `None` when the remote no longer has the branch.
+    pub oid: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckoutTarget {
@@ -282,6 +292,16 @@ pub async fn status(binding: &Binding) -> Result<Snapshot> {
     tokio::time::timeout(std::time::Duration::from_secs(30), native::status(binding))
         .await
         .map_err(|_| Error::new("inspection_timed_out", false))?
+}
+/// Contacts the upstream remote without inspecting or recording the checkout.
+pub async fn check_remote(binding: &Binding, auth: &Authentication) -> Result<RemoteStatus> {
+    auth.validate()?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        operations::check_remote(binding, auth),
+    )
+    .await
+    .map_err(|_| Error::new("remote_check_timed_out", false))?
 }
 pub async fn prepare(
     binding: &Binding,

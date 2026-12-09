@@ -1161,3 +1161,68 @@ pub(crate) async fn execute(
         _guard: guard,
     })
 }
+/// Compares HEAD with its upstream branch on the remote. Fetches objects only
+/// when the remote tip is not already local, and never moves a reference.
+pub(crate) async fn check_remote(
+    b: &Binding,
+    auth: &crate::Authentication,
+) -> Result<crate::RemoteStatus> {
+    native::check_identity(b)?;
+    let (head, branch) = native::head(b).await?;
+    let branch = branch.ok_or_else(|| fail("detached_head"))?;
+    let raw = native::text(
+        native::git(
+            b,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+                &branch,
+            ],
+        )
+        .await?,
+    )?;
+    let (name, reference) = raw.split_once('\0').ok_or_else(|| fail("no_upstream"))?;
+    if name.is_empty() || name.starts_with('-') || !reference.starts_with("refs/heads/") {
+        return Err(fail("no_upstream"));
+    }
+    let url = if name == "." {
+        native::path_text(&b.common_dir)?.to_owned()
+    } else {
+        let url = native::text(native::git(b, &["remote", "get-url", "--", name]).await?)?;
+        normalize_url(b, &url)?
+    };
+    let Some(oid) = remote_oid(b, &url, reference, auth).await? else {
+        return Ok(crate::RemoteStatus {
+            reference: reference.into(),
+            oid: None,
+            ahead: 0,
+            behind: 0,
+        });
+    };
+    let present = format!("{oid}^{{commit}}");
+    if native::probe(b, &["cat-file", "-e", &present]).await?.0 != 0 {
+        fetch(b, &url, reference, &oid, auth).await?;
+    }
+    let (ahead, behind) = match head {
+        Some(head) => {
+            let range = format!("{head}...{oid}");
+            let counts = native::text(
+                native::git(b, &["rev-list", "--left-right", "--count", &range, "--"]).await?,
+            )?;
+            let (ahead, behind) = counts
+                .split_once('\t')
+                .ok_or_else(|| fail("git_protocol"))?;
+            (
+                ahead.parse().map_err(|_| fail("git_protocol"))?,
+                behind.parse().map_err(|_| fail("git_protocol"))?,
+            )
+        }
+        None => (0, 0),
+    };
+    Ok(crate::RemoteStatus {
+        reference: reference.into(),
+        oid: Some(oid),
+        ahead,
+        behind,
+    })
+}

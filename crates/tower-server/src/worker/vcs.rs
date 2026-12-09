@@ -19,6 +19,7 @@ impl ServiceWorker {
                 | "checkout.register"
                 | "checkout.bind"
                 | "vcs.status"
+                | "vcs.remote"
                 | "vcs.prepare"
                 | "vcs.execute"
         ) {
@@ -80,6 +81,11 @@ impl ServiceWorker {
             "vcs.status" => {
                 let p: CheckoutParams = decode(&r.params)?;
                 encode(vcs.refresh(&p.checkout_id).await?)
+            }
+            "vcs.remote" => {
+                let p: VcsRemoteParams = decode(&r.params)?;
+                let auth = crate::vcs::authentication(&p.auth, peer, &vcs.paths)?;
+                encode(vcs.check_remote(p.checkout_id, &auth).await?)
             }
             "vcs.prepare" => {
                 let p: VcsPrepare = decode(&r.params)?;

@@ -1180,6 +1180,7 @@ impl Service {
                     "host.metrics.v1".into(),
                     HOST_RECENT_DIRS_CAPABILITY.into(),
                     CHECKOUT_RESOLVE_CAPABILITY.into(),
+                    VCS_REMOTE_CAPABILITY.into(),
                 ];
                 capabilities.extend(
                     self.backends

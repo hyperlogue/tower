@@ -70,6 +70,7 @@ fn deadline(method: &str) -> Duration {
     Duration::from_secs(match method {
         "approval.watch" => 610,
         "vcs.prepare" | "vcs.execute" => 210,
+        "vcs.remote" => 70,
         "acp.close" | "message.send" | "pool.upgrade" => 30,
         _ if method.starts_with("allgather.enrollment.") => 30,
         _ => 10,

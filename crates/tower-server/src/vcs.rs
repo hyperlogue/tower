@@ -456,6 +456,22 @@ impl Vcs {
             Err(e) => Err(e),
         }
     }
+    pub(crate) async fn check_remote(
+        &self,
+        checkout_id: String,
+        auth: &tower_vcs::Authentication,
+    ) -> Result<VcsRemote> {
+        let b = Self::binding(&self.checkout(&checkout_id)?)?;
+        let remote = tower_vcs::check_remote(&b, auth).await.map_err(native)?;
+        Ok(VcsRemote {
+            checkout_id,
+            reference: remote.reference,
+            oid: remote.oid,
+            ahead: remote.ahead,
+            behind: remote.behind,
+            checked_at: now_ms(),
+        })
+    }
     /// Keeps checkout observations current from Git metadata changes, which
     /// refresh at once, and from agent activity, which is rate limited.
     pub(crate) async fn observe_changes(
