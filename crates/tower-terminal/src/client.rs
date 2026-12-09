@@ -49,26 +49,13 @@ pub async fn attach_with_terminal(info: AttachInfo, terminal: LocalTerminal) -> 
             match wire::read(&mut read).await? {
                 Frame::Data(bytes) => terminal.write(&bytes).await?,
                 Frame::Json(bytes) => {
-                    match serde_json::from_slice::<Reply>(&bytes)
+                    // A failed image paste is not written here: the session's
+                    // program owns the screen.
+                    if let Reply::Exited { .. } = serde_json::from_slice::<Reply>(&bytes)
                         .map_err(io::Error::other)?
                         .checked()?
                     {
-                        Reply::Exited { .. } => return Ok::<_, io::Error>(()),
-                        Reply::Clipboard {
-                            code: Some(code), ..
-                        } => {
-                            let code: String = code
-                                .chars()
-                                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                                .take(80)
-                                .collect();
-                            let notice = format!(
-                                "\r\n[tower: image paste failed: {code}; pending input \
-                                 discarded]\r\n"
-                            );
-                            terminal.write(notice.as_bytes()).await?;
-                        }
-                        _ => {}
+                        return Ok::<_, io::Error>(());
                     }
                 }
                 Frame::Unknown => {}
