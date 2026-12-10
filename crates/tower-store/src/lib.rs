@@ -430,6 +430,17 @@ fn read_rules(conn: &Connection, table: &str) -> Result<Vec<Rule>> {
         .map(|s| serde_json::from_str(s).map_err(Error::from))
         .collect()
 }
+fn insert_local_rule(rules: &mut Vec<Rule>, rule: Rule) {
+    let defaults = rules
+        .iter()
+        .position(|r| r.created_by == "default")
+        .unwrap_or(rules.len());
+    let position = rules[..defaults]
+        .iter()
+        .rposition(|r| r.from == "*" && r.to == "*" && r.action == "ask")
+        .unwrap_or(defaults);
+    rules.insert(position, rule);
+}
 fn write_rules(tx: &Transaction<'_>, table: &str, rules: &[Rule]) -> Result<()> {
     tx.execute(&format!("DELETE FROM {table}"), [])?;
     for (i, r) in rules.iter().enumerate() {
@@ -1386,6 +1397,55 @@ impl Store {
             policy_revision: host_info(&conn)?.policy_revision,
         })
     }
+    pub fn apply_default_rules(&self, defaults: &[Rule]) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS default_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1), rules TEXT NOT NULL)")?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT rules FROM default_policy WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let encoded = serde_json::to_string(defaults)?;
+        if previous.as_ref() == Some(&encoded) {
+            return Ok(());
+        }
+        let previous_ids: Vec<String> = match previous {
+            Some(json) => serde_json::from_str::<Vec<Rule>>(&json)?
+                .into_iter()
+                .map(|r| r.id)
+                .collect(),
+            // These defaults were installed by the original database migrations.
+            None => ["default-human", "default-human-session", "default-ask"]
+                .map(String::from)
+                .to_vec(),
+        };
+        let current = read_rules(&tx, "local_rules")?;
+        let mut rules: Vec<_> = current
+            .iter()
+            .filter(|r| r.created_by != "default")
+            .cloned()
+            .collect();
+        for rule in defaults {
+            match current.iter().find(|r| r.id == rule.id) {
+                Some(existing) if existing.created_by != "default" => continue,
+                None if previous_ids.contains(&rule.id) => continue,
+                _ => rules.push(rule.clone()),
+            }
+        }
+        if rules.len() > 1024 || defaults.len() > 1024 {
+            return Err(Error::Conflict("rule limit reached"));
+        }
+        write_rules(&tx, "local_rules", &rules)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO default_policy VALUES(1,?1)",
+            [encoded],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn put_rule(&self, rule: Rule) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -1393,11 +1453,7 @@ impl Store {
         if let Some(i) = rules.iter().position(|r| r.id == rule.id) {
             rules[i] = rule;
         } else {
-            let i = rules
-                .iter()
-                .rposition(|r| r.from == "*" && r.to == "*" && r.action == "ask")
-                .unwrap_or(rules.len());
-            rules.insert(i, rule);
+            insert_local_rule(&mut rules, rule);
         }
         write_rules(&tx, "local_rules", &rules)?;
         tx.commit()?;

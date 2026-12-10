@@ -1288,7 +1288,7 @@ async fn allgather_status_policy_and_offline_mode_are_separate() {
         .unwrap()
         .unwrap();
     let rules = f.run(&["rules", "ls"]);
-    assert_eq!(rules["local_rules"].as_array().unwrap().len(), 3);
+    assert_eq!(rules["local_rules"].as_array().unwrap().len(), 5);
     assert_eq!(rules["allgather_rules"][0]["id"], "remote-rule");
     close.send(()).unwrap();
     server.await.unwrap();

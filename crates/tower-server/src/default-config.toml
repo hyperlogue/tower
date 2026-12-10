@@ -1,0 +1,15 @@
+[allgather]
+managed = true
+# New pairings request these scopes. Read-only pairings request only "read".
+# scopes = ["read", "send", "acp:control", "terminal:control"]
+
+[policy]
+# Local rules are checked in order. Unmatched operations ask for approval.
+# CLI rules take precedence over these defaults. Restart after editing this file.
+default_rules = [
+  { id = "default-human", kind = "message", from = "human", to = "*", action = "allow" },
+  { id = "default-human-session", kind = "session", from = "human", to = "*", action = "allow" },
+  { id = "default-allgather-message", kind = "message", from = "allgather", to = "*", action = "allow" },
+  { id = "default-allgather-session", kind = "session", from = "allgather", to = "*", action = "allow" },
+  { id = "default-ask", kind = "message", from = "*", to = "*", action = "ask" },
+]

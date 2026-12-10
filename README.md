@@ -255,7 +255,19 @@ tower-cli logout
 
 ## Configuration
 
-Customize settings in `~/.config/tower/config.toml`:
+On startup, Tower creates `~/.config/tower/config.toml` (under
+`$XDG_CONFIG_HOME` when set) if the file is missing. Its
+`[policy].default_rules` list allows messages and session control from the
+local human and from Allgather. Other senders default to `ask`. Edit the list
+and restart the daemon to change the defaults. CLI overrides and remembered
+approvals take precedence. Use `tower-cli rules ls` to inspect the effective
+rule lists.
+
+New full pairings request `read`, `send`, `acp:control`, and `terminal:control`.
+Set `[allgather].scopes` to restrict the request, or pair read-only. Existing
+pairings keep their granted scopes. Pair again to grant additional scopes.
+
+Other configuration examples:
 
 ```toml
 [terminal]

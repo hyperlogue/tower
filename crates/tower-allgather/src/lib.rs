@@ -56,16 +56,10 @@ impl Config {
         Ok(root.allgather)
     }
     pub fn permits_scope(&self, scope: &str) -> bool {
-        if scope == "terminal:control" {
-            return self
-                .scopes
-                .as_ref()
-                .is_some_and(|scopes| scopes.iter().any(|s| s == scope));
-        }
         self.scopes.as_ref().is_none_or(|configured| {
-            configured
-                .iter()
-                .any(|s| s == scope || (scope != "acp:control" && s == "admin"))
+            configured.iter().any(|s| {
+                s == scope || (s == "admin" && !matches!(scope, "acp:control" | "terminal:control"))
+            })
         })
     }
 

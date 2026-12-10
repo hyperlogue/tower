@@ -99,8 +99,79 @@ fn params<T: DeserializeOwned>(v: &Value) -> std::result::Result<T, RpcError> {
 struct Config {
     vcs: crate::vcs::Config,
     history: History,
+    policy: Option<DefaultPolicy>,
     messaging: messaging::Limits,
     scan: scan::Config,
+}
+const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefaultPolicy {
+    default_rules: Vec<ConfigRule>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigRule {
+    id: String,
+    kind: RuleKind,
+    from: String,
+    to: String,
+    action: String,
+}
+
+impl Config {
+    fn load(paths: &Paths) -> Result<Self> {
+        let dir = paths.config_home.join("tower");
+        let path = dir.join("config.toml");
+        let text = match tower_pal::read_config(&path)? {
+            Some(text) => text,
+            None => {
+                tower_pal::ensure_user_dir(&dir)?;
+                match tower_pal::write_new_private(&path, DEFAULT_CONFIG.as_bytes()) {
+                    Ok(()) => DEFAULT_CONFIG.to_owned(),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        tower_pal::read_config(&path)?.ok_or_else(|| {
+                            Error::Other("Tower configuration disappeared during startup".into())
+                        })?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        toml::from_str(&text)
+            .map_err(|e| Error::Other(format!("Invalid Tower configuration: {}", e.message())))
+    }
+}
+
+impl DefaultPolicy {
+    fn rules(policy: Option<Self>) -> Result<Vec<Rule>> {
+        let policy = policy.unwrap_or_else(|| {
+            toml::from_str::<Config>(DEFAULT_CONFIG)
+                .expect("valid default config")
+                .policy
+                .unwrap()
+        });
+        let mut defaults = Vec::new();
+        let mut ids = HashSet::new();
+        for entry in policy.default_rules {
+            let rule = Rule {
+                id: entry.id,
+                from: entry.from,
+                to: entry.to,
+                action: entry.action,
+                kind: Some(entry.kind),
+                created_by: "default".into(),
+                created_at: 0,
+            };
+            validate_local_rule(&rule)?;
+            if !ids.insert(rule.id.clone()) {
+                return Err(Error::Other("Duplicate default rule ID".into()));
+            }
+            defaults.push(rule);
+        }
+        Ok(defaults)
+    }
 }
 #[derive(Deserialize)]
 #[serde(default)]
@@ -211,12 +282,8 @@ impl Service {
         startup: &str,
         backends: tower_sessions::Backends,
     ) -> Result<Self> {
-        let config: Config =
-            match tower_pal::read_config(&paths.config_home.join("tower/config.toml"))? {
-                Some(text) => toml::from_str(&text)
-                    .map_err(|_| Error::Other("invalid tower configuration".into()))?,
-                None => Config::default(),
-            };
+        let config = Config::load(&paths)?;
+        let defaults = DefaultPolicy::rules(config.policy)?;
         let retention_ms = config
             .history
             .owned_retention_days
@@ -247,6 +314,7 @@ impl Service {
             base32(&random(3)?)[..4].to_owned()
         );
         store.initialize(&host_id, &node)?;
+        store.apply_default_rules(&defaults)?;
         store.recover_vcs_operations()?;
         let vcs = Arc::new(crate::vcs::Vcs::new(
             paths.clone(),
@@ -296,6 +364,7 @@ impl Service {
     pub(crate) fn recover_registry(&self) -> Result<()> {
         self.store.mark_unconfirmed(now_ms())?;
         self.sync_managed()?;
+        self.refresh_approvals()?;
         Ok(())
     }
     #[cfg(test)]

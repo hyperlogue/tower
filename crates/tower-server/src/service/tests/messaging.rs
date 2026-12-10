@@ -430,7 +430,7 @@ fn old_allgather_connections_cannot_act_after_enrollment_rotation() {
         .code,
         "unauthorized"
     );
-    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 5);
     s.remote_dispatch(
         &request,
         new,
@@ -440,7 +440,7 @@ fn old_allgather_connections_cannot_act_after_enrollment_rotation() {
         },
     )
     .unwrap();
-    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 5);
     assert!(
         s.sync_activate(&Secret("old-key".into()), "stale-node")
             .is_err()
@@ -480,9 +480,6 @@ fn remote_messages_require_scopes_and_both_policy_tables() {
     };
     assert_eq!(send(&service).unwrap_err().data.code, "denied");
     store.apply_policy(1, &[]).unwrap();
-    assert_eq!(send(&service).unwrap_err().data.code, "approval_required");
-    assert_eq!(store.approvals().unwrap()[0].record.from, "allgather");
-    call(&service,"rules.put",serde_json::json!({"rule":{"id":"local-remote-allow","from":"allgather","to":"*","action":"allow","kind":"message","created_by":"human","created_at":1}}),human()).unwrap();
     store
         .apply_policy(
             2,
@@ -564,7 +561,7 @@ fn allgather_cannot_administer_local_state_even_with_admin_scope() {
             "{method}"
         );
     }
-    assert_eq!(store.rules().unwrap().local_rules.len(), 3);
+    assert_eq!(store.rules().unwrap().local_rules.len(), 5);
     assert_eq!(store.host().unwrap().mode, "allgather");
     service
         .sync_policy(
@@ -585,7 +582,7 @@ fn allgather_cannot_administer_local_state_even_with_admin_scope() {
         )
         .unwrap();
     let rules = store.rules().unwrap();
-    assert_eq!(rules.local_rules.len(), 3);
+    assert_eq!(rules.local_rules.len(), 5);
     assert_eq!(rules.allgather_rules[0].id, "remote-deny");
     let (id, _) = register(&service, "unpublished");
     assert!(
@@ -768,10 +765,7 @@ fn pairing_keeps_the_local_human_able_to_start_sessions() {
     };
     assert!(service.session_policy(&Actor::Human, to).is_ok());
     let remote = Actor::Allgather { scope: Vec::new() };
-    assert_eq!(
-        service.session_policy(&remote, to).unwrap_err().data.code,
-        "approval_required"
-    );
+    service.session_policy(&remote, to).unwrap();
     call(
         &service,
         "rules.remove",
@@ -818,4 +812,28 @@ fn message_rules_do_not_authorize_session_operations() {
         let invalid = serde_json::json!({"rule":{"id":"x","from":"*","to":"*","action":"allow","kind":kind,"created_by":"human","created_at":1}});
         assert!(call(&service, "rules.put", invalid, human()).is_err());
     }
+}
+
+#[test]
+fn config_defaults_follow_file_edits_and_preserve_cli_overrides() {
+    let (_dir, store, service) = setup();
+    let path = service.paths.config_home.join("tower/config.toml");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    let paths = service.paths;
+    let restart = || Service::new(paths.clone(), store.clone(), "test", Default::default());
+    let rule = "default-allgather-message";
+    let edit = DEFAULT_CONFIG.replace(
+        "kind = \"message\", from = \"allgather\", to = \"*\", action = \"allow\"",
+        "kind = \"message\", from = \"allgather\", to = \"*\", action = \"deny\"",
+    );
+    store.remove_rule("default-human-session").unwrap();
+    std::fs::write(&path, &edit).unwrap();
+    restart().unwrap();
+    let rules = store.rules().unwrap().local_rules;
+    assert_eq!(rules.iter().find(|r| r.id == rule).unwrap().action, "deny");
+    assert!(!rules.iter().any(|r| r.id == "default-human-session"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edit);
+    store.replace_rules(&[]).unwrap();
+    restart().unwrap();
+    assert!(store.rules().unwrap().local_rules.is_empty());
 }

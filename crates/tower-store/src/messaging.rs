@@ -134,11 +134,7 @@ impl Store {
             if rules.len() >= 1024 {
                 return Err(Error::Conflict("rule limit reached"));
             }
-            let i = rules
-                .iter()
-                .rposition(|r| r.from == "*" && r.to == "*" && r.action == "ask")
-                .unwrap_or(rules.len());
-            rules.insert(i, rule);
+            insert_local_rule(&mut rules, rule);
             write_rules(&tx, "local_rules", &rules)?;
         }
         let a = &approval.record;

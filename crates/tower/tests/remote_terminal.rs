@@ -146,7 +146,11 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let config = f.root.path().join("config/tower");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.toml"),format!("[allgather]\nurl='ws://127.0.0.1:{port}/tower'\nmanaged=true\nscopes=['read','terminal:control']\n[scan]\nenabled=false\n")).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            format!("[allgather]\nurl='ws://127.0.0.1:{port}/tower'\n[scan]\nenabled=false\n"),
+        )
+        .unwrap();
         let (sender, mut receive) = mpsc::channel::<Call>(32);
         let frames = Arc::new(Mutex::new(Vec::new()));
         let observed = frames.clone();
@@ -200,7 +204,6 @@ impl Server {
                 }
             }
         });
-        f.rpc("rules.replace",json!({"rules":[{"id":"allow","from":"*","to":"*","action":"allow","kind":"message","created_by":"fixture","created_at":1},{"id":"sessions","from":"*","to":"*","action":"allow","kind":"session","created_by":"fixture","created_at":1}]}));
         f.rpc(
             "allgather.login",
             json!({"key":"fixture-key","url":format!("ws://127.0.0.1:{port}/tower")}),

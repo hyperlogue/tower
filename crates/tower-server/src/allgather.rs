@@ -628,7 +628,7 @@ mod tests {
         let default: Config = toml::from_str("").unwrap();
         assert_eq!(
             default.enrollment_scopes(false),
-            ["read", "send", "acp:control"]
+            ["read", "send", "acp:control", "terminal:control"]
         );
         assert_eq!(default.enrollment_scopes(true), ["read"]);
         let empty: Config = toml::from_str("scopes=[]").unwrap();
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(admin.enrollment_scopes(false), ["read", "send"]);
         let read: Config = toml::from_str("scopes=['read']").unwrap();
         assert_eq!(read.enrollment_scopes(false), ["read"]);
-        assert!(!default.permits_scope("terminal:control"));
+        assert!(default.permits_scope("terminal:control"));
         assert!(!admin.permits_scope("terminal:control"));
         let terminal: Config = toml::from_str("scopes=['read','terminal:control']").unwrap();
         assert_eq!(
