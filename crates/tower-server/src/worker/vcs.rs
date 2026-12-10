@@ -9,10 +9,27 @@ impl ServiceWorker {
         use crate::vcs::{decode, encode, failure};
         use tower_protocol::*;
         let check = r.clone();
-        let actor = self
-            .execute(move |s| s.vcs_authorize(&check, peer))
-            .await??;
         let vcs = self.vcs();
+        let actor = match self.execute(move |s| s.vcs_authorize(&check, peer)).await? {
+            // vcs_busy follows every access check, so this caller may settle it.
+            Err(e) if e.data.code == "vcs_busy" && r.method == "vcs.prepare" => {
+                let p: VcsPrepare = decode(&r.params)?;
+                let auth = crate::vcs::authentication(&p.auth, peer, &vcs.paths)?;
+                let key =
+                    crate::vcs::Vcs::binding(&vcs.checkout(&p.checkout_id)?)?.repository_key();
+                let _permit =
+                    vcs.gate.clone().try_acquire_owned().map_err(|_| {
+                        RpcError::application("rate_limited", "VCS workers are busy")
+                    })?;
+                if !vcs.settle(&key, &auth).await? {
+                    return Ok(Err(e));
+                }
+                let check = r.clone();
+                self.execute(move |s| s.vcs_authorize(&check, peer))
+                    .await??
+            }
+            result => result?,
+        };
         let mut permit = if matches!(
             r.method.as_str(),
             "checkout.resolve"

@@ -983,6 +983,40 @@ async fn revalidate(p: &Prepared, auth: &crate::Authentication) -> Result<()> {
     }
     Ok(())
 }
+/// Whether `git push --porcelain` reported `reference` as not updated.
+fn push_rejected(stdout: &[u8], reference: &str) -> bool {
+    String::from_utf8_lossy(stdout).lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.next() == Some("!")
+            && fields
+                .next()
+                .and_then(|spec| spec.rsplit_once(':'))
+                .is_some_and(|(_, dst)| dst == reference)
+    })
+}
+/// Hides credentials Git may print as part of a remote URL.
+fn redact(stderr: &str, intent: &Intent) -> String {
+    let (Intent::Push { url, .. } | Intent::Pull { url, .. }) = intent else {
+        return stderr.into();
+    };
+    let public = native::public_remote(url).unwrap_or_else(|| "<remote>".into());
+    stderr.replace(url.as_str(), &public)
+}
+/// Whether an operation whose outcome is unknown could still change the
+/// repository. A push sends the remote tip it started from with its update,
+/// so once the remote has moved off that tip the push can no longer land.
+pub(crate) async fn may_still_apply(p: &Prepared, auth: &crate::Authentication) -> Result<bool> {
+    let Intent::Push {
+        url,
+        reference,
+        remote_oid: started,
+        ..
+    } = &p.intent
+    else {
+        return Ok(true);
+    };
+    Ok(&remote_oid(&p.binding, url, reference, auth).await? == started)
+}
 pub(crate) struct Applied {
     pub outcome: Outcome,
     pub _guard: tower_pal::SingletonLock,
@@ -1086,18 +1120,32 @@ pub(crate) async fn execute(
     };
     auth.validate()?;
     dispatched.store(true, std::sync::atomic::Ordering::Release);
-    let (code, _) = native::run_with_auth(
+    let (code, stdout, stderr) = native::run_diagnosed(
         Some(&p.binding),
         cwd(&p.binding),
         &args,
         network,
-        true,
         &env,
         auth,
     )
     .await?;
+    // A push Git reports as failed may still have updated the remote; let the
+    // verification below decide whether it landed.
+    let mut failed = None;
     if code != 0 {
-        return Err(Error::new("operation_failed", true));
+        let error = |code: &str, effect: bool| Error {
+            detail: Some(redact(&stderr, &p.intent)),
+            ..Error::new(code, effect)
+        };
+        match &p.intent {
+            Intent::Push { reference, .. } if push_rejected(&stdout, reference) => {
+                // Git reported the reference unchanged, so nothing reached it.
+                dispatched.store(false, std::sync::atomic::Ordering::Release);
+                return Err(error("push_rejected", false));
+            }
+            Intent::Push { .. } => failed = Some(error("operation_failed", true)),
+            _ => return Err(error("operation_failed", true)),
+        }
     }
     let verify = async {
         let result = match &p.intent {
@@ -1150,7 +1198,7 @@ pub(crate) async fn execute(
         Ok(result)
     }
     .await
-    .map_err(|_: Error| Error::new("operation_unknown", true))?;
+    .map_err(|_: Error| failed.unwrap_or_else(|| Error::new("operation_unknown", true)))?;
     Ok(Applied {
         outcome: Outcome {
             state: "applied".into(),

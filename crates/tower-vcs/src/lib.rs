@@ -10,12 +10,16 @@ pub use auth::{AuthMode, Authentication};
 pub struct Error {
     pub code: String,
     pub may_have_effect: bool,
+    /// The tail of Git's diagnostic output when a native command failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 impl Error {
     pub fn new(code: impl Into<String>, may_have_effect: bool) -> Self {
         Self {
             code: code.into(),
             may_have_effect,
+            detail: None,
         }
     }
 }
@@ -328,6 +332,11 @@ pub async fn prepare_with_auth(
     )
     .await
     .map_err(|_| Error::new("preparation_timed_out", false))?
+}
+/// Whether an operation whose outcome is unknown could still change the
+/// repository; `false` means its reservation no longer protects anything.
+pub async fn may_still_apply(prepared: &Prepared, auth: &Authentication) -> Result<bool> {
+    operations::may_still_apply(prepared, auth).await
 }
 pub async fn execute(
     prepared: &Prepared,

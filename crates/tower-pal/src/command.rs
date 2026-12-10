@@ -113,10 +113,36 @@ pub async fn capture(
     timeout: Duration,
     limit: usize,
 ) -> io::Result<(i32, Vec<u8>)> {
+    let (code, stdout, _) = run_captured(argv, env, cwd, timeout, limit, 0).await?;
+    Ok((code, stdout))
+}
+/// Like [`capture`], but also returns the last `stderr_limit` bytes of stderr.
+pub async fn capture_with_stderr(
+    argv: &[String],
+    env: &Environment,
+    cwd: &Path,
+    timeout: Duration,
+    limit: usize,
+    stderr_limit: usize,
+) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    run_captured(argv, env, cwd, timeout, limit, stderr_limit.max(1)).await
+}
+async fn run_captured(
+    argv: &[String],
+    env: &Environment,
+    cwd: &Path,
+    timeout: Duration,
+    limit: usize,
+    stderr_limit: usize,
+) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut child = command(argv, env, cwd)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if stderr_limit > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .process_group(0)
         .spawn()?;
     let pid = child
@@ -127,18 +153,40 @@ pub async fn capture(
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let stderr = child.stderr.take();
     let result = tokio::time::timeout(timeout, async {
-        let mut bytes = Vec::new();
-        stdout
-            .take((limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() > limit {
-            return Err(io::Error::other("command output exceeds limit"));
-        }
+        let out = async {
+            let mut bytes = Vec::new();
+            stdout
+                .take((limit + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > limit {
+                return Err(io::Error::other("command output exceeds limit"));
+            }
+            Ok(bytes)
+        };
+        let err = async {
+            let mut tail = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = stderr.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > stderr_limit {
+                        tail.drain(..tail.len() - stderr_limit);
+                    }
+                }
+            }
+            io::Result::Ok(tail)
+        };
+        let (bytes, tail) = tokio::try_join!(out, err)?;
         let status = child.wait().await?;
         group.armed = false;
-        Ok((status.code().unwrap_or(128), bytes))
+        Ok((status.code().unwrap_or(128), bytes, tail))
     })
     .await;
     // A timed-out helper must not leave its shell or grandchildren running.

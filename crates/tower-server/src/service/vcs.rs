@@ -78,10 +78,23 @@ impl Service {
             }
             let prepared = Vcs::prepared(&op)?;
             if prepared.repository_key() == key {
-                return Err(app(
+                let plan = &op.record.plan_id;
+                let mut e = app(
                     "vcs_busy",
-                    "A running or uncertain operation reserves this local repository",
-                ));
+                    &if op.record.state == "unknown" {
+                        format!(
+                            "Uncertain operation {plan} reserves this local repository; \
+                             inspect it with `tower vcs operation {plan}`, check native Git \
+                             state, then run `tower vcs release {plan} --yes`"
+                        )
+                    } else {
+                        format!("Running operation {plan} reserves this local repository")
+                    },
+                );
+                e.data
+                    .details
+                    .insert("plan_id".into(), Value::String(plan.clone()));
+                return Err(e);
             }
         }
         Ok(())

@@ -17,6 +17,11 @@ pub(crate) fn native(error: tower_vcs::Error) -> RpcError {
     e.data
         .details
         .insert("may_have_effect".into(), Value::Bool(error.may_have_effect));
+    if let Some(detail) = error.detail {
+        e.data
+            .details
+            .insert("detail".into(), Value::String(detail));
+    }
     e
 }
 pub(crate) fn encode(v: impl serde::Serialize) -> Result<Value> {
@@ -624,6 +629,30 @@ impl Vcs {
         let mut active = self.active.subscribe();
         let _ = active.wait_for(|set| !set.contains(plan)).await;
         Ok(self.operation(plan)?.record)
+    }
+    /// Releases uncertain operations reserving repository `key` that can no
+    /// longer change it, and reports whether any were released.
+    pub(crate) async fn settle(&self, key: &str, auth: &tower_vcs::Authentication) -> Result<bool> {
+        let mut released = false;
+        for op in self.store.reserved_vcs_operations().map_err(failure)? {
+            if op.record.state != "unknown" || self.active.borrow().contains(&op.record.plan_id) {
+                continue;
+            }
+            let prepared = Self::prepared(&op)?;
+            if prepared.repository_key() != key
+                || tower_vcs::may_still_apply(&prepared, auth)
+                    .await
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            match self.store.release_vcs_operation(&op.record.plan_id) {
+                Ok(_) => released = true,
+                Err(tower_store::Error::Conflict(_)) => {}
+                Err(e) => return Err(failure(e)),
+            }
+        }
+        Ok(released)
     }
     pub(crate) fn operation(&self, id: &str) -> Result<StoredVcsOperation> {
         self.store.vcs_operation(id).map_err(|e| match e {

@@ -76,6 +76,51 @@ pub(crate) async fn run_with_auth(
     extra: &[(String, String)],
     auth: &crate::Authentication,
 ) -> Result<(i32, Vec<u8>)> {
+    let (argv, env) = command(binding, args, network, extra, auth)?;
+    tower_pal::capture(&argv, &env, cwd, timeout(network), MAX_OUTPUT)
+        .await
+        .map_err(|e| spawn_failure(e, mutation))
+}
+/// Runs a mutating command, keeping the tail of its stderr for diagnosis.
+pub(crate) async fn run_diagnosed(
+    binding: Option<&Binding>,
+    cwd: &Path,
+    args: &[String],
+    network: bool,
+    extra: &[(String, String)],
+    auth: &crate::Authentication,
+) -> Result<(i32, Vec<u8>, String)> {
+    let (argv, env) = command(binding, args, network, extra, auth)?;
+    let (code, stdout, stderr) = tower_pal::capture_with_stderr(
+        &argv,
+        &env,
+        cwd,
+        timeout(network),
+        MAX_OUTPUT,
+        MAX_DIAGNOSTIC,
+    )
+    .await
+    .map_err(|e| spawn_failure(e, true))?;
+    Ok((code, stdout, diagnostic(&stderr)))
+}
+const MAX_DIAGNOSTIC: usize = 4096;
+/// Git's stderr as printable text: lossy UTF-8 without terminal control
+/// sequences, since remote messages reach callers verbatim.
+fn diagnostic(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn command(
+    binding: Option<&Binding>,
+    args: &[String],
+    network: bool,
+    extra: &[(String, String)],
+    auth: &crate::Authentication,
+) -> Result<(Vec<String>, tower_pal::Environment)> {
     let mut argv = vec![
         "git".into(),
         "--no-pager".into(),
@@ -100,24 +145,20 @@ pub(crate) async fn run_with_auth(
     if network {
         auth.apply(&mut env)?;
     }
-    tower_pal::capture(
-        &argv,
-        &env,
-        cwd,
-        Duration::from_secs(if network { 60 } else { 15 }),
-        MAX_OUTPUT,
+    Ok((argv, env))
+}
+fn timeout(network: bool) -> Duration {
+    Duration::from_secs(if network { 60 } else { 15 })
+}
+fn spawn_failure(e: std::io::Error, mutation: bool) -> Error {
+    Error::new(
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            "operation_timed_out"
+        } else {
+            "git_unavailable"
+        },
+        mutation,
     )
-    .await
-    .map_err(|e| {
-        Error::new(
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                "operation_timed_out"
-            } else {
-                "git_unavailable"
-            },
-            mutation,
-        )
-    })
 }
 pub(crate) fn path_text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| fail("unsupported_encoding"))

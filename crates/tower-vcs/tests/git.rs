@@ -756,6 +756,7 @@ async fn native_failure_after_dispatch_is_not_reported_as_safe_to_retry() {
     .unwrap_err();
     assert_eq!(err.code, "operation_failed");
     assert!(err.may_have_effect);
+    assert!(err.detail.as_deref().is_some_and(|d| !d.is_empty()));
     assert_eq!(called.load(Ordering::SeqCst), 1);
     assert_eq!(
         git(&f.repo, &["rev-parse", "failed"]),
@@ -881,4 +882,64 @@ async fn missing_relative_worktree_keeps_its_administrative_identity() {
     assert_eq!(missing.directory.as_ref(), Some(&path));
     assert!(!tower_vcs::status(missing).await.unwrap().available);
     assert!(!missing.can_reconcile(&binding));
+}
+
+#[tokio::test]
+async fn rejected_push_reports_no_effect_and_why_and_releases_its_repository() {
+    let f = Fixture::new();
+    let remote = f.root.path().join("remote.git");
+    git(
+        f.root.path(),
+        &[
+            "clone",
+            "--bare",
+            f.repo.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    git(
+        &f.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&f.repo, &["fetch", "origin"]);
+    git(
+        &f.repo,
+        &["branch", "--set-upstream-to=origin/main", "main"],
+    );
+    let producer = f.root.path().join("producer");
+    git(
+        f.root.path(),
+        &[
+            "clone",
+            remote.to_str().unwrap(),
+            producer.to_str().unwrap(),
+        ],
+    );
+    let b = f.binding().await;
+    commit(&f.repo, "local");
+    let p = prepare(
+        &f,
+        &b,
+        Operation::Push {
+            remote: None,
+            reference: None,
+        },
+    )
+    .await;
+    let host = tower_vcs::Authentication::host();
+    assert!(tower_vcs::may_still_apply(&p, &host).await.unwrap());
+    let err = tower_vcs::execute(&p, |_| {
+        commit(&producer, "racing");
+        git(&producer, &["push", "origin", "main"]);
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "push_rejected");
+    assert!(!err.may_have_effect);
+    assert!(
+        err.detail.as_deref().unwrap().contains("failed to push"),
+        "{err:?}"
+    );
+    assert!(!tower_vcs::may_still_apply(&p, &host).await.unwrap());
 }

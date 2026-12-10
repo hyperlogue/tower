@@ -576,6 +576,26 @@ fn vcs_agents_are_per_phase_private_and_never_replayed_after_an_uncertain_push()
         )
         .unwrap();
     assert!(!retained.contains("agent-c.sock"));
+
+    let push = json!({"checkout_id":id,"operation":"push","options":{"remote":"origin","reference":"main"}});
+    let busy = f
+        .command(&["rpc", "vcs.prepare", &push.to_string()])
+        .output()
+        .unwrap();
+    assert!(!busy.status.success());
+    let busy = String::from_utf8_lossy(&busy.stderr);
+    assert!(busy.contains("vcs_busy"), "{busy}");
+    assert!(
+        busy.contains(&format!("tower vcs release {second_id} --yes")),
+        "{busy}"
+    );
+    let g = AgentFixture::new(root, "agent-g");
+    let mut settled = push;
+    settled["auth"] = g.auth();
+    assert_eq!(f.rpc("vcs.prepare", settled)["state"], "prepared");
+    let released = f.rpc("vcs.operation", json!({"plan_id":second_id}));
+    assert_eq!(released["state"], "unknown");
+    assert_eq!(released["released"], true);
 }
 
 #[test]
