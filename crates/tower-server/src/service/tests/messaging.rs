@@ -837,3 +837,75 @@ fn config_defaults_follow_file_edits_and_preserve_cli_overrides() {
     restart().unwrap();
     assert!(store.rules().unwrap().local_rules.is_empty());
 }
+
+#[test]
+fn local_agent_send_ignores_peer_permissions_and_obeys_paired_policy() {
+    let (_dir, store, mut service, calls, from, to, ctx) = messaging(0);
+    service.allgather_config.scopes = Some(vec!["read".into()]);
+    call(
+        &service,
+        "rules.put",
+        serde_json::json!({"rule":{
+            "id":"local-pair","from":from,"to":to,"action":"allow","kind":"message",
+            "created_by":"human","created_at":1
+        }}),
+        human(),
+    )
+    .unwrap();
+    send(&service, &to, "standalone", ctx.clone()).unwrap();
+    store.set_enrollment("allgather", None).unwrap();
+    assert_eq!(
+        send(&service, &to, "before policy", ctx.clone())
+            .unwrap_err()
+            .data
+            .code,
+        "denied"
+    );
+    store.apply_policy(1, &[]).unwrap();
+    send(&service, &to, "paired", ctx).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn permission_probe_does_not_deliver_or_create_approvals() {
+    let (_dir, store, service, calls, _, to, _) = messaging(0);
+    store.set_enrollment("allgather", None).unwrap();
+    tower_pal::write_private(&service.paths.state.join("allgather.key"), b"test-key").unwrap();
+    let epoch = service
+        .sync_activate(&Secret("test-key".into()), "machine")
+        .unwrap();
+    let probe = || {
+        service
+            .remote_dispatch(
+                &Request {
+                    jsonrpc: "2.0".into(),
+                    id: None,
+                    method: "permissions.check".into(),
+                    params: value(serde_json::json!({"to":to,"permission":"send"})).unwrap(),
+                    context: human(),
+                },
+                epoch,
+                crate::allgather::ExecutionProtocols {
+                    acp: false,
+                    terminal: false,
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        probe(),
+        value(serde_json::json!({"decision":"deny"})).unwrap()
+    );
+    store.apply_policy(1, &[]).unwrap();
+    assert_eq!(
+        probe(),
+        value(serde_json::json!({"decision":"allow"})).unwrap()
+    );
+    store.remove_rule("default-allgather-message").unwrap();
+    assert_eq!(
+        probe(),
+        value(serde_json::json!({"decision":"ask"})).unwrap()
+    );
+    assert!(store.approvals().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

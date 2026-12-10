@@ -627,24 +627,19 @@ mod tests {
     fn enrollment_respects_explicit_scope_restrictions() {
         let default: Config = toml::from_str("").unwrap();
         assert_eq!(
-            default.enrollment_scopes(false),
+            default.peer_scopes(),
             ["read", "send", "acp:control", "terminal:control"]
         );
-        assert_eq!(default.enrollment_scopes(true), ["read"]);
         let empty: Config = toml::from_str("scopes=[]").unwrap();
-        assert!(empty.enrollment_scopes(false).is_empty());
+        assert!(empty.peer_scopes().is_empty());
         let admin: Config = toml::from_str("scopes=['admin']").unwrap();
-        assert_eq!(admin.enrollment_scopes(false), ["read", "send"]);
+        assert_eq!(admin.peer_scopes(), ["read", "send"]);
         let read: Config = toml::from_str("scopes=['read']").unwrap();
-        assert_eq!(read.enrollment_scopes(false), ["read"]);
+        assert_eq!(read.peer_scopes(), ["read"]);
         assert!(default.permits_scope("terminal:control"));
         assert!(!admin.permits_scope("terminal:control"));
         let terminal: Config = toml::from_str("scopes=['read','terminal:control']").unwrap();
-        assert_eq!(
-            terminal.enrollment_scopes(false),
-            ["read", "terminal:control"]
-        );
-        assert_eq!(terminal.enrollment_scopes(true), ["read"]);
+        assert_eq!(terminal.peer_scopes(), ["read", "terminal:control"]);
     }
 
     use super::*;

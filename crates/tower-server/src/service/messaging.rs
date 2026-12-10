@@ -170,6 +170,70 @@ impl Service {
         };
         self.policy_decision(RuleKind::Message, from, to)
     }
+    pub(super) fn check_peer_permission(
+        &self,
+        request: &Request,
+        actor: &Actor,
+        protocols: crate::allgather::ExecutionProtocols,
+    ) -> std::result::Result<Value, RpcError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Check {
+            to: String,
+            permission: String,
+        }
+        let p: Check = params(&request.params)?;
+        let kind = match p.permission.as_str() {
+            "send" => RuleKind::Message,
+            "acp:control" | "terminal:control" => RuleKind::Session,
+            _ => return Err(invalid("Unknown inbound permission")),
+        };
+        let target = self.resolve(&p.to)?.record;
+        let available = match kind {
+            RuleKind::Message => target.caps.message != "none",
+            RuleKind::Session if target.ownership == "owned" => {
+                target.protocol.as_deref().is_some_and(|protocol| {
+                    protocols.allows(protocol)
+                        && p.permission.strip_suffix(":control") == Some(protocol)
+                }) && self.allgather_config.managed
+                    && self.policy_ready()
+                    && {
+                        let session = self.store.managed_session(&target.id).map_err(storage)?;
+                        let namespace = self.execution_namespace()?;
+                        tower_sessions::execution::RuntimeBinding::from_session(&session)?
+                            .is_some_and(|binding| binding.namespace() == namespace)
+                    }
+            }
+            RuleKind::Session => false,
+        };
+        let decision = if actor.authorized(&p.permission)
+            && available
+            && !matches!(target.status.as_str(), "lost" | "exited")
+        {
+            self.policy_decision(
+                kind,
+                Subject {
+                    id: "allgather",
+                    harness: None,
+                    cwd: None,
+                },
+                Subject {
+                    id: &target.id,
+                    harness: Some(&target.harness),
+                    cwd: Some(&target.cwd),
+                },
+            )?
+            .0
+        } else {
+            Decision::Deny
+        };
+        let action = match decision {
+            Decision::Ask => "ask",
+            Decision::Allow => "allow",
+            Decision::Deny => "deny",
+        };
+        value(serde_json::json!({ "decision": action }))
+    }
     pub(super) fn session_policy(
         &self,
         actor: &Actor,

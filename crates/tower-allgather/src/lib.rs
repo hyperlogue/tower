@@ -63,10 +63,10 @@ impl Config {
         })
     }
 
-    pub fn enrollment_scopes(&self, read_only: bool) -> Vec<String> {
+    pub fn peer_scopes(&self) -> Vec<String> {
         ["read", "send", "acp:control", "terminal:control"]
             .into_iter()
-            .filter(|scope| (!read_only || *scope == "read") && self.permits_scope(scope))
+            .filter(|scope| self.permits_scope(scope))
             .map(str::to_owned)
             .collect()
     }

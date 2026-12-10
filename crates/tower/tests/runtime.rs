@@ -153,7 +153,7 @@ async fn pairing_retries_lost_create_and_confirm_across_cli_and_daemon_restart()
                 "/api/tower/enrollments" => {
                     let value: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(value["pairing_code"], CODE);
-                    assert_eq!(value["requested_scopes"], json!(["read", "send"]));
+                    assert_eq!(value["requested_scopes"], json!(["read"]));
                     let id = value["request_id"].as_str().unwrap();
                     assert_eq!(id.len(), 43);
                     let file = server_state.join("allgather-pairing.json");
@@ -177,7 +177,7 @@ async fn pairing_retries_lost_create_and_confirm_across_cli_and_daemon_restart()
                     if !create_allowed.load(Ordering::SeqCst) {
                         continue;
                     }
-                    json!({"enrollment_id":"pairing-fixture","authorization_url":format!("{server_origin}/tower/enroll/pairing-fixture"),"confirmation_token":TOKEN,"expires_at":"2099-01-01T00:00:00Z","machine_id":"machine-fixture","credential_id":"credential-fixture","access_key":KEY,"node_label":"Fixture","scopes":["read","send"]})
+                    json!({"enrollment_id":"pairing-fixture","authorization_url":format!("{server_origin}/tower/enroll/pairing-fixture"),"confirmation_token":TOKEN,"expires_at":"2099-01-01T00:00:00Z","machine_id":"machine-fixture","credential_id":"credential-fixture","access_key":KEY,"node_label":"Fixture","scopes":["read"]})
                 }
                 "/api/tower/enrollments/pairing-fixture/confirm" => {
                     assert_eq!(authorization, format!("Bearer {TOKEN}"));

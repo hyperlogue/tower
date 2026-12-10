@@ -69,9 +69,12 @@ impl Service {
         &self,
         epoch: u64,
     ) -> std::result::Result<Vec<RuntimeView>, RpcError> {
-        self.remote_actor(epoch)?;
-        self.execution_host()?
-            .list(Some(&self.execution_namespace()?))
+        let actor = self.remote_actor(epoch)?;
+        let mut views = self
+            .execution_host()?
+            .list(Some(&self.execution_namespace()?))?;
+        views.retain(|view| actor.authorized(view.binding.scope()));
+        Ok(views)
     }
     pub(crate) fn execution_updates(
         &self,

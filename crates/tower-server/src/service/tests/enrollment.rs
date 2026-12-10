@@ -31,7 +31,7 @@ fn enrollment(id: &str) -> Enrollment {
         credential_id: "credential".into(),
         access_key: Secret("machine-key-fixture".into()),
         node_label: Some("Fixture".into()),
-        scopes: vec!["read".into(), "send".into()],
+        scopes: vec!["read".into()],
     }
 }
 fn begin(step: EnrollmentStep) -> Plan {
@@ -333,7 +333,7 @@ fn enrollment_grants_no_local_admin_and_only_its_initiator_can_resume() {
         context.clone(),
     );
     let plan = begin(s.enrollment_plan(&r, peer(1)).unwrap());
-    assert!(plan.scopes.iter().any(|s| s == "acp:control"));
+    assert_eq!(plan.scopes, ["read"]);
     let (published, _) = s.accept_enrollment(plan, enrollment("first")).unwrap();
     let json = serde_json::to_string(&published).unwrap();
     assert!(!json.contains(TOKEN));
@@ -451,4 +451,46 @@ fn a_rejected_policy_preserves_cache_but_blocks_new_managed_dispatch() {
     assert!(s.policy_ready());
     s.sync_policy_pending(epoch).unwrap();
     assert!(!s.policy_ready());
+}
+
+#[test]
+fn legacy_read_only_pairing_uses_an_editable_local_permission_list() {
+    let (_dir, store, service) = setup();
+    store.set_enrollment("allgather", Some("machine")).unwrap();
+    for (name, bytes) in [
+        (
+            "allgather-server",
+            b"wss://allgather.example/tower".as_slice(),
+        ),
+        ("allgather.key", b"local-peer-test".as_slice()),
+        (
+            "allgather-consent.json",
+            br#"{"origin":"https://allgather.example","machine_id":"machine","scopes":["read"]}"#
+                .as_slice(),
+        ),
+    ] {
+        tower_pal::write_private(&service.paths.state.join(name), bytes).unwrap();
+    }
+    assert!(
+        service
+            .sync_hello()
+            .unwrap()
+            .unwrap()
+            .inbound_permissions
+            .is_empty()
+    );
+    let peer = std::fs::read_dir(service.paths.config_home.join("tower/peers"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&peer, "permissions=['read','send']").unwrap();
+    assert_eq!(service.remote_scopes().unwrap(), ["read", "send"]);
+    assert_eq!(
+        service.sync_hello().unwrap().unwrap().inbound_permissions,
+        ["send"]
+    );
+    std::fs::write(peer, "permissions=false").unwrap();
+    assert!(service.remote_scopes().is_err());
 }

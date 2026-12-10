@@ -18,6 +18,8 @@ pub(crate) struct Plan {
     pub origin: String,
     pub host_id: String,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
     pub label: Option<String>,
     pub pairing_code: Secret,
     pub request_id: String,
@@ -116,6 +118,8 @@ pub(crate) fn expires_at(value: &str) -> Result<u64> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Consent {
+    #[serde(default)]
+    pub use_host_permissions: bool,
     pub origin: String,
     pub machine_id: String,
     pub scopes: Vec<String>,

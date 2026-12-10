@@ -1,6 +1,6 @@
 [allgather]
 managed = true
-# New pairings request these scopes. Read-only pairings request only "read".
+# Permissions for requests from the connected Allgather server.
 # scopes = ["read", "send", "acp:control", "terminal:control"]
 
 [policy]

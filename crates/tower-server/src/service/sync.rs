@@ -1,6 +1,48 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+fn local_peer_permissions(
+    paths: &Paths,
+    legacy: Vec<String>,
+) -> std::result::Result<Vec<String>, RpcError> {
+    // Old pairings and explicit read-only logins carry a local ceiling.
+    // Publish it once as editable TOML, bound to this machine credential.
+    #[derive(serde::Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Access {
+        permissions: Vec<String>,
+    }
+    let key = tower_pal::read_private(&paths.state.join("allgather.key"))
+        .map_err(|_| app("internal_error", "Cannot access local peer permissions"))?;
+    let dir = paths.config_home.join("tower/peers");
+    let path = dir.join(format!("{}.toml", base32(&Sha256::digest(key))));
+    let read = || {
+        tower_pal::read_config(&path)
+            .map_err(|_| app("internal_error", "Cannot access local peer permissions"))
+    };
+    let text = match read()? {
+        Some(text) => text,
+        None => {
+            tower_pal::ensure_user_dir(&dir)
+                .map_err(|_| app("internal_error", "Cannot access local peer permissions"))?;
+            let text = toml::to_string(&Access {
+                permissions: legacy,
+            })
+            .map_err(|_| app("internal_error", "Cannot encode local peer permissions"))?;
+            match tower_pal::write_new_private(&path, text.as_bytes()) {
+                Ok(()) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    read()?.ok_or_else(|| app("unauthorized", "Missing local peer permissions"))?
+                }
+                Err(e) => return Err(app("internal_error", &e.to_string())),
+            }
+        }
+    };
+    let access: Access =
+        toml::from_str(&text).map_err(|_| app("unauthorized", "Invalid local peer permissions"))?;
+    Ok(access.permissions)
+}
+
 impl Service {
     pub(super) fn policy_ready(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -94,6 +136,10 @@ impl Service {
         })
     }
     pub(super) fn remote_scopes(&self) -> std::result::Result<Vec<String>, RpcError> {
+        let node = self.store.host().map_err(storage)?.node_name;
+        self.peer_scopes(Some(&node))
+    }
+    fn peer_scopes(&self, node: Option<&str>) -> std::result::Result<Vec<String>, RpcError> {
         let consent =
             match tower_pal::read_private(&self.paths.state.join("allgather-consent.json")) {
                 Ok(bytes) => Some(
@@ -108,12 +154,17 @@ impl Service {
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .and_then(|url| tower_allgather::origin(&url).ok());
-            let host = self.store.host().map_err(storage)?;
-            if bound.as_deref() == Some(&consent.origin) && host.node_name == consent.machine_id {
-                return Ok(consent
-                    .scopes
+            if bound.as_deref() == Some(&consent.origin)
+                && node.is_none_or(|n| n == consent.machine_id)
+            {
+                let permissions = self.allgather_config.peer_scopes();
+                if consent.use_host_permissions {
+                    return Ok(permissions);
+                }
+                let local = local_peer_permissions(&self.paths, consent.scopes)?;
+                return Ok(permissions
                     .into_iter()
-                    .filter(|scope| self.allgather_config.permits_scope(scope))
+                    .filter(|scope| local.contains(scope))
                     .collect());
             }
             return Err(app(
@@ -150,6 +201,9 @@ impl Service {
         ) {
             return self.execution_dispatch(request, epoch, protocols);
         }
+        if request.method == "permissions.check" {
+            return self.check_peer_permission(request, &actor, protocols);
+        }
         if request.method != "daemon.info" {
             return Err(RpcError::protocol(
                 -32601,
@@ -184,6 +238,7 @@ impl Service {
         {
             return Err(app("unauthorized", "Enrollment changed during handshake"));
         }
+        self.peer_scopes(Some(node))?;
         self.sync_node(node)?;
         self.sync_connected(true)
     }
@@ -237,6 +292,7 @@ impl Service {
         let terminal_controls = self.terminal_controls();
         let mut capabilities = vec![
             "policy-sync.v1".into(),
+            "permissions-check.v1".into(),
             "session-status.v1".into(),
             "session-status-delta.v1".into(),
             "policy-delta.v1".into(),
@@ -261,6 +317,11 @@ impl Service {
         Ok(Some(AllgatherHello {
             protocol_version: PROTOCOL_VERSION,
             tower_version: VERSION.into(),
+            inbound_permissions: self
+                .peer_scopes(None)?
+                .into_iter()
+                .filter(|s| matches!(s.as_str(), "send" | "acp:control" | "terminal:control"))
+                .collect(),
             host_id: host.host_id,
             policy_revision: host.policy_revision,
             capabilities,

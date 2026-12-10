@@ -44,6 +44,8 @@ pub struct SyncAck {
 pub struct AllgatherHello {
     pub protocol_version: ProtocolVersion,
     pub tower_version: String,
+    #[serde(default)]
+    pub inbound_permissions: Vec<String>,
     pub host_id: String,
     #[serde(default)]
     pub capabilities: Vec<String>,

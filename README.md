@@ -263,9 +263,15 @@ and restart the daemon to change the defaults. CLI overrides and remembered
 approvals take precedence. Use `tower-cli rules ls` to inspect the effective
 rule lists.
 
-New full pairings request `read`, `send`, `acp:control`, and `terminal:control`.
-Set `[allgather].scopes` to restrict the request, or pair read-only. Existing
-pairings keep their granted scopes. Pair again to grant additional scopes.
+Pairing issues a machine credential with `read` access to Allgather. Tower
+controls incoming operations locally with `[allgather].scopes` and its ACL.
+The default permits `send`, `acp:control`, and `terminal:control`. Restart
+Tower after a config change to advertise its current permissions on reconnect.
+
+For older pairings and `login --read-only`, Tower initializes an editable
+permission list in `tower/peers/<credential-fingerprint>.toml` under the
+config directory. These entries restrict the host-wide permissions for that
+peer. Edit the list and restart Tower to change access on the same credential.
 
 Other configuration examples:
 

@@ -90,12 +90,7 @@ impl Service {
         }) {
             return Err(invalid("Invalid node label"));
         }
-        let scopes = self.allgather_config.enrollment_scopes(p.read_only);
-        if scopes.is_empty() {
-            return Err(invalid(
-                "No pairing scopes are enabled by the local configuration",
-            ));
-        }
+        let scopes = vec![String::from("read")];
         let host_id = self.store.host().map_err(enrollment_storage)?.host_id;
         let code_hash = enrollment::key_hash(&p.pairing_code);
         let mut pending = self
@@ -109,7 +104,10 @@ impl Service {
             }
             if existing.plan.origin != origin
                 || existing.plan.host_id != host_id
-                || existing.plan.scopes != scopes
+                || existing
+                    .plan
+                    .read_only
+                    .is_some_and(|old| old != p.read_only)
                 || existing.plan.label != p.node_label
             {
                 return Err(app(
@@ -138,6 +136,7 @@ impl Service {
             origin,
             host_id,
             scopes,
+            read_only: Some(p.read_only),
             label: p.node_label,
             pairing_code: p.pairing_code,
             request_id: request_id.clone(),
@@ -238,9 +237,7 @@ impl Service {
         if scopes.is_empty()
             || scopes.len() > 4
             || scopes.iter().collect::<HashSet<_>>().len() != scopes.len()
-            || scopes
-                .iter()
-                .any(|s| !plan.scopes.contains(s) || !self.allgather_config.permits_scope(s))
+            || scopes.iter().any(|s| !plan.scopes.contains(s))
         {
             return Err(app(
                 "enrollment_failed",
@@ -268,6 +265,7 @@ impl Service {
         let consent = Consent {
             origin: plan.origin.clone(),
             machine_id: machine_id.clone(),
+            use_host_permissions: plan.read_only == Some(false),
             scopes,
         };
         let result = serde_json::json!({
@@ -303,12 +301,7 @@ impl Service {
             && tower_pal::read_private(&self.paths.state.join("allgather-server"))
                 .is_ok_and(|v| v == tower_allgather::socket_url(&c.origin).as_bytes())
             && consent.is_some_and(|consent| {
-                consent.origin == c.origin
-                    && consent.machine_id == c.machine_id
-                    && consent
-                        .scopes
-                        .iter()
-                        .all(|scope| self.allgather_config.permits_scope(scope))
+                consent.origin == c.origin && consent.machine_id == c.machine_id
             })
     }
     pub(crate) fn pending_enrollment_confirmation(
