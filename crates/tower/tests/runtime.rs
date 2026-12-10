@@ -1290,6 +1290,12 @@ async fn allgather_status_policy_and_offline_mode_are_separate() {
     let rules = f.run(&["rules", "ls"]);
     assert_eq!(rules["local_rules"].as_array().unwrap().len(), 5);
     assert_eq!(rules["allgather_rules"][0]["id"], "remote-rule");
+    failure(
+        f.command(&["--json", "send", &original_id, "paired"])
+            .output()
+            .unwrap(),
+        "allgather_required",
+    );
     close.send(()).unwrap();
     server.await.unwrap();
     f.stop();
@@ -1298,6 +1304,12 @@ async fn allgather_status_policy_and_offline_mode_are_separate() {
     assert_eq!(status["allgather"]["policy_revision"], 1);
     assert_eq!(status["allgather"]["connected"], false);
     assert_eq!(f.run(&["get", &original_id])["id"], original_id);
+    failure(
+        f.command(&["--json", "agents", "send", &original_id, "offline"])
+            .output()
+            .unwrap(),
+        "allgather_required",
+    );
     f.run(&["token", "issue", "offline", "--scope", "read"]);
     f.run(&["logout"]);
     assert_eq!(f.run(&["daemon", "status"])["mode"], "standalone");

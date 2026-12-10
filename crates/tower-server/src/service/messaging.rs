@@ -396,7 +396,14 @@ impl Service {
             let actor = if let Some(epoch) = remote {
                 self.remote_actor(epoch)?
             } else {
-                self.actor(&context, peer)?
+                let actor = self.actor(&context, peer)?;
+                if self.store.host().map_err(storage)?.mode == "allgather" {
+                    return Err(app(
+                        "allgather_required",
+                        "This host is paired with Allgather. Send messages through Allgather.",
+                    ));
+                }
+                actor
             };
             if !matches!(actor, Actor::Agent { .. }) {
                 require(&actor, "send")?;

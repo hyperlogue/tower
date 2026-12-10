@@ -189,12 +189,15 @@ fn one_shot_approval_does_not_allow_a_different_message() {
 }
 #[test]
 fn local_approval_cannot_override_remote_policy() {
-    let (_dir, store, s, _, _, b, ctx) = messaging(0);
+    let (_dir, store, s, _, _, to, _) = messaging(0);
     store.set_enrollment("allgather", None).unwrap();
-    assert_eq!(
-        send(&s, &b, "one", human()).unwrap_err().data.code,
-        "denied"
-    );
+    store.remove_rule("default-allgather-message").unwrap();
+    tower_pal::write_private(&s.paths.state.join("allgather.key"), b"test-key").unwrap();
+    let epoch = s
+        .sync_activate(&Secret("test-key".into()), "machine-test")
+        .unwrap();
+    let send = || remote_send(&s, epoch, &to);
+    assert_eq!(send().unwrap_err().data.code, "denied");
     let rule = Rule {
         id: "remote".into(),
         from: "*".into(),
@@ -205,7 +208,7 @@ fn local_approval_cannot_override_remote_policy() {
         created_at: 0,
     };
     store.apply_policy(1, &[rule]).unwrap();
-    let e = send(&s, &b, "one", ctx).unwrap_err();
+    let e = send().unwrap_err();
     assert_eq!(e.data.code, "approval_required");
     let resolved = call(
         &s,
@@ -216,10 +219,7 @@ fn local_approval_cannot_override_remote_policy() {
     .unwrap();
     assert_eq!(resolved["state"], "pending");
     assert_eq!(resolved["required"], serde_json::json!(["allgather"]));
-    assert_eq!(
-        send(&s, &b, "one", human()).unwrap_err().data.code,
-        "approval_required"
-    );
+    assert_eq!(send().unwrap_err().data.code, "approval_required");
     store.apply_policy(2, &[]).unwrap();
     s.refresh_approvals().unwrap();
     let status = call(
@@ -448,6 +448,29 @@ fn old_allgather_connections_cannot_act_after_enrollment_rotation() {
     assert_eq!(store.host().unwrap().node_name, "new-node");
 }
 
+fn remote_send(service: &Service, epoch: u64, to: &str) -> std::result::Result<Value, RpcError> {
+    let request = Request {
+        jsonrpc: "2.0".into(),
+        id: None,
+        method: "message.send".into(),
+        params: value(MessageSendParams {
+            to: to.into(),
+            body: "remote policy test".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        context: human(),
+    };
+    service.send_message_origin(
+        &request,
+        Peer {
+            uid: tower_pal::uid(),
+            pid: None,
+        },
+        Some(epoch),
+    )
+}
+
 #[test]
 fn remote_messages_require_scopes_and_both_policy_tables() {
     let (_dir, store, mut service, calls, _, to, _) = messaging(0);
@@ -456,28 +479,7 @@ fn remote_messages_require_scopes_and_both_policy_tables() {
     let epoch = service
         .sync_activate(&Secret("test-key".into()), "machine-test")
         .unwrap();
-    let request = Request {
-        jsonrpc: "2.0".into(),
-        id: None,
-        method: "message.send".into(),
-        params: value(MessageSendParams {
-            to,
-            body: "remote policy test".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-        context: human(),
-    };
-    let send = |s: &Service| {
-        s.send_message_origin(
-            &request,
-            Peer {
-                uid: tower_pal::uid(),
-                pid: None,
-            },
-            Some(epoch),
-        )
-    };
+    let send = |s: &Service| remote_send(s, epoch, &to);
     assert_eq!(send(&service).unwrap_err().data.code, "denied");
     store.apply_policy(1, &[]).unwrap();
     store
@@ -839,9 +841,8 @@ fn config_defaults_follow_file_edits_and_preserve_cli_overrides() {
 }
 
 #[test]
-fn local_agent_send_ignores_peer_permissions_and_obeys_paired_policy() {
-    let (_dir, store, mut service, calls, from, to, ctx) = messaging(0);
-    service.allgather_config.scopes = Some(vec!["read".into()]);
+fn pairing_requires_allgather_delivery_even_with_a_local_allow_rule() {
+    let (_dir, store, service, calls, from, to, ctx) = messaging(0);
     call(
         &service,
         "rules.put",
@@ -854,16 +855,33 @@ fn local_agent_send_ignores_peer_permissions_and_obeys_paired_policy() {
     .unwrap();
     send(&service, &to, "standalone", ctx.clone()).unwrap();
     store.set_enrollment("allgather", None).unwrap();
+    store.apply_policy(1, &[]).unwrap();
+    for caller in [ctx.clone(), human()] {
+        assert_eq!(
+            send(&service, &to, "offline", caller)
+                .unwrap_err()
+                .data
+                .code,
+            "allgather_required"
+        );
+    }
+    tower_pal::write_private(&service.paths.state.join("allgather.key"), b"test-key").unwrap();
+    let epoch = service
+        .sync_activate(&Secret("test-key".into()), "machine-test")
+        .unwrap();
     assert_eq!(
-        send(&service, &to, "before policy", ctx.clone())
+        send_with(&service, &to, "paired", true, ctx.clone())
             .unwrap_err()
             .data
             .code,
-        "denied"
+        "allgather_required"
     );
-    store.apply_policy(1, &[]).unwrap();
-    send(&service, &to, "paired", ctx).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(store.approvals().unwrap().is_empty());
+    remote_send(&service, epoch, &to).unwrap();
+    call(&service, "allgather.logout", serde_json::json!({}), human()).unwrap();
+    send(&service, &to, "standalone again", ctx).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 #[test]

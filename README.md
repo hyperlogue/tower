@@ -207,7 +207,10 @@ and check picker input. They pass the selected working directory to `session.ope
 
 ### 3. Messaging & Approvals
 
-Route messages and resolve permission boundaries safely:
+On a standalone host, use `tower-cli send` to message a local session.
+Paired hosts accept message delivery only from their authenticated Allgather
+connection. Direct CLI, MCP, and RPC sends are disabled while paired,
+including while Allgather is offline.
 
 ```sh
 # Send a message to an active terminal agent session. A busy session takes

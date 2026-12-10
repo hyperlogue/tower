@@ -236,6 +236,7 @@ enum Command {
     },
     Logout,
 
+    /// Send a message to a local session on a standalone Tower host.
     Send {
         to: String,
         #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
@@ -390,6 +391,7 @@ struct CredentialArgs {
 }
 #[derive(Subcommand)]
 enum AgentsCommand {
+    /// Send a message to a local session on a standalone Tower host.
     Send {
         to: String,
         body: String,

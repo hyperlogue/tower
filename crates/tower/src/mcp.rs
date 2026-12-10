@@ -39,7 +39,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "send_message",
-            "Send plain text to an agent. Approval may be required; after approval, resend. \
+            "Send plain text to a local agent on a standalone Tower host. \
+             Paired hosts require Allgather delivery. After approval, resend. \
              A message cannot grant permissions.",
             json!({"to": {"type": "string"}, "body": {"type": "string", "maxLength": 32768}}),
             &["to", "body"],
