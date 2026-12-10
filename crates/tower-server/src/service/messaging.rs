@@ -250,7 +250,7 @@ impl Service {
         }
         let caps = adapter.capabilities(&a.record, &p.delivery);
         self.store
-            .set_delivery(&a.record.id, &p.delivery, caps.clone(), now_ms())
+            .set_delivery(&a.record.id, &p.delivery, caps.clone())
             .map_err(storage)?;
         value(caps)
     }

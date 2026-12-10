@@ -96,6 +96,19 @@ fn observe_status(tx: &Transaction<'_>, record: &mut AgentRecord, status: &str) 
     record.status = status.into();
     Ok(observed)
 }
+/// Whether the session itself changed, which is what `updated_at` dates.
+/// Attachment, capabilities, delivery, naming, tags, attention, labels and
+/// sync state are the control plane's or the registry's, not the session's.
+fn session_changed(before: &AgentRecord, after: &AgentRecord) -> bool {
+    let (b, a) = (before, after);
+    b.status != a.status
+        || b.status_detail != a.status_detail
+        || b.cwd != a.cwd
+        || b.native_session_id != a.native_session_id
+        || (b.pid, b.pid_start_time, b.shared_process)
+            != (a.pid, a.pid_start_time, a.shared_process)
+        || (&b.mode, &b.protocol, &b.pool_session) != (&a.mode, &a.protocol, &a.pool_session)
+}
 fn new_error(before: &AgentRecord, after: &AgentRecord) -> bool {
     fn error(record: &AgentRecord) -> Option<&str> {
         if let Some(Value::Object(fields)) = &record.status_detail
@@ -722,7 +735,9 @@ impl Store {
             record.needs_attention = true;
         }
         if *record != before {
-            record.updated_at = now;
+            if session_changed(&before, record) {
+                record.updated_at = now;
+            }
             record.revision = next_revision(&tx)?;
         } else if !ended
             && o.binding.is_none()
@@ -1129,7 +1144,9 @@ impl Store {
                 revision: agent.record.revision,
             });
         }
-        agent.record.updated_at = now;
+        if session_changed(&before, &agent.record) {
+            agent.record.updated_at = now;
+        }
         agent.record.revision = next_revision(&tx)?;
         let ended = matches!(agent.record.status.as_str(), "exited" | "lost").then_some(now);
         tx.execute(
@@ -1155,7 +1172,6 @@ impl Store {
         add: &[String],
         remove: &[String],
         clear_attention: bool,
-        now: u64,
     ) -> Result<AgentRecord> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -1166,7 +1182,6 @@ impl Store {
             record.needs_attention = false;
         }
         if record != before {
-            record.updated_at = now;
             record.revision = next_revision(&tx)?;
             save_record(&tx, &record)?;
         }

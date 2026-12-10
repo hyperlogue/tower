@@ -40,7 +40,6 @@ impl Store {
         id: &str,
         endpoint: &DeliveryEndpoint,
         caps: Capabilities,
-        now: u64,
     ) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -49,7 +48,6 @@ impl Store {
             return Err(Error::Conflict("managed delivery belongs to its backend"));
         }
         apply_delivery(&tx, &mut agent, endpoint, caps)?;
-        agent.updated_at = now;
         agent.revision = next_revision(&tx)?;
         save_record(&tx, &agent)?;
         tx.commit()?;

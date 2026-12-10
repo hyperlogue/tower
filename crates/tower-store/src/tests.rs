@@ -359,7 +359,6 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
         &["pinned".into(), "review".into(), "pinned".into()],
         &[],
         false,
-        101,
     )
     .unwrap();
     assert_eq!(
@@ -375,9 +374,7 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     assert!(!s.agent("a").unwrap().record.needs_attention);
     s.update(&update("a", 2, "idle"), 103).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
-    let cleared = s
-        .edit_session("a", &[], &["review".into()], true, 104)
-        .unwrap();
+    let cleared = s.edit_session("a", &[], &["review".into()], true).unwrap();
     assert!(!cleared.needs_attention);
     assert_eq!(cleared.tags.into_iter().collect::<Vec<_>>(), ["pinned"]);
     s.mark_unconfirmed(105).unwrap();
@@ -387,7 +384,7 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     assert!(!s.agent("a").unwrap().record.needs_attention);
     s.update(&update("a", 4, "waiting_approval"), 107).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
-    s.edit_session("a", &[], &[], true, 108).unwrap();
+    s.edit_session("a", &[], &[], true).unwrap();
     s.mark_unconfirmed(109).unwrap();
     s.update(&update("a", 5, "waiting_approval"), 110).unwrap();
     assert!(!s.agent("a").unwrap().record.needs_attention);
@@ -395,11 +392,11 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     s.update(&update("a", 7, "idle"), 112).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
     assert!(
-        s.edit_session("a", &["bad\ntag".into()], &[], false, 113)
+        s.edit_session("a", &["bad\ntag".into()], &[], false)
             .is_err()
     );
     assert!(
-        s.edit_session("a", &["tag".into()], &["tag".into()], false, 113)
+        s.edit_session("a", &["tag".into()], &["tag".into()], false)
             .is_err()
     );
     assert!(
@@ -407,8 +404,7 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
             "a",
             &(0..64).map(|n| n.to_string()).collect::<Vec<_>>(),
             &[],
-            false,
-            113
+            false
         )
         .is_err()
     );
@@ -472,6 +468,63 @@ fn managed_metadata_distinguishes_no_title_observation_from_cleared_title() {
     observation.metadata.detail = Some(Value::Object(Default::default()));
     store.observe_managed("terminal", observation, 201).unwrap();
     assert_eq!(store.agent("managed").unwrap().record.display_name, None);
+}
+
+#[test]
+fn attaching_a_viewer_publishes_without_marking_the_session_updated() {
+    let (_dir, store) = setup();
+    let mut original = record("managed", None, None);
+    original.ownership = "owned".into();
+    original.protocol = Some("terminal".into());
+    let session = ManagedSession {
+        id: original.id.clone(),
+        protocol: "terminal".into(),
+        binding: Value::Null,
+        launch: None,
+        auto_resume: false,
+    };
+    store.create_managed(original, b"hash", &session).unwrap();
+    let terminal = |attach_count| tower_sessions::terminal::TerminalState {
+        pool_session: "pool".into(),
+        attach_count,
+        running: true,
+        terminated: false,
+    };
+    let mut observation = Observation {
+        id: "managed".into(),
+        binding: None,
+        status: "idle".into(),
+        pid: None,
+        pid_start_time: None,
+        caps: Capabilities::unavailable("fixture"),
+        terminal: Some(terminal(1)),
+        recovery_pending: false,
+        metadata: Default::default(),
+    };
+    store
+        .observe_managed("terminal", observation.clone(), 200)
+        .unwrap();
+    let settled = store.agent("managed").unwrap().record;
+
+    for (count, now) in [(0, 300), (1, 400)] {
+        observation.terminal = Some(terminal(count));
+        store
+            .observe_managed("terminal", observation.clone(), now)
+            .unwrap();
+        let record = store.agent("managed").unwrap().record;
+        assert_eq!(record.attach_count, count);
+        assert!(record.revision > settled.revision);
+        assert_eq!(record.updated_at, settled.updated_at);
+    }
+    let tagged = store
+        .edit_session("managed", &["pinned".into()], &[], true)
+        .unwrap();
+    assert!(tagged.revision > settled.revision);
+    assert_eq!(tagged.updated_at, settled.updated_at);
+
+    observation.status = "working".into();
+    store.observe_managed("terminal", observation, 500).unwrap();
+    assert_eq!(store.agent("managed").unwrap().record.updated_at, 500);
 }
 
 #[test]

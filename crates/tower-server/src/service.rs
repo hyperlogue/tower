@@ -1123,7 +1123,7 @@ impl Service {
                 let id = self.resolve(&p.id)?.record.id;
                 value(
                     self.store
-                        .edit_session(&id, &p.add, &p.remove, false, now)
+                        .edit_session(&id, &p.add, &p.remove, false)
                         .map_err(storage)?,
                 )
             }
@@ -1133,7 +1133,7 @@ impl Service {
                 let id = self.resolve(&p.id)?.record.id;
                 value(
                     self.store
-                        .edit_session(&id, &[], &[], true, now)
+                        .edit_session(&id, &[], &[], true)
                         .map_err(storage)?,
                 )
             }
