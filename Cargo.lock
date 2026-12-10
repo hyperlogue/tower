@@ -2077,6 +2077,7 @@ dependencies = [
  "base64",
  "futures-util",
  "getrandom 0.4.3",
+ "hmac",
  "md-5",
  "reqwest",
  "rusqlite",

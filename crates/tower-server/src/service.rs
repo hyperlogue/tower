@@ -996,7 +996,7 @@ impl Service {
     pub(crate) fn reads(method: &str) -> bool {
         matches!(
             method,
-            "hello" | "identity.whoami" | "agent.list" | "agent.get"
+            "hello" | "identity.whoami" | "identity.message_proof" | "agent.list" | "agent.get"
         )
     }
     /// Whether reads may run beside a mutation. Until the startup scan is
@@ -1289,6 +1289,54 @@ impl Service {
             "daemon.shutdown" => {
                 require(&actor, "admin")?;
                 value(serde_json::json!({"stopping":true}))
+            }
+            "identity.message_proof" => {
+                use hmac::{Hmac, KeyInit, Mac};
+                let Actor::Agent {
+                    record,
+                    strong: true,
+                } = actor
+                else {
+                    return Err(app(
+                        "unauthorized",
+                        "Messaging requires a Tower session credential",
+                    ));
+                };
+                #[derive(Deserialize)]
+                struct ProofRequest {
+                    origin: String,
+                    digest: String,
+                }
+                let input: ProofRequest = params(&request.params)?;
+                let host = self.store.host().map_err(storage)?;
+                if host.mode != "allgather"
+                    || tower_allgather::configured_origin(&self.paths, None)
+                        .ok()
+                        .as_ref()
+                        != Some(&input.origin)
+                {
+                    return Err(app("denied", "Pair Tower with this Allgather server first"));
+                }
+                if input.digest.len() != 64 || !input.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(invalid("Invalid message request digest"));
+                }
+                let key = tower_pal::read_private(&self.paths.state.join("allgather.key"))
+                    .map_err(|_| app("unauthorized", "Paired Tower credential unavailable"))?;
+                let payload = serde_json::json!([
+                    "allgather-session-message-v1",
+                    host.host_id,
+                    record.id,
+                    now,
+                    input.digest
+                ]);
+                let mut mac =
+                    Hmac::<Sha256>::new_from_slice(&Sha256::digest(key)).expect("fixed key");
+                mac.update(payload.to_string().as_bytes());
+                let signature = mac.finalize().into_bytes();
+                value(
+                    serde_json::json!({"host_id":host.host_id,"tower_id":record.id,"timestamp":now,"signature":signature.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
+                )
             }
             "identity.whoami" => {
                 require(&actor, "read")?;

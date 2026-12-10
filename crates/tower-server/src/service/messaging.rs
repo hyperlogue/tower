@@ -400,7 +400,7 @@ impl Service {
                 if self.store.host().map_err(storage)?.mode == "allgather" {
                     return Err(app(
                         "allgather_required",
-                        "This host is paired with Allgather. Send messages through Allgather.",
+                        "This host is paired with Allgather. Use allgather session list, then allgather session send SESSION_ID --body TEXT.",
                     ));
                 }
                 actor

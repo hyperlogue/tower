@@ -494,3 +494,50 @@ fn legacy_read_only_pairing_uses_an_editable_local_permission_list() {
     std::fs::write(peer, "permissions=false").unwrap();
     assert!(service.remote_scopes().is_err());
 }
+
+#[test]
+fn session_message_proofs_require_the_agent_credential_and_paired_origin() {
+    let (_dir, _store, s) = setup();
+    let (id, token) = register(&s, "sender");
+    call(
+        &s,
+        "allgather.login",
+        serde_json::json!({"key":"fixture-key","url":"wss://allgather.example/tower"}),
+        human(),
+    )
+    .unwrap();
+    let request = serde_json::json!({"origin":"https://allgather.example","digest":"a".repeat(64)});
+    let weak = CallerContext {
+        agent_id: Some(id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        call(&s, "identity.message_proof", request.clone(), weak)
+            .unwrap_err()
+            .data
+            .code,
+        "unauthorized"
+    );
+    let strong = CallerContext {
+        agent_token: Some(token),
+        ..Default::default()
+    };
+    let proof = call(
+        &s,
+        "identity.message_proof",
+        request.clone(),
+        strong.clone(),
+    )
+    .unwrap();
+    assert_eq!(proof["tower_id"], id);
+    assert_eq!(proof["signature"].as_str().unwrap().len(), 64);
+    let mut other = request;
+    other["origin"] = "https://other.example".into();
+    assert_eq!(
+        call(&s, "identity.message_proof", other, strong)
+            .unwrap_err()
+            .data
+            .code,
+        "denied"
+    );
+}
