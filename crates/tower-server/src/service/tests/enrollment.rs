@@ -506,13 +506,13 @@ fn session_message_proofs_require_the_agent_credential_and_paired_origin() {
         human(),
     )
     .unwrap();
-    let request = serde_json::json!({"origin":"https://allgather.example","digest":"a".repeat(64)});
+    let params = serde_json::json!({"origin":"https://allgather.example","digest":"a".repeat(64)});
     let weak = CallerContext {
         agent_id: Some(id.clone()),
         ..Default::default()
     };
     assert_eq!(
-        call(&s, "identity.message_proof", request.clone(), weak)
+        call(&s, "identity.message_proof", params.clone(), weak)
             .unwrap_err()
             .data
             .code,
@@ -522,16 +522,19 @@ fn session_message_proofs_require_the_agent_credential_and_paired_origin() {
         agent_token: Some(token),
         ..Default::default()
     };
-    let proof = call(
-        &s,
-        "identity.message_proof",
-        request.clone(),
-        strong.clone(),
-    )
-    .unwrap();
+    let proof = call(&s, "identity.message_proof", params.clone(), strong.clone()).unwrap();
     assert_eq!(proof["tower_id"], id);
     assert_eq!(proof["signature"].as_str().unwrap().len(), 64);
-    let mut other = request;
+    let inbox = serde_json::json!({"origin":"https://allgather.example","digest":"a".repeat(64),"inbox":true});
+    assert_eq!(
+        call(&s, "identity.message_proof", inbox.clone(), strong.clone()).unwrap()["tower_id"],
+        id
+    );
+    assert!(call(&s, "identity.message_proof", inbox.clone(), human()).is_err());
+    let local = request("identity.message_proof", inbox, human());
+    let proof = serde_json::to_value(s.dispatch(&local, peer(1)).unwrap()).unwrap();
+    assert_eq!(proof.get("tower_id"), Some(&serde_json::Value::Null));
+    let mut other = params;
     other["origin"] = "https://other.example".into();
     assert_eq!(
         call(&s, "identity.message_proof", other, strong)

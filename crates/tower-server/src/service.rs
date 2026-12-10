@@ -572,6 +572,13 @@ impl Service {
                 _ => Ok(Actor::Unregistered),
             };
         }
+        self.process_actor(peer, false)
+    }
+    fn process_actor(
+        &self,
+        peer: Peer,
+        require_complete: bool,
+    ) -> std::result::Result<Actor, RpcError> {
         let mut pid = peer.pid;
         let mut seen = HashSet::new();
         for _ in 0..64 {
@@ -608,11 +615,15 @@ impl Service {
                 return Ok(Actor::Unregistered);
             }
             if p.parent <= 1 {
-                break;
+                return Ok(Actor::Human);
             }
             pid = Some(p.parent);
         }
-        Ok(Actor::Human)
+        Ok(if require_complete {
+            Actor::Unregistered
+        } else {
+            Actor::Human
+        })
     }
     fn credential(&self, p: &AgentCredential) -> std::result::Result<StoredAgent, RpcError> {
         let agent = self.resolve(&p.id)?;
@@ -1292,22 +1303,32 @@ impl Service {
             }
             "identity.message_proof" => {
                 use hmac::{Hmac, KeyInit, Mac};
-                let Actor::Agent {
-                    record,
-                    strong: true,
-                } = actor
-                else {
-                    return Err(app(
-                        "unauthorized",
-                        "Messaging requires a Tower session credential",
-                    ));
-                };
                 #[derive(Deserialize)]
                 struct ProofRequest {
                     origin: String,
                     digest: String,
+                    #[serde(default)]
+                    inbox: bool,
                 }
                 let input: ProofRequest = params(&request.params)?;
+                let tower_id = match actor {
+                    Actor::Agent {
+                        record,
+                        strong: true,
+                    } => Some(record.id),
+                    Actor::Human
+                        if input.inbox
+                            && matches!(self.process_actor(peer, true)?, Actor::Human) =>
+                    {
+                        None
+                    }
+                    _ => {
+                        return Err(app(
+                            "unauthorized",
+                            "Messaging requires a verified Tower caller",
+                        ));
+                    }
+                };
                 let host = self.store.host().map_err(storage)?;
                 if host.mode != "allgather"
                     || tower_allgather::configured_origin(&self.paths, None)
@@ -1326,7 +1347,7 @@ impl Service {
                 let payload = serde_json::json!([
                     "allgather-session-message-v1",
                     host.host_id,
-                    record.id,
+                    tower_id,
                     now,
                     input.digest
                 ]);
@@ -1335,7 +1356,7 @@ impl Service {
                 mac.update(payload.to_string().as_bytes());
                 let signature = mac.finalize().into_bytes();
                 value(
-                    serde_json::json!({"host_id":host.host_id,"tower_id":record.id,"timestamp":now,"signature":signature.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
+                    serde_json::json!({"host_id":host.host_id,"tower_id":tower_id,"timestamp":now,"signature":signature.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
                 )
             }
             "identity.whoami" => {
