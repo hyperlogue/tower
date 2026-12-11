@@ -1,4 +1,4 @@
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt, stream::Peekable};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -166,6 +166,15 @@ impl Server {
     }
 }
 impl Shared {
+    fn selected_thread(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .selected
+            .as_ref()
+            .is_some_and(|(_, selected)| selected == id)
+    }
+
     fn service_exited(&self) -> bool {
         let Some(process) = self.process else {
             return false;
@@ -460,6 +469,41 @@ async fn send_frame(socket: &mut codex_service::Socket, frame: Message) -> io::R
         .map_err(|_| io::Error::other("Codex relay write timed out"))?
         .map_err(io::Error::other)
 }
+// Flush an isolated delta immediately. During a burst, share one write among
+// small notifications already readable from Codex and leave control frames in order.
+async fn send_delta(
+    client: &mut codex_service::Socket,
+    upstream: &mut Peekable<codex_service::Socket>,
+    shared: &Shared,
+    first: Message,
+) -> io::Result<()> {
+    const MAX_FRAME_BYTES: usize = 4096;
+    const MAX_FRAMES: usize = 16;
+    if first.len() > MAX_FRAME_BYTES {
+        return send_frame(client, first).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client.feed(first).await?;
+        for _ in 1..MAX_FRAMES {
+            let ready = std::pin::Pin::new(&mut *upstream).next_if(|item| {
+                let Ok(Message::Text(text)) = item else {
+                    return false;
+                };
+                text.len() <= MAX_FRAME_BYTES
+                    && text_delta_thread(text).is_some_and(|id| shared.selected_thread(id))
+            });
+            let Some(Some(Ok(frame))) = ready.now_or_never() else {
+                break;
+            };
+            client.feed(frame).await?;
+        }
+        client.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::other("Codex relay write timed out"))?
+    .map_err(io::Error::other)
+}
+
 async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value> {
     let original = value["params"].clone();
     let target = value["params"]["threadId"].as_str().map(str::to_owned);
@@ -596,7 +640,7 @@ async fn bridge(
     if !same_process(shared.process, upstream.process) {
         return Err(io::Error::other("Codex service identity changed"));
     }
-    let mut upstream = upstream.socket;
+    let mut upstream = upstream.socket.peekable();
     let mut monitor = Monitor::default();
     let mut messages = BTreeMap::new();
     let mut selections = BTreeMap::new();
@@ -635,7 +679,7 @@ async fn bridge(
                     });
             if !owned
                 || shared.paused.load(Ordering::Acquire)
-                || send(&mut upstream, &request).await.is_err()
+                || send(upstream.get_mut(), &request).await.is_err()
             {
                 monitor.history = None;
             }
@@ -655,7 +699,7 @@ async fn bridge(
                 // An ephemeral thread has no queue.
                 let steer = steer || monitor.ephemeral;
                 submit(
-                    &mut upstream,
+                    upstream.get_mut(),
                     &shared,
                     connection,
                     &mut monitor,
@@ -785,7 +829,7 @@ async fn bridge(
                                 state.selecting |= is_selection;
                             }
                         }
-                        send(&mut upstream, &value).await?;
+                        send(upstream.get_mut(), &value).await?;
                     }
                     Message::Close(_) => client_open = false,
                     Message::Ping(_) => client.flush().await.map_err(io::Error::other)?,
@@ -798,9 +842,9 @@ async fn bridge(
                 if let Message::Text(text) = &frame
                     && let Some(thread) = text_delta_thread(text)
                 {
-                    let visible = shared.state.lock().unwrap().selected.as_ref()
-                        .is_some_and(|(_, selected)| selected == thread);
-                    if client_open && visible && send_frame(&mut client, frame).await.is_err() {
+                    if client_open && shared.selected_thread(thread)
+                        && send_delta(&mut client, &mut upstream, &shared, frame).await.is_err()
+                    {
                         client_open = false;
                     }
                     continue;
@@ -839,7 +883,7 @@ async fn bridge(
                                 continue;
                             }
                             submit(
-                                &mut upstream,
+                                upstream.get_mut(),
                                 &shared,
                                 connection,
                                 &mut monitor,
@@ -1814,6 +1858,8 @@ mod tests {
         let fixture=fake(|request|match request["method"].as_str().unwrap(){
             "thread/read"=>json!({"result":{"thread":{"status":{"type":"idle"}}}}),
             "thread/resume"=>json!({"result":{"thread":{"id":"owned","path":"/durable/history","status":{"type":"idle"}}},"_notices":[
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"first"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"second"}},
                 {"method":"item/agentMessage/delta","params":{"threadId":"foreign","turnId":"t","itemId":"i","delta":"hidden"}},
                 {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"visible"}},
                 {"id":"foreign-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"foreign"}},
@@ -1851,9 +1897,11 @@ mod tests {
         .unwrap();
         let response = client.next().await.unwrap().unwrap();
         assert!(matches!(response, Message::Text(_)));
-        let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
-        let delta: Value = serde_json::from_str(&frame).unwrap();
-        assert_eq!(delta["params"]["delta"], "visible");
+        for expected in ["first", "second", "visible"] {
+            let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let delta: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(delta["params"]["delta"], expected);
+        }
         let Message::Text(notice) = client.next().await.unwrap().unwrap() else {
             panic!("missing approval")
         };
