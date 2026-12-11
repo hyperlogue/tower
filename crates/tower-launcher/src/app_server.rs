@@ -355,6 +355,41 @@ fn native_visible(value: &Value, selected: Option<&str>) -> bool {
     ) && value["id"].is_null()
 }
 
+// Only plain text deltas can skip the monitor and be forwarded unchanged.
+// Strict decoding keeps requests, additional fields and ambiguous envelopes
+// on the normal routing path.
+fn text_delta_thread(text: &str) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Delta<'a> {
+        method: &'a str,
+        #[serde(rename = "jsonrpc")]
+        _version: Option<&'a str>,
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Params<'a> {
+        #[serde(rename = "threadId")]
+        thread: &'a str,
+        #[serde(rename = "turnId")]
+        _turn: &'a str,
+        #[serde(rename = "itemId")]
+        _item: &'a str,
+        #[serde(rename = "delta", borrow)]
+        _delta: std::borrow::Cow<'a, str>,
+    }
+    const METHOD: &str = "item/agentMessage/delta";
+    // A hint only: unusual field order or escaping uses the full parser.
+    let prefix = &text[..text.floor_char_boundary(text.len().min(96))];
+    if !prefix.contains(METHOD) {
+        return None;
+    }
+    let delta: Delta<'_> = serde_json::from_str(text).ok()?;
+    (delta.method == METHOD).then_some(delta.params.thread)
+}
+
 fn lifecycle(value: &Value) -> bool {
     matches!(
         value["method"].as_str(),
@@ -417,13 +452,13 @@ async fn reject(
     .await
 }
 async fn send(socket: &mut codex_service::Socket, value: &Value) -> io::Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        socket.send(Message::Text(serde_json::to_string(value)?.into())),
-    )
-    .await
-    .map_err(|_| io::Error::other("Codex relay write timed out"))?
-    .map_err(io::Error::other)
+    send_frame(socket, Message::Text(serde_json::to_string(value)?.into())).await
+}
+async fn send_frame(socket: &mut codex_service::Socket, frame: Message) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), socket.send(frame))
+        .await
+        .map_err(|_| io::Error::other("Codex relay write timed out"))?
+        .map_err(io::Error::other)
 }
 async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value> {
     let original = value["params"].clone();
@@ -573,6 +608,17 @@ async fn bridge(
     // another connection selects a conversation and its pending requests finish.
     let mut selection = shared.selection.subscribe();
     loop {
+        if !client_open {
+            let state = shared.state.lock().unwrap();
+            if state
+                .selected
+                .as_ref()
+                .is_none_or(|(id, _)| *id != connection)
+                && !state.pending.iter().any(|(id, _)| *id == connection)
+            {
+                return Ok(());
+            }
+        }
         // A metadata-only resume has already been forwarded to the TUI. Read
         // its most recent turn summaries on the existing connection in parallel
         // with normal traffic, without entering the mutation/cleanup barrier.
@@ -748,7 +794,18 @@ async fn bridge(
             }
             frame = upstream.next() => {
                 let Some(frame) = frame else { return Ok(()) };
-                let value: Value = match frame.map_err(io::Error::other)? {
+                let frame = frame.map_err(io::Error::other)?;
+                if let Message::Text(text) = &frame
+                    && let Some(thread) = text_delta_thread(text)
+                {
+                    let visible = shared.state.lock().unwrap().selected.as_ref()
+                        .is_some_and(|(_, selected)| selected == thread);
+                    if client_open && visible && send_frame(&mut client, frame).await.is_err() {
+                        client_open = false;
+                    }
+                    continue;
+                }
+                let value: Value = match frame {
                     Message::Text(text) => serde_json::from_str(&text)?,
                     Message::Ping(_) => {
                         upstream.flush().await.map_err(io::Error::other)?;
@@ -887,17 +944,6 @@ async fn bridge(
                 if client_open && send(&mut client, &value).await.is_err() {
                     client_open = false;
                 }
-            }
-        }
-        if !client_open {
-            let state = shared.state.lock().unwrap();
-            if state
-                .selected
-                .as_ref()
-                .is_none_or(|(id, _)| *id != connection)
-                && !state.pending.iter().any(|(id, _)| *id == connection)
-            {
-                return Ok(());
             }
         }
     }
@@ -1746,11 +1792,30 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn plain_delta_requires_an_unambiguous_notification() {
+        let params = r#"{"threadId":"owned","turnId":"t","itemId":"i","delta":"line\n\"two\""}"#;
+        let delta = format!(r#"{{"method":"item/agentMessage/delta","params":{params}}}"#);
+        assert_eq!(text_delta_thread(&delta), Some("owned"));
+        for other in [
+            delta.replace(r#""params":"#, r#""id":3,"params":"#),
+            delta.replace(r#""threadId":"#, r#""threadId":"foreign","threadId":"#),
+            delta.replace(r#""method":"#, r#""method":"turn/completed","method":"#),
+            delta.replace(
+                "item/agentMessage/delta",
+                "item/permissions/requestApproval",
+            ),
+        ] {
+            assert_eq!(text_delta_thread(&other), None);
+        }
+    }
     #[tokio::test]
     async fn relay_never_forwards_or_answers_another_threads_approval() {
         let fixture=fake(|request|match request["method"].as_str().unwrap(){
             "thread/read"=>json!({"result":{"thread":{"status":{"type":"idle"}}}}),
             "thread/resume"=>json!({"result":{"thread":{"id":"owned","path":"/durable/history","status":{"type":"idle"}}},"_notices":[
+                {"method":"item/agentMessage/delta","params":{"threadId":"foreign","turnId":"t","itemId":"i","delta":"hidden"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"visible"}},
                 {"id":"foreign-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"foreign"}},
                 {"id":"owned-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"owned"}}
             ]}),
@@ -1786,6 +1851,9 @@ mod tests {
         .unwrap();
         let response = client.next().await.unwrap().unwrap();
         assert!(matches!(response, Message::Text(_)));
+        let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
+        let delta: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(delta["params"]["delta"], "visible");
         let Message::Text(notice) = client.next().await.unwrap().unwrap() else {
             panic!("missing approval")
         };
