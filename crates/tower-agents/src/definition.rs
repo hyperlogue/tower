@@ -31,6 +31,12 @@ pub struct ResumeOptions {
 pub trait AgentDefinition: Send + Sync {
     fn kind(&self) -> Harness;
     fn info(&self) -> AgentInfo;
+    fn launch_models(&self, _paths: &tower_pal::Paths) -> Vec<tower_protocol::LaunchModel> {
+        Vec::new()
+    }
+    fn effort_args(&self, _level: &str) -> Option<[String; 2]> {
+        None
+    }
     fn execution(&self, spec: &AgentSpec) -> Execution;
     fn status_behavior(&self) -> StatusBehavior;
     fn normalize_hook(

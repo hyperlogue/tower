@@ -1,9 +1,16 @@
 use crate::{Harness, definition::*, runtime::AgentSpec};
 use std::{io, path::Path};
 use tower_pal::Environment;
+mod models;
 pub(crate) mod native;
 pub(crate) struct Definition;
 impl AgentDefinition for Definition {
+    fn launch_models(&self, paths: &tower_pal::Paths) -> Vec<tower_protocol::LaunchModel> {
+        models::discover(paths)
+    }
+    fn effort_args(&self, level: &str) -> Option<[String; 2]> {
+        Some(["-c".into(), format!("model_reasoning_effort=\"{level}\"")])
+    }
     fn kind(&self) -> Harness {
         Harness::Codex
     }

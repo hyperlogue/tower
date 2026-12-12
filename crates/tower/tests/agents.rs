@@ -2032,3 +2032,59 @@ fn terminal_grant_by_native_selector_starts_an_unattached_child() {
     f.call(&grant);
     assert!(as_parent(&["kill", id]).status.success());
 }
+
+#[test]
+fn launch_catalog_is_shared_and_model_choices_reach_the_harness() {
+    let f = Fixture::new();
+    let home = f.root.path();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    let cache = home.join(".codex/models_cache.json");
+    std::fs::write(&cache,json!({"models":[
+        {"slug":"codex-test","display_name":"Example","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]},
+        {"slug":"secret","visibility":"hide"}
+    ]}).to_string()).unwrap();
+    let catalog = f.call(&["rpc", "session.launch_options", "{}"]);
+    let options = catalog["harnesses"].as_array().unwrap();
+    assert_eq!(options.len(), 9);
+    let codex = options.iter().find(|h| h["harness"] == "codex").unwrap();
+    assert_eq!(
+        codex["models"],
+        json!([{"id":"codex-test","label":"Example","efforts":["high"]}])
+    );
+    assert!(!home.join("codex.starts").exists());
+    std::fs::remove_file(cache).unwrap();
+    assert_eq!(
+        f.call(&[
+            "rpc",
+            "session.launch_options",
+            r#"{"harness":"codex","mode":"app-server"}"#
+        ]),
+        *codex
+    );
+    for (model, effort) in [("secret", "high"), ("codex-test", "low")] {
+        let reply = f
+            .command(&[
+                "rpc",
+                "session.open",
+                &json!({"cwd":"~","harness":"codex","model":model,"effort":effort}).to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!reply.status.success());
+    }
+    let open = |harness: &str, model: &str| {
+        let opened = f.call(&[
+            "rpc",
+            "session.open",
+            &json!({"cwd":"~","harness":harness,"model":model,"effort":"high","headless":true})
+                .to_string(),
+        ]);
+        f.wait(opened["id"].as_str().unwrap(), "idle")
+    };
+    open("claude-code", "sonnet");
+    let args = std::fs::read_to_string(home.join("claude.args")).unwrap();
+    assert!(args.contains("--model\nsonnet\n--effort\nhigh\n"), "{args}");
+    let row = open("codex", "codex-test");
+    assert_eq!(row["status_detail"]["model"], "codex-test");
+    assert_eq!(row["status_detail"]["effort"], "high");
+}

@@ -88,6 +88,9 @@ pub trait ManagedBackend: Send + Sync {
     fn cleanup(&self, _session: &ManagedSession) -> Result<()> {
         Ok(())
     }
+    fn launch_options(&self) -> Vec<tower_protocol::HarnessLaunchOptions> {
+        Vec::new()
+    }
     fn harnesses(&self) -> Vec<tower_protocol::HarnessInfo> {
         Vec::new()
     }

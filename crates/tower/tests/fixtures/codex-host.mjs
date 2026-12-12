@@ -387,7 +387,7 @@ export async function serve(endpoint) {
         case 'thread/start': case 'thread/resume': case 'thread/fork': {
           const original = value.method === 'thread/start' ? null : lookup(params.threadId);
           const thread = startThread(peer, params, original, value.method === 'thread/fork');
-          result = {thread: view(thread, value.method === 'thread/resume'), model: thread.model, modelProvider: 'fixture', reasoningEffort: 'medium', cwd: thread.cwd, approvalPolicy: params.approvalPolicy ?? 'on-request', sandbox: {type: 'workspaceWrite'}};
+          result = {thread: view(thread, value.method === 'thread/resume'), model: thread.model, modelProvider: 'fixture', reasoningEffort: thread.config.model_reasoning_effort ?? 'medium', cwd: thread.cwd, approvalPolicy: params.approvalPolicy ?? 'on-request', sandbox: {type: 'workspaceWrite'}};
           peer.reply(id, result);
           for (const other of peers) if (other !== peer) other.send({jsonrpc: '2.0', method: 'thread/started', params: {thread: view(thread)}});
           peer.send({jsonrpc: '2.0', method: 'thread/status/changed', params: {threadId: 'unrelated-native-thread', status: {type: 'active', activeFlags: ['waitingOnApproval']}}});

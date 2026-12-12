@@ -3,11 +3,32 @@ use crate::{Harness, definition::*, runtime::AgentSpec};
 use serde_json::json;
 use std::{io, path::Path};
 use tower_pal::Environment;
+use tower_protocol::LaunchModel;
 pub(crate) mod activity;
 mod observation;
 mod transcript;
 pub(crate) struct Definition;
 impl AgentDefinition for Definition {
+    fn launch_models(&self, _paths: &tower_pal::Paths) -> Vec<LaunchModel> {
+        // Stable CLI aliases follow the installed Claude version. Offer only
+        // conservative levels for each family.
+        [
+            ("opus", "Opus", &["low", "medium", "high", "max"][..]),
+            ("sonnet", "Sonnet", &["low", "medium", "high"][..]),
+            ("haiku", "Haiku", &[][..]),
+        ]
+        .into_iter()
+        .map(|(id, label, levels)| LaunchModel {
+            id: id.into(),
+            label: label.into(),
+            efforts: levels.iter().map(ToString::to_string).collect(),
+        })
+        .collect()
+    }
+
+    fn effort_args(&self, level: &str) -> Option<[String; 2]> {
+        Some(["--effort".into(), level.into()])
+    }
     fn kind(&self) -> Harness {
         Harness::ClaudeCode
     }
@@ -61,6 +82,7 @@ impl AgentDefinition for Definition {
     fn resume_options(&self) -> ResumeOptions {
         ResumeOptions {
             values: &[
+                "--effort",
                 "--permission-mode",
                 "--system-prompt",
                 "--append-system-prompt",

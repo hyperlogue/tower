@@ -339,6 +339,13 @@ impl Service {
             return Err(invalid("Invalid session protocol"));
         }
         let backend = self.backends.select(p.protocol.as_deref())?;
+        if (p.model.is_some() || p.effort.is_some())
+            && (p.resume.is_some() || !backend.features().contains(&LAUNCH_OPTIONS_CAPABILITY))
+        {
+            return Err(invalid(
+                "Model and effort require a new session with launch options support",
+            ));
+        }
         if p.resume.is_some() && !backend.features().contains(&"sessions.conversations.v1") {
             return Err(app(
                 "unsupported",

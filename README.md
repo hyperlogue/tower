@@ -205,6 +205,18 @@ Tower records recent session working directories on the host. Clients use their
 own filesystem transport (for example, SSH) to browse directories, complete paths,
 and check picker input. They pass the selected working directory to `session.open`.
 
+For a terminal launcher, call `tower-cli rpc session.launch_options '{}'` once
+per host to list installed harnesses, model IDs and effort levels. The daemon
+shares the result for five minutes. Claude Code uses model aliases. Codex uses
+its local model cache or queries a running app-server. Discovery never starts a
+harness. An empty model list leaves the harness defaults in effect.
+
+When `session.launch-options.v1` is advertised, a fresh `session.open` can include
+`model` and `effort` from that catalog. For example, pass
+`{"harness":"claude-code","cwd":"~","model":"sonnet","effort":"high"}`.
+Omit either override for its default. Selecting effort requires a model with
+that level. Tower rejects unsupported choices before reserving a session.
+
 ### 3. Messaging & Approvals
 
 On a standalone host, use `tower-cli send` to message a local session.

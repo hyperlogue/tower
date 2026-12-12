@@ -1,4 +1,5 @@
 mod client;
+mod launch_options;
 mod pool;
 pub use client::{attach, attach_with_terminal};
 use serde::{Serialize, de::DeserializeOwned};
@@ -16,6 +17,7 @@ use tower_sessions::{
 
 pub struct TerminalBackend {
     paths: Paths,
+    launch_cache: launch_options::Cache,
     inventory: std::sync::Mutex<tower_agents::inventory::Inventory>,
     codex_inventory: std::sync::Mutex<
         Option<(
@@ -60,6 +62,7 @@ impl TerminalBackend {
     pub fn new(paths: Paths) -> Self {
         Self {
             paths,
+            launch_cache: Default::default(),
             inventory: Default::default(),
             codex_inventory: Default::default(),
             changes: Default::default(),
@@ -631,6 +634,8 @@ impl TerminalBackend {
                 self.prepare(
                     &session.id,
                     &SessionOpenParams {
+                        model: None,
+                        effort: None,
                         checkout_id: None,
                         resume: None,
                         protocol: Some("terminal".into()),
@@ -847,6 +852,9 @@ impl ManagedBackend for TerminalBackend {
         tower_pal::remove_private_tree(&self.paths.state.join("sessions").join(&session.id))
             .map_err(|_| error("cleanup_failed", "Cannot remove private session resources"))
     }
+    fn launch_options(&self) -> Vec<tower_protocol::HarnessLaunchOptions> {
+        self.launch_cache.get(self)
+    }
     fn harnesses(&self) -> Vec<tower_protocol::HarnessInfo> {
         let env = tower_pal::environment();
         tower_agents::Harness::ALL
@@ -871,6 +879,7 @@ impl ManagedBackend for TerminalBackend {
     }
     fn features(&self) -> &'static [&'static str] {
         &[
+            tower_protocol::LAUNCH_OPTIONS_CAPABILITY,
             "sessions.codex-app-server.v1",
             "sessions.agents.v1",
             "sessions.resume.v1",
@@ -927,7 +936,7 @@ impl ManagedBackend for TerminalBackend {
             cwd: selected
                 .as_ref()
                 .map_or_else(|| request.cwd.clone(), |c| c.cwd.clone()),
-            args: request.args.clone(),
+            args: self.launch_args(harness, request)?,
             mode: mode.clone(),
             resume: selected.map(|c| c.native),
             fork: request.resume.as_ref().is_some_and(|s| s.fork),
@@ -1211,6 +1220,8 @@ impl ManagedBackend for TerminalBackend {
             spec.native_home = target.namespace;
         }
         let request = SessionOpenParams {
+            model: None,
+            effort: None,
             checkout_id: None,
             resume: None,
             protocol: Some("terminal".into()),

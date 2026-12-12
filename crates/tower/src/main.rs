@@ -848,6 +848,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 defer,
             });
             let params = SessionOpenParams {
+                model: None,
+                effort: None,
                 terminal,
                 checkout_id: checkout.clone(),
                 harness,

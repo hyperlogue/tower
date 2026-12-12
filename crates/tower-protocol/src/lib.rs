@@ -448,8 +448,28 @@ pub struct NameParams {
     pub name: String,
 }
 
+pub const LAUNCH_OPTIONS_CAPABILITY: &str = "session.launch-options.v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaunchModel {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HarnessLaunchOptions {
+    pub harness: String,
+    pub models: Vec<LaunchModel>,
+    pub default_efforts: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionOpenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalOptions>,
     #[serde(default)]

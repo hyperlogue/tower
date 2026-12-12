@@ -1007,7 +1007,12 @@ impl Service {
     pub(crate) fn reads(method: &str) -> bool {
         matches!(
             method,
-            "hello" | "identity.whoami" | "identity.message_proof" | "agent.list" | "agent.get"
+            "hello"
+                | "identity.whoami"
+                | "identity.message_proof"
+                | "agent.list"
+                | "agent.get"
+                | "session.launch_options"
         )
     }
     /// Whether reads may run beside a mutation. Until the startup scan is
@@ -1149,6 +1154,34 @@ impl Service {
                         .flat_map(tower_sessions::ManagedBackend::harnesses)
                         .collect::<Vec<_>>(),
                 )
+            }
+            "session.launch_options" => {
+                require(&actor, "read")?;
+                #[derive(Deserialize)]
+                struct Query {
+                    harness: Option<String>,
+                    mode: Option<String>,
+                }
+                let q: Query = params(&request.params)?;
+                let backend = self.backends.select(Some("terminal"))?;
+                let options = backend.launch_options();
+                if let Some(name) = q.harness {
+                    let harness = tower_agents::Harness::parse(&name)
+                        .ok_or_else(|| invalid("Unknown harness"))?;
+                    if q.mode.as_deref().is_some_and(|mode| {
+                        harness != tower_agents::Harness::Codex
+                            || !matches!(mode, "app-server" | "native")
+                    }) {
+                        return Err(invalid("Invalid harness mode"));
+                    }
+                    let selected = options
+                        .into_iter()
+                        .find(|h| h.harness == harness.id())
+                        .ok_or_else(|| invalid("Harness unavailable"))?;
+                    value(selected)
+                } else {
+                    value(serde_json::json!({"harnesses":options}))
+                }
             }
             "conversation.list" => self.conversations(request, peer),
             "session.list_resumable" => {

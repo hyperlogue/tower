@@ -36,6 +36,9 @@ impl ManagedBackend for TerminalBackend {
     fn features(&self) -> &'static [&'static str] {
         self.native.features()
     }
+    fn launch_options(&self) -> Vec<tower_protocol::HarnessLaunchOptions> {
+        self.native.launch_options()
+    }
     fn harnesses(&self) -> Vec<tower_protocol::HarnessInfo> {
         self.native.harnesses()
     }

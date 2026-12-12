@@ -89,7 +89,13 @@ impl Service {
             _ => return Err(app("denied", "Protocol does not support session grants")),
         };
         self.require_control(actor, scope, None)?;
-        if !p.args.is_empty() || p.resume.is_some() || p.checkout_id.is_some() || p.mode.is_some() {
+        if p.model.is_some()
+            || p.effort.is_some()
+            || !p.args.is_empty()
+            || p.resume.is_some()
+            || p.checkout_id.is_some()
+            || p.mode.is_some()
+        {
             return Err(app(
                 "denied",
                 "Session grants allow only fresh launches with host defaults",
