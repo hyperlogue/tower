@@ -207,13 +207,15 @@ and check picker input. They pass the selected working directory to `session.ope
 
 For a terminal launcher, call `tower-cli rpc session.launch_options '{}'` once
 per host to list installed harnesses, model IDs and effort levels. The daemon
-shares the result for five minutes. Claude Code uses model aliases. Codex uses
+shares the result for five minutes. Claude Code uses versioned IDs and effort
+levels from its local model catalog. A host without a readable catalog
+offers the Claude default until Claude Code populates the cache. Codex uses
 its local model cache or queries a running app-server. Discovery never starts a
 harness. An empty model list leaves the harness defaults in effect.
 
 When `session.launch-options.v1` is advertised, a fresh `session.open` can include
 `model` and `effort` from that catalog. For example, pass
-`{"harness":"claude-code","cwd":"~","model":"sonnet","effort":"high"}`.
+`{"harness":"claude-code","cwd":"~","model":"claude-fable-5-2","effort":"high"}`.
 Omit either override for its default. Selecting effort requires a model with
 that level. Tower rejects unsupported choices before reserving a session.
 

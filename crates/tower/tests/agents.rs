@@ -2043,6 +2043,12 @@ fn launch_catalog_is_shared_and_model_choices_reach_the_harness() {
         {"slug":"codex-test","display_name":"Example","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]},
         {"slug":"secret","visibility":"hide"}
     ]}).to_string()).unwrap();
+    let dir = home.join(".claude/cache/model-catalog");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("example-cc.json"),json!({"catalog":{"surface":"cc","config":{"models":[
+        {"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","thinking":{"effort_options":[{"id":"high"},{"id":"xhigh"}]}},
+        {"id":"claude-haiku-4-5-20251001","name":"Haiku 4.5","section":"overflow"}
+    ]}}}).to_string()).unwrap();
     let catalog = f.call(&["rpc", "session.launch_options", "{}"]);
     let options = catalog["harnesses"].as_array().unwrap();
     assert_eq!(options.len(), 9);
@@ -2081,9 +2087,23 @@ fn launch_catalog_is_shared_and_model_choices_reach_the_harness() {
         ]);
         f.wait(opened["id"].as_str().unwrap(), "idle")
     };
-    open("claude-code", "sonnet");
+    let claude = options
+        .iter()
+        .find(|h| h["harness"] == "claude-code")
+        .unwrap();
+    assert_eq!(
+        claude["models"],
+        json!([
+            {"id":"claude-fable-5-2","label":"Fable 5.2","efforts":["high","xhigh"]},
+            {"id":"claude-haiku-4-5-20251001","label":"Haiku 4.5","efforts":[]}
+        ])
+    );
+    open("claude-code", "claude-fable-5-2");
     let args = std::fs::read_to_string(home.join("claude.args")).unwrap();
-    assert!(args.contains("--model\nsonnet\n--effort\nhigh\n"), "{args}");
+    assert!(
+        args.contains("--model\nclaude-fable-5-2\n--effort\nhigh\n"),
+        "{args}"
+    );
     let row = open("codex", "codex-test");
     assert_eq!(row["status_detail"]["model"], "codex-test");
     assert_eq!(row["status_detail"]["effort"], "high");
