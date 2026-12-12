@@ -221,6 +221,8 @@ impl Actor {
     }
 }
 pub(super) struct Service {
+    #[cfg(test)]
+    peer_identity: fn(u32) -> std::io::Result<tower_pal::ProcessIdentity>,
     paths: Paths,
     pub(crate) clipboard: Arc<tower_clipboard::Broker>,
     pub(crate) vcs: Arc<crate::vcs::Vcs>,
@@ -323,6 +325,8 @@ impl Service {
             config.vcs,
         )?);
         Ok(Self {
+            #[cfg(test)]
+            peer_identity: tower_pal::process_identity,
             vcs,
             paths: paths.clone(),
             clipboard: Arc::new(tower_clipboard::Broker::new(paths.state.join("clipboard"))),
@@ -580,6 +584,10 @@ impl Service {
         peer: Peer,
         require_complete: bool,
     ) -> std::result::Result<Actor, RpcError> {
+        #[cfg(test)]
+        let identity = self.peer_identity;
+        #[cfg(not(test))]
+        let identity = tower_pal::process_identity;
         let mut pid = peer.pid;
         let mut seen = HashSet::new();
         for _ in 0..64 {
@@ -587,7 +595,7 @@ impl Service {
             if !seen.insert(current) {
                 break;
             }
-            let Ok(p) = tower_pal::process_identity(current) else {
+            let Ok(p) = identity(current) else {
                 break;
             };
             let matches = self

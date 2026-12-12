@@ -497,7 +497,7 @@ fn legacy_read_only_pairing_uses_an_editable_local_permission_list() {
 
 #[test]
 fn session_message_proofs_require_the_agent_credential_and_paired_origin() {
-    let (_dir, _store, s) = setup();
+    let (_dir, _store, mut s) = setup();
     let (id, token) = register(&s, "sender");
     call(
         &s,
@@ -532,7 +532,20 @@ fn session_message_proofs_require_the_agent_credential_and_paired_origin() {
     );
     assert!(call(&s, "identity.message_proof", inbox.clone(), human()).is_err());
     let local = request("identity.message_proof", inbox, human());
-    let proof = serde_json::to_value(s.dispatch(&local, peer(1)).unwrap()).unwrap();
+    let caller = peer(u32::MAX);
+    assert_eq!(
+        s.dispatch(&local, caller).unwrap_err().data.code,
+        "unauthorized"
+    );
+    // Model a direct child of init without requiring access to PID 1.
+    s.peer_identity = |pid| {
+        Ok(tower_pal::ProcessIdentity {
+            pid,
+            parent: 1,
+            start_time: 1,
+        })
+    };
+    let proof = serde_json::to_value(s.dispatch(&local, caller).unwrap()).unwrap();
     assert_eq!(proof.get("tower_id"), Some(&serde_json::Value::Null));
     let mut other = params;
     other["origin"] = "https://other.example".into();
