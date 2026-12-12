@@ -456,6 +456,20 @@ impl Fixture {
             ..self.store.transcript_counts().unwrap().1
         }
     }
+    /// A database shaped like the one Antigravity lists its conversations in.
+    fn summaries(&self) -> rusqlite::Connection {
+        let path = self.home(".gemini/antigravity-cli/conversation_summaries.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id text,\
+             title text NOT NULL DEFAULT '',last_modified_time datetime NOT NULL,workspace_uris \
+             text NOT NULL,parent_conversation_id text NOT NULL DEFAULT '',raw_summary blob,\
+             PRIMARY KEY(conversation_id));",
+        )
+        .unwrap();
+        db
+    }
     fn cursor(&self, path: &str) -> Option<TranscriptFile> {
         let remote = self.store.transcript_counts().unwrap().0?;
         let path = self.home(path);
@@ -465,6 +479,17 @@ impl Fixture {
             .into_iter()
             .find(|row| Path::new(&row.path) == path)
     }
+}
+/// Has Antigravity list a conversation, with the directories it ran in
+/// and the conversation that started it.
+fn list(db: &rusqlite::Connection, id: &str, workspaces: &str, parent: &str) {
+    db.execute(
+        "INSERT INTO conversation_summaries(conversation_id,last_modified_time,workspace_uris,\
+         parent_conversation_id,raw_summary) VALUES(?1,'2026-12-01 10:00:00.123456789+00:00',\
+         ?2,?3,x'00')",
+        [id, workspaces, parent],
+    )
+    .unwrap();
 }
 async fn eventually(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -508,10 +533,7 @@ async fn session_files_are_mirrored_and_followed_as_they_grow() {
         &format!(".gemini/antigravity-cli/brain/{SESSION}/scratch/video.mkv"),
         b"working file\n",
     );
-    f.write(
-        ".gemini/antigravity-cli/history.jsonl",
-        format!("{{\"conversationId\":\"{SESSION}\",\"workspace\":\"/work/a b\"}}\n").as_bytes(),
-    );
+    list(&f.summaries(), SESSION, r#"["file:///work/a%20b"]"#, "");
     std::os::unix::fs::symlink(
         f.home(&claude("memory/MEMORY.md")),
         f.home(&claude(&format!("{SESSION}/linked.txt"))),
@@ -980,8 +1002,7 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     );
     f.write(&unknown, b"{\"type\":\"summary\"}\n");
     f.write(&recent, cwd("secret").as_bytes());
-    // Antigravity names a session's directory in an index that forgets,
-    // or else in its summaries, or nowhere.
+    // Antigravity lists each session with the directory it ran in, or none.
     let brain = |n: u32| {
         format!(
             ".gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript_full.jsonl",
@@ -991,25 +1012,11 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     f.write(&brain(9), b"secret step\n");
     f.write(&brain(10), b"step\n");
     f.write(&brain(11), b"summarized secret step\n");
-    rusqlite::Connection::open(f.home(".gemini/antigravity-cli/conversation_summaries.db"))
-        .unwrap()
-        .execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id TEXT \
-             PRIMARY KEY,workspace_uris TEXT NOT NULL); INSERT INTO conversation_summaries \
-             VALUES('{}','[\"file://{}/secret/below\"]')",
-            session(11),
-            home.display()
-        ))
-        .unwrap();
-    f.write(
-        ".gemini/antigravity-cli/history.jsonl",
-        format!(
-            "{{\"conversationId\":\"{}\",\"workspace\":\"{}\"}}\n",
-            session(9),
-            home.join("secret").display()
-        )
-        .as_bytes(),
-    );
+    let listed = f.summaries();
+    let below = |directory: &str| format!(r#"["file://{}/{directory}"]"#, home.display());
+    list(&listed, &session(9), &below("secret"), "");
+    list(&listed, &session(10), "", "");
+    list(&listed, &session(11), &below("secret/below"), "");
     f.restart(config).await;
     let _connection = f.control.connect(origin, KEY.into());
     eventually("the open sessions are stored", || peer.uploaded() == 6).await;
