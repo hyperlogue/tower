@@ -188,6 +188,9 @@ tower-cli host metrics
 # Clear resolved attention flags
 tower-cli attention clear SESSION_ID
 
+# Flag a session for follow-up until it works again or is cleared
+tower-cli attention raise SESSION_ID
+
 # Stream real-time agent lifecycle and messaging events
 tower-cli events
 

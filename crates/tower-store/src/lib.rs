@@ -1187,15 +1187,15 @@ impl Store {
         id: &str,
         add: &[String],
         remove: &[String],
-        clear_attention: bool,
+        attention: Option<bool>,
     ) -> Result<AgentRecord> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let mut record = stored_agent(&tx, id)?.record;
         let before = record.clone();
         tower_sessions::tags::patch(&mut record.tags, add, remove).map_err(Error::Conflict)?;
-        if clear_attention {
-            record.needs_attention = false;
+        if let Some(needed) = attention {
+            record.needs_attention = needed;
         }
         if record != before {
             record.revision = next_revision(&tx)?;

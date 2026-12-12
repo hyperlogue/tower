@@ -702,7 +702,7 @@ fn metadata_mutations_require_user_authority_and_attention_ack_has_no_revision()
             &s,
             "session.attention.clear",
             serde_json::json!({"id":id}),
-            agent
+            agent.clone()
         )
         .is_err()
     );
@@ -715,6 +715,43 @@ fn metadata_mutations_require_user_authority_and_attention_ack_has_no_revision()
     .unwrap();
     assert_eq!(cleared["needs_attention"], false);
     assert_eq!(cleared["tags"], serde_json::json!(["pinned"]));
+    let mut events = s.events();
+    assert!(
+        call(
+            &s,
+            "session.attention.raise",
+            serde_json::json!({"id":id}),
+            agent
+        )
+        .is_err()
+    );
+    let raised = call(
+        &s,
+        "session.attention.raise",
+        serde_json::json!({"id":id}),
+        human(),
+    )
+    .unwrap();
+    assert_eq!(raised["needs_attention"], true);
+    let event = events.try_recv().unwrap();
+    assert_eq!(
+        (event.method.as_str(), event.params.id.as_str()),
+        ("agent.changed", id)
+    );
+    assert!(event.params.record.as_ref().unwrap().needs_attention);
+    let hello = call(
+        &s,
+        "hello",
+        serde_json::json!({"protocol_version":PROTOCOL_VERSION}),
+        human(),
+    )
+    .unwrap();
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("sessions.attention-raise.v1"))
+    );
 }
 
 mod connection;

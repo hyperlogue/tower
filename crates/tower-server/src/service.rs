@@ -997,6 +997,7 @@ impl Service {
                 | "agent.heartbeat"
                 | "session.tags.patch"
                 | "session.attention.clear"
+                | "session.attention.raise"
                 | "subscribe"
                 | "unsubscribe"
         ) {
@@ -1237,17 +1238,18 @@ impl Service {
                 let id = self.resolve(&p.id)?.record.id;
                 value(
                     self.store
-                        .edit_session(&id, &p.add, &p.remove, false)
+                        .edit_session(&id, &p.add, &p.remove, None)
                         .map_err(storage)?,
                 )
             }
-            "session.attention.clear" => {
+            "session.attention.clear" | "session.attention.raise" => {
                 require(&actor, "admin")?;
                 let p: IdParams = params(&request.params)?;
                 let id = self.resolve(&p.id)?.record.id;
+                let needed = request.method == "session.attention.raise";
                 value(
                     self.store
-                        .edit_session(&id, &[], &[], true)
+                        .edit_session(&id, &[], &[], Some(needed))
                         .map_err(storage)?,
                 )
             }
@@ -1286,6 +1288,7 @@ impl Service {
                     "sessions.grants.v1".into(),
                     "sessions.native-selectors.v1".into(),
                     "sessions.kill-if-generation.v1".into(),
+                    "sessions.attention-raise.v1".into(),
                     "clipboard.images.v1".into(),
                     "checkouts.v1".into(),
                     "vcs.checked-operations.v1".into(),

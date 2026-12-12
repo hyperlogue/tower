@@ -358,7 +358,7 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
         "a",
         &["pinned".into(), "review".into(), "pinned".into()],
         &[],
-        false,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -374,7 +374,9 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     assert!(!s.agent("a").unwrap().record.needs_attention);
     s.update(&update("a", 2, "idle"), 103).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
-    let cleared = s.edit_session("a", &[], &["review".into()], true).unwrap();
+    let cleared = s
+        .edit_session("a", &[], &["review".into()], Some(false))
+        .unwrap();
     assert!(!cleared.needs_attention);
     assert_eq!(cleared.tags.into_iter().collect::<Vec<_>>(), ["pinned"]);
     s.mark_unconfirmed(105).unwrap();
@@ -384,7 +386,7 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     assert!(!s.agent("a").unwrap().record.needs_attention);
     s.update(&update("a", 4, "waiting_approval"), 107).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
-    s.edit_session("a", &[], &[], true).unwrap();
+    s.edit_session("a", &[], &[], Some(false)).unwrap();
     s.mark_unconfirmed(109).unwrap();
     s.update(&update("a", 5, "waiting_approval"), 110).unwrap();
     assert!(!s.agent("a").unwrap().record.needs_attention);
@@ -392,11 +394,11 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
     s.update(&update("a", 7, "idle"), 112).unwrap();
     assert!(s.agent("a").unwrap().record.needs_attention);
     assert!(
-        s.edit_session("a", &["bad\ntag".into()], &[], false)
+        s.edit_session("a", &["bad\ntag".into()], &[], None)
             .is_err()
     );
     assert!(
-        s.edit_session("a", &["tag".into()], &["tag".into()], false)
+        s.edit_session("a", &["tag".into()], &["tag".into()], None)
             .is_err()
     );
     assert!(
@@ -404,11 +406,31 @@ fn session_tags_and_attention_are_atomic_and_survive_reconstruction() {
             "a",
             &(0..64).map(|n| n.to_string()).collect::<Vec<_>>(),
             &[],
-            false
+            None
         )
         .is_err()
     );
     assert!(s.agent("a").unwrap().record.needs_attention);
+}
+
+#[test]
+fn raised_attention_holds_until_the_session_works_or_it_is_cleared() {
+    let (_dir, s) = setup();
+    s.register_test(record("a", None, None), b"token").unwrap();
+    s.update(&update("a", 1, "idle"), 101).unwrap();
+    assert!(!s.agent("a").unwrap().record.needs_attention);
+    let raised = s.edit_session("a", &[], &[], Some(true)).unwrap();
+    assert!(raised.needs_attention);
+    s.update(&update("a", 2, "idle"), 102).unwrap();
+    assert!(s.agent("a").unwrap().record.needs_attention);
+    s.update(&update("a", 3, "working"), 103).unwrap();
+    assert!(!s.agent("a").unwrap().record.needs_attention);
+    s.edit_session("a", &[], &[], Some(true)).unwrap();
+    s.update(&update("a", 4, "working"), 104).unwrap();
+    assert!(s.agent("a").unwrap().record.needs_attention);
+    let cleared = s.edit_session("a", &[], &[], Some(false)).unwrap();
+    assert!(!cleared.needs_attention);
+    assert!(cleared.revision > raised.revision);
 }
 
 #[test]
@@ -517,7 +539,7 @@ fn attaching_a_viewer_publishes_without_marking_the_session_updated() {
         assert_eq!(record.updated_at, settled.updated_at);
     }
     let tagged = store
-        .edit_session("managed", &["pinned".into()], &[], true)
+        .edit_session("managed", &["pinned".into()], &[], Some(false))
         .unwrap();
     assert!(tagged.revision > settled.revision);
     assert_eq!(tagged.updated_at, settled.updated_at);

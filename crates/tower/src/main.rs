@@ -333,6 +333,8 @@ enum GrantsCommand {
 enum AttentionCommand {
     /// Clear the session's current needs-attention flag.
     Clear { id: String },
+    /// Flag the session as needing attention until it works again or is cleared.
+    Raise { id: String },
 }
 #[derive(Subcommand)]
 enum TranscriptsCommand {
@@ -1390,14 +1392,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 )?;
             }
         }
-        Command::Attention {
-            command: AttentionCommand::Clear { id },
-        } => {
-            print_json(
-                &client
-                    .call("session.attention.clear", &IdParams { id })
-                    .await?,
-            )?;
+        Command::Attention { command } => {
+            let (method, id) = match command {
+                AttentionCommand::Clear { id } => ("session.attention.clear", id),
+                AttentionCommand::Raise { id } => ("session.attention.raise", id),
+            };
+            print_json(&client.call(method, &IdParams { id }).await?)?;
         }
         Command::Rpc { method, params } => {
             let params: serde_json::Value = serde_json::from_str(&params)?;
