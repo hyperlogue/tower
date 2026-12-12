@@ -980,7 +980,8 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     );
     f.write(&unknown, b"{\"type\":\"summary\"}\n");
     f.write(&recent, cwd("secret").as_bytes());
-    // Antigravity names a session's directory in an index that forgets.
+    // Antigravity names a session's directory in an index that forgets,
+    // or else in its summaries, or nowhere.
     let brain = |n: u32| {
         format!(
             ".gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript_full.jsonl",
@@ -989,6 +990,17 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     };
     f.write(&brain(9), b"secret step\n");
     f.write(&brain(10), b"step\n");
+    f.write(&brain(11), b"summarized secret step\n");
+    rusqlite::Connection::open(f.home(".gemini/antigravity-cli/conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id TEXT \
+             PRIMARY KEY,workspace_uris TEXT NOT NULL); INSERT INTO conversation_summaries \
+             VALUES('{}','[\"file://{}/secret/below\"]')",
+            session(11),
+            home.display()
+        ))
+        .unwrap();
     f.write(
         ".gemini/antigravity-cli/history.jsonl",
         format!(
@@ -1004,6 +1016,7 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     f.append(&secret, b"more\n");
     f.append(&recent, b"more\n");
     f.append(&brain(9), b"more\n");
+    f.append(&brain(11), b"more\n");
     f.append(&open, b"more\n");
     eventually("the open session is followed", || peer.uploaded() == 7).await;
     settle().await;
@@ -1011,7 +1024,7 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     let files = peer.files.lock().unwrap();
     assert_eq!(files.len(), 6);
     assert!(files.keys().all(|(_, path)| {
-        [session(6), session(7), session(8), session(9)]
+        [session(6), session(7), session(8), session(9), session(11)]
             .iter()
             .all(|id| !path.contains(id))
     }));

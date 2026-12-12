@@ -311,8 +311,8 @@ impl Local {
         }
         match self.cwd(harness, session, path, relative) {
             Some(cwd) => !self.exclusions.cover(&cwd),
-            // Antigravity's index forgets old conversations, and nothing
-            // else says where one ran.
+            // Antigravity records no directory for some conversations,
+            // and nothing else says where one ran.
             None => harness == Harness::Antigravity.id(),
         }
     }

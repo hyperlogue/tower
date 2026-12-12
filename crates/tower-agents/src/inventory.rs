@@ -215,7 +215,8 @@ pub fn session_files_root(h: Harness, env: &Environment) -> Option<(PathBuf, &'s
     }
 }
 /// The working directory a session was started in: Claude Code and Codex
-/// record it in the session's `log`, Antigravity in its conversation index.
+/// record it in the session's `log`, Antigravity in its conversation index
+/// or, for a conversation that index does not name, in its summaries.
 pub fn session_cwd(h: Harness, env: &Environment, id: &str, log: &Path) -> Option<String> {
     let mut scan = Scan {
         h,
@@ -234,10 +235,66 @@ pub fn session_cwd(h: Harness, env: &Environment, id: &str, log: &Path) -> Optio
         Harness::ClaudeCode => recorded(scan.records(log, false), "/cwd")
             .or_else(|| recorded(scan.records(log, true), "/cwd")),
         Harness::Codex => recorded(scan.records(log, false), "/payload/cwd"),
-        Harness::Antigravity => antigravity_workspaces(&mut scan, &roots(h, env)?.0).remove(id),
+        Harness::Antigravity => {
+            let root = roots(h, env)?.0;
+            antigravity_workspaces(&mut scan, &root)
+                .remove(id)
+                .filter(|cwd| Path::new(cwd).is_absolute())
+                .or_else(|| antigravity_summary_workspace(&mut scan, &root, id))
+        }
         _ => None,
     }?;
     Path::new(&cwd).is_absolute().then_some(cwd)
+}
+/// The first directory of this machine that Antigravity's summaries name
+/// for a conversation. The database is a running Antigravity's own: it is
+/// only read, and whatever keeps it from being read means no answer.
+fn antigravity_summary_workspace(scan: &mut Scan, root: &Path, id: &str) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let path = root.join("conversation_summaries.db");
+    if !native_id(id) || !scan.available() || !path.is_file() {
+        return None;
+    }
+    let read = || -> rusqlite::Result<Option<String>> {
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_millis(25))?;
+        conn.query_row(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?1 AND \
+             length(workspace_uris)<=?2",
+            (id, WINDOW as i64),
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    let uris = read().ok()??;
+    scan.entries += 1;
+    scan.bytes += uris.len();
+    let uris: Vec<Value> = serde_json::from_str(&uris).ok()?;
+    uris.iter().filter_map(Value::as_str).find_map(local_path)
+}
+/// The absolute path that a `file:` URI names on this machine.
+fn local_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let escaped = rest
+        .split(['?', '#'])
+        .next()
+        .filter(|path| path.starts_with('/'))?;
+    let mut bytes = Vec::with_capacity(escaped.len());
+    let mut escaped = escaped.bytes();
+    while let Some(byte) = escaped.next() {
+        bytes.push(if byte == b'%' {
+            let digit = |byte: Option<u8>| char::from(byte?).to_digit(16);
+            (digit(escaped.next())? * 16 + digit(escaped.next())?) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(bytes)
+        .ok()
+        .filter(|path| !path.contains('\0'))?;
+    let trimmed = path.trim_end_matches('/');
+    Some(if trimmed.is_empty() { "/" } else { trimmed }.to_owned())
 }
 /// Antigravity's working directory for each conversation it still lists.
 fn antigravity_workspaces(scan: &mut Scan, root: &Path) -> BTreeMap<String, String> {
@@ -984,6 +1041,129 @@ mod tests {
             ),
             None
         );
+    }
+    #[test]
+    fn antigravity_summaries_name_the_directory_its_index_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let native = r.join(".gemini/antigravity-cli");
+        write(
+            r,
+            ".gemini/antigravity-cli/history.jsonl",
+            "{\"conversationId\":\"listed\",\"workspace\":\"/work/index\"}\n",
+        );
+        let env = Environment::from([("HOME".into(), r.to_string_lossy().into_owned())]);
+        let cwd = |id: &str| session_cwd(Harness::Antigravity, &env, id, Path::new(""));
+        assert_eq!(cwd("summarized"), None);
+
+        let path = native.join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id TEXT \
+             PRIMARY KEY,title TEXT NOT NULL DEFAULT '',workspace_uris TEXT NOT NULL);",
+        )
+        .unwrap();
+        for (id, uris) in [
+            ("listed", r#"["file:///work/summary"]"#),
+            ("summarized", r#"["file:///work/a%20b/"]"#),
+            (
+                "second",
+                r#"["vscode-remote://host/x","file:///work/second?x#y"]"#,
+            ),
+            ("here", r#"["file://localhost/work/here"]"#),
+            ("root", r#"["file:///"]"#),
+            ("elsewhere", r#"["file://host/share"]"#),
+            ("relative", r#"["file://work"]"#),
+            ("escape", r#"["file:///work/%zz"]"#),
+            ("bytes", r#"["file:///work/%ff"]"#),
+            ("empty", ""),
+            ("none", "[]"),
+            ("text", r#""file:///work/text""#),
+        ] {
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES(?1,'',?2)",
+                [id, uris],
+            )
+            .unwrap();
+        }
+        let long = format!(r#"["file:///{}"]"#, "x".repeat(WINDOW));
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES('long','',?1)",
+            [long],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES('blob','',x'5b5d')",
+            [],
+        )
+        .unwrap();
+
+        // The index Tower has always read is believed first.
+        assert_eq!(cwd("listed").as_deref(), Some("/work/index"));
+        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        assert_eq!(cwd("second").as_deref(), Some("/work/second"));
+        assert_eq!(cwd("here").as_deref(), Some("/work/here"));
+        assert_eq!(cwd("root").as_deref(), Some("/"));
+        for unknown in [
+            "elsewhere",
+            "relative",
+            "escape",
+            "bytes",
+            "empty",
+            "none",
+            "text",
+            "long",
+            "blob",
+            "missing",
+            "../listed",
+        ] {
+            assert_eq!(cwd(unknown), None, "{unknown}");
+        }
+
+        // Reading leaves Antigravity's database as it was: beside a writer,
+        // and alone with a log that was never folded into the database.
+        let files = || {
+            let wal = native.join("conversation_summaries.db-wal");
+            (std::fs::read(&path).unwrap(), std::fs::read(wal).unwrap())
+        };
+        let before = files();
+        assert!(!before.1.is_empty());
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE conversation_summaries SET title='written'")
+            .unwrap();
+        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(files(), before);
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(files(), before);
+        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        assert_eq!(files(), before);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+
+        // A database that cannot be read, or is not what was expected,
+        // names nothing.
+        db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(cwd("summarized"), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        db.execute_batch(
+            "ROLLBACK; ALTER TABLE conversation_summaries RENAME COLUMN workspace_uris TO other",
+        )
+        .unwrap();
+        assert_eq!(cwd("summarized"), None);
+        drop(db);
+        std::fs::write(&path, "not a database").unwrap();
+        assert_eq!(cwd("summarized"), None);
+        assert_eq!(cwd("listed").as_deref(), Some("/work/index"));
     }
     #[test]
     fn duplicate_native_ids_are_not_resolved_arbitrarily() {
