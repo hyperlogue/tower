@@ -8,7 +8,6 @@ CREATE TABLE IF NOT EXISTS transcript_sync (
     native_session_id TEXT NOT NULL,
     relative_path TEXT NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('log','state')),
-    device INTEGER NOT NULL,
     inode INTEGER NOT NULL,
     head_sha256 BLOB,
     generation INTEGER NOT NULL,

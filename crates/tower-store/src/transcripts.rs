@@ -27,7 +27,6 @@ pub struct TranscriptFile {
     pub relative_path: String,
     /// Rewritten and uploaded whole, rather than appended to.
     pub whole: bool,
-    pub device: u64,
     pub inode: u64,
     /// Digest of the uploaded bytes among the file's first 4 KiB.
     pub head_sha256: Option<Vec<u8>>,
@@ -53,7 +52,7 @@ impl Store {
         let conn = self.lock()?;
         conn.execute("DELETE FROM transcript_sync WHERE remote<>?1", [remote])?;
         let mut rows = conn.prepare_cached(
-            "SELECT path,harness,native_session_id,relative_path,kind,device,inode,head_sha256,\
+            "SELECT path,harness,native_session_id,relative_path,kind,inode,head_sha256,\
              generation,offset,size,mtime,state FROM transcript_sync ORDER BY path",
         )?;
         Ok(rows
@@ -64,14 +63,13 @@ impl Store {
                     native_session_id: r.get(2)?,
                     relative_path: r.get(3)?,
                     whole: r.get::<_, String>(4)? == "state",
-                    device: r.get::<_, i64>(5)? as u64,
-                    inode: r.get::<_, i64>(6)? as u64,
-                    head_sha256: r.get(7)?,
-                    generation: r.get::<_, i64>(8)? as u64,
-                    offset: r.get::<_, i64>(9)? as u64,
-                    size: r.get::<_, i64>(10)? as u64,
-                    mtime: r.get::<_, i64>(11)? as u64,
-                    state: match r.get::<_, String>(12)?.as_str() {
+                    inode: r.get::<_, i64>(5)? as u64,
+                    head_sha256: r.get(6)?,
+                    generation: r.get::<_, i64>(7)? as u64,
+                    offset: r.get::<_, i64>(8)? as u64,
+                    size: r.get::<_, i64>(9)? as u64,
+                    mtime: r.get::<_, i64>(10)? as u64,
+                    state: match r.get::<_, String>(11)?.as_str() {
                         "deleted" => TranscriptState::Deleted,
                         "skipped" => TranscriptState::Skipped,
                         _ => TranscriptState::Active,
@@ -95,8 +93,8 @@ impl Store {
         for f in files {
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO transcript_sync(path,remote,harness,native_session_id,\
-                 relative_path,kind,device,inode,head_sha256,generation,offset,size,mtime,state,\
-                 updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                 relative_path,kind,inode,head_sha256,generation,offset,size,mtime,state,\
+                 updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             )?
             .execute(params![
                 f.path,
@@ -105,7 +103,6 @@ impl Store {
                 f.native_session_id,
                 f.relative_path,
                 if f.whole { "state" } else { "log" },
-                f.device as i64,
                 f.inode as i64,
                 f.head_sha256,
                 f.generation as i64,
