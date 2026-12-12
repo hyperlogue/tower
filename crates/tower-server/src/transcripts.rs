@@ -5,7 +5,7 @@ mod files;
 mod remote;
 #[cfg(test)]
 mod tests;
-use files::{Checked, Found, Local, Prepared};
+use files::{Checked, Found, Listing, Local, Prepared};
 use remote::{Failure, Link, Receipt, Stored};
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +23,7 @@ use tokio::{
     time::Instant,
 };
 use tower_allgather::transcripts::{HEAD_BYTES, STATUS_MAX_SESSIONS};
-use tower_store::{Store, TranscriptFile, TranscriptIssue, TranscriptState};
+use tower_store::{Store, TranscriptFile, TranscriptIssue, TranscriptProblem, TranscriptState};
 
 #[derive(Clone, Copy)]
 struct Pace {
@@ -47,6 +47,9 @@ struct Pace {
     report_gap: Duration,
     /// and no further apart than this.
     report_beat: Duration,
+    /// Antigravity's list of conversations is read no more often than this
+    /// while it keeps changing.
+    list_gap: Duration,
 }
 const PACE: Pace = Pace {
     quiet: Duration::from_secs(2),
@@ -60,12 +63,14 @@ const PACE: Pace = Pace {
     audit_rate: 32 * 1024 * 1024,
     report_gap: Duration::from_secs(30),
     report_beat: Duration::from_secs(300),
+    list_gap: Duration::from_secs(1),
 };
 const UPLOADS: usize = 2;
 /// Uploaded bytes one request has read against the server's digests, after
 /// which no further file joins it.
 const AUDIT_BATCH: u64 = 64 * 1024 * 1024;
-/// Failed uploads in a row that make a file's trouble worth telling.
+/// Failures in a row that make trouble worth telling: a file's uploads, or
+/// readings of Antigravity's list of conversations.
 const FAILURES: u32 = 3;
 const ISSUES: usize = 50;
 /// How long a rewritten file stays listed once it has been sent again.
@@ -116,7 +121,11 @@ struct Shared {
     commands: mpsc::Sender<Command>,
     seat: Mutex<Option<mpsc::Receiver<Command>>>,
     state: Arc<AtomicU8>,
+    standing: Standing,
 }
+/// A problem that is not one file's: Antigravity's list of conversations
+/// cannot be read.
+type Standing = Arc<Mutex<Option<TranscriptProblem>>>;
 /// How the rest of the daemon reaches the syncer.
 #[derive(Clone)]
 pub(crate) struct Control(Arc<Shared>);
@@ -146,6 +155,7 @@ impl Control {
             commands,
             seat: Mutex::new(Some(seat)),
             state: Arc::default(),
+            standing: Arc::default(),
         }))
     }
     pub(crate) fn connect(&self, origin: String, key: String) -> Connected {
@@ -163,6 +173,9 @@ impl Control {
     pub(crate) fn state(&self) -> State {
         State::ALL[usize::from(self.0.state.load(Ordering::Relaxed)) % State::ALL.len()]
     }
+    pub(crate) fn standing(&self) -> Option<TranscriptProblem> {
+        standing(&self.0.standing).clone()
+    }
     /// Starts tracking files modified since `since`, in epoch milliseconds,
     /// or within the configured lookback.
     pub(crate) async fn backfill(&self, since: Option<u64>) -> Result<Added, String> {
@@ -177,16 +190,29 @@ impl Control {
     }
 }
 
+fn standing(standing: &Standing) -> std::sync::MutexGuard<'_, Option<TranscriptProblem>> {
+    standing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 /// The server the cursors belong to, and what it and the owner are told of
 /// the mirroring.
-pub(crate) fn health(store: &Store, state: State) -> tower_store::Result<(Option<String>, Value)> {
+pub(crate) fn health(
+    store: &Store,
+    state: State,
+    standing: Option<TranscriptProblem>,
+) -> tower_store::Result<(Option<String>, Value)> {
     // A machine that mirrors nothing says nothing of its files.
-    let (remote, counts, problems) = if state == State::Disabled {
+    let (remote, counts, mut problems) = if state == State::Disabled {
         Default::default()
     } else {
         let (remote, counts) = store.transcript_counts()?;
         (remote, counts, store.transcript_problems()?)
     };
+    if state != State::Disabled {
+        problems.extend(standing);
+        problems.sort_by_key(|problem| std::cmp::Reverse(problem.issue.at));
+    }
     let now = now_ms();
     let mut issues = problems
         .into_iter()
@@ -234,7 +260,9 @@ async fn decline(
 ) {
     loop {
         let connected = link.borrow_and_update().clone();
-        if let (Some(connected), Ok((_, health))) = (&connected, health(&store, State::Disabled)) {
+        if let (Some(connected), Ok((_, health))) =
+            (&connected, health(&store, State::Disabled, None))
+        {
             let _ = remote::health(&client, connected, &health).await;
         }
         tokio::select! {
@@ -316,6 +344,9 @@ fn launch(
         budget: Instant::now(),
         audit_after: Instant::now(),
         state: control.0.state.clone(),
+        standing: control.0.standing.clone(),
+        relist: None,
+        unlisted: 0,
         reports: Reports::new(),
         refused: BTreeSet::new(),
         notify,
@@ -336,6 +367,17 @@ enum Compared {
     /// Not since it was asked for, which holds for a file with nothing to send too.
     Owed,
     Yes,
+}
+fn issue(kind: &str, detail: &str) -> TranscriptIssue {
+    TranscriptIssue {
+        kind: kind.to_owned(),
+        detail: detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(250)
+            .collect(),
+        at: now_ms(),
+    }
 }
 struct Tracked {
     row: TranscriptFile,
@@ -392,15 +434,7 @@ impl Tracked {
     fn flag(&mut self, kind: &str, detail: &str) {
         let known = |issue: &TranscriptIssue| issue.kind == kind && kind != MISMATCH;
         if !self.row.issue.as_ref().is_some_and(known) {
-            self.row.issue = Some(TranscriptIssue {
-                kind: kind.to_owned(),
-                detail: detail
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(250)
-                    .collect(),
-                at: now_ms(),
-            });
+            self.row.issue = Some(issue(kind, detail));
         }
     }
     /// Drops an issue that a success has answered.
@@ -491,7 +525,12 @@ impl Reports {
         }
     }
 }
-type Changes = (usize, Option<BTreeSet<PathBuf>>);
+enum Event {
+    /// Paths changed below a harness's directory, or any of them may have.
+    Changed(usize, Option<BTreeSet<PathBuf>>),
+    /// Antigravity's list of conversations may have changed.
+    Listed,
+}
 
 struct Syncer {
     paths: tower_pal::Paths,
@@ -518,11 +557,16 @@ struct Syncer {
     /// When files may next be read against the server's digests.
     audit_after: Instant,
     state: Arc<AtomicU8>,
+    standing: Standing,
+    /// When a list of conversations that could not be read is tried again,
+    /// and how many readings in a row have failed.
+    relist: Option<Instant>,
+    unlisted: u32,
     reports: Reports,
     /// Harnesses the connected server mirrors nothing for.
     refused: BTreeSet<String>,
-    notify: mpsc::UnboundedSender<Changes>,
-    events: mpsc::UnboundedReceiver<Changes>,
+    notify: mpsc::UnboundedSender<Event>,
+    events: mpsc::UnboundedReceiver<Event>,
     watchers: JoinSet<()>,
     followed: Vec<watch::Sender<BTreeSet<PathBuf>>>,
 }
@@ -538,7 +582,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 async fn watch(
     index: usize,
     directory: PathBuf,
-    notify: mpsc::UnboundedSender<Changes>,
+    notify: mpsc::UnboundedSender<Event>,
     mut followed: watch::Receiver<BTreeSet<PathBuf>>,
 ) {
     let mut watch = if crate::discovery::appear(&directory, "Session files").await {
@@ -554,7 +598,7 @@ async fn watch(
         if changed
             .as_ref()
             .is_none_or(|paths: &BTreeSet<PathBuf>| !paths.is_empty())
-            && notify.send((index, changed)).is_err()
+            && notify.send(Event::Changed(index, changed)).is_err()
         {
             return;
         }
@@ -567,6 +611,28 @@ async fn watch(
                 Some(watch.follow(followed.borrow_and_update().clone()))
             }
         };
+    }
+}
+
+/// Reports that Antigravity's list of conversations may have changed, once
+/// each `gap` while its database keeps being written.
+async fn watch_list(files: [PathBuf; 2], notify: mpsc::UnboundedSender<Event>, gap: Duration) {
+    let Some(directory) = files[0].parent() else {
+        return;
+    };
+    if !crate::discovery::appear(directory, "Antigravity conversations").await {
+        return;
+    }
+    let mut watch = match tower_pal::FileWatch::new(&files) {
+        Ok(watch) => watch,
+        Err(error) => {
+            eprintln!("tower: Antigravity conversations are unobservable: {error}");
+            return;
+        }
+    };
+    while notify.send(Event::Listed).is_ok() {
+        watch.changed().await;
+        tokio::time::sleep(gap).await;
     }
 }
 
@@ -651,7 +717,11 @@ impl Syncer {
                         let _ = reply.send(self.backfill(since).await);
                     }
                 },
-                Some((index, changed)) = self.events.recv() => self.changed(index, changed).await,
+                Some(event) = self.events.recv() => match event {
+                    Event::Changed(index, changed) => self.changed(index, changed).await,
+                    Event::Listed => self.relist().await,
+                },
+                () = crate::sleep_until(self.relist) => self.relist().await,
                 Some(done) = self.work.join_next(), if !self.work.is_empty() => {
                     if let Ok((epoch, done)) = done && epoch == self.epoch {
                         self.done(done).await;
@@ -693,32 +763,35 @@ impl Syncer {
             .await
             .ok_or("cursor storage stopped")?
             .map_err(|error| error.to_string())?;
+        // Antigravity's sessions are the ones it lists, and those mirrored
+        // before. What an exclusion covers by now is mirrored no further.
+        let local = self.local.clone();
+        let (rows, listing, excluded) = blocking(move || {
+            let antigravity = tower_agents::Harness::Antigravity.id();
+            local.keep(
+                rows.iter()
+                    .filter(|row| row.harness == antigravity)
+                    .map(|row| row.native_session_id.clone()),
+            );
+            let listing = local.list();
+            let excluded = local.excluded(&rows);
+            (rows, listing, excluded)
+        })
+        .await
+        .ok_or("session files cannot be looked at")?;
         self.remote = Some(origin.to_owned());
         self.files = rows
             .into_iter()
             .map(|row| (row.path.clone(), Tracked::new(row)))
             .collect();
-        if self.local.selective() {
-            let local = self.local.clone();
-            let rows = self.files.values().map(|file| file.row.clone()).collect();
-            let excluded = blocking(move || {
-                let mut rows: Vec<TranscriptFile> = rows;
-                rows.retain(|row| {
-                    !local.admits(
-                        &row.harness,
-                        &row.native_session_id,
-                        &row.path,
-                        &row.relative_path,
-                    )
-                });
-                rows.into_iter().map(|row| row.path).collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default();
-            self.forget(excluded).await;
-        }
+        self.forget(excluded).await;
+        self.listed(listing).await;
         // Each watcher's first report has its root walked.
         if self.followed.is_empty() {
+            if let Some(files) = self.local.list_files() {
+                self.watchers
+                    .spawn(watch_list(files, self.notify.clone(), self.pace.list_gap));
+            }
             for (index, directory) in self.local.directories().into_iter().enumerate() {
                 let (follow, followed) = watch::channel(BTreeSet::new());
                 self.followed.push(follow);
@@ -785,12 +858,85 @@ impl Syncer {
         }
         self.save(&[], paths).await;
     }
+    /// Reads Antigravity's list of conversations if it has changed, and
+    /// takes in the files of sessions it lists for the first time.
+    async fn relist(&mut self) {
+        self.relist = None;
+        let local = self.local.clone();
+        let Some((listing, found)) = blocking(move || {
+            let listing = local.list();
+            let found = local.files_of(&listing.fresh);
+            (listing, found)
+        })
+        .await
+        else {
+            return;
+        };
+        self.listed(listing).await;
+        self.absorb(found, Some(self.recent())).await;
+        self.follow();
+    }
+    /// Takes in what a reading of Antigravity's list of conversations found.
+    async fn listed(&mut self, listing: Listing) {
+        // A reading may fail only because Antigravity was writing, so the
+        // first failures are tried again soon and said to nobody.
+        self.unlisted = match listing.trouble {
+            Some(_) => self.unlisted.saturating_add(1),
+            None => 0,
+        };
+        let lasting = self.unlisted >= FAILURES;
+        self.relist = listing.trouble.as_ref().map(|_| {
+            let wait = if lasting {
+                self.pace.rest
+            } else {
+                self.pace.quiet
+            };
+            Instant::now() + wait
+        });
+        {
+            let mut standing = standing(&self.standing);
+            let raised = lasting && standing.is_none();
+            if raised || (self.unlisted == 0 && standing.is_some()) {
+                self.reports.stale = true;
+                *standing = listing
+                    .trouble
+                    .filter(|_| raised)
+                    .map(|trouble| TranscriptProblem {
+                        harness: tower_agents::Harness::Antigravity.id().to_owned(),
+                        relative_path: files::LIST.to_owned(),
+                        pending: true,
+                        issue: issue(UNREADABLE, &trouble),
+                    });
+            }
+        }
+        // A session that turns out to have run where an exclusion covers
+        // is mirrored no further.
+        if self.local.selective() && !listing.moved.is_empty() {
+            let moved = listing.moved.into_iter().collect::<BTreeSet<_>>();
+            let antigravity = tower_agents::Harness::Antigravity.id();
+            let rows = self
+                .files
+                .values()
+                .map(|file| &file.row)
+                .filter(|row| row.harness == antigravity && moved.contains(&row.native_session_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            let local = self.local.clone();
+            let excluded = blocking(move || local.excluded(&rows))
+                .await
+                .unwrap_or_default();
+            self.forget(excluded).await;
+        }
+    }
     /// Walks the session files of one root, or of all: tracked files are
     /// looked at again, files modified since `since` become tracked, and
     /// cursors of files that are gone are dropped.
     async fn survey(&mut self, only: Option<usize>, since: u64) -> Added {
         let local = self.local.clone();
-        let survey = blocking(move || local.scan(only)).await.unwrap_or_default();
+        let mut survey = blocking(move || local.scan(only)).await.unwrap_or_default();
+        if let Some(listing) = survey.listing.take() {
+            self.listed(listing).await;
+        }
         let seen = survey
             .found
             .iter()
@@ -1067,8 +1213,9 @@ impl Syncer {
             link.clone(),
             self.epoch,
         );
+        let standing = standing(&self.standing).clone();
         self.work.spawn(async move {
-            let health = blocking(move || health(&store, state)).await;
+            let health = blocking(move || health(&store, state, standing)).await;
             let reported = match health {
                 Some(Ok((_, health))) if told.as_ref() == Some(&health) => Ok(None),
                 Some(Ok((_, health))) => remote::health(&client, &link, &health)

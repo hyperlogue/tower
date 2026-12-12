@@ -358,6 +358,7 @@ const QUICK: Pace = Pace {
     audit_rate: 1024 * 1024 * 1024,
     report_gap: Duration::from_millis(100),
     report_beat: Duration::from_millis(1500),
+    list_gap: Duration::from_millis(50),
 };
 /// Reads uploaded bytes again soon after a log has gone quiet.
 const AUDITING: Pace = Pace {
@@ -1028,14 +1029,178 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     eventually("the open session is followed", || peer.uploaded() == 7).await;
     settle().await;
     assert_eq!(peer.uploaded(), 7);
-    let files = peer.files.lock().unwrap();
-    assert_eq!(files.len(), 6);
-    assert!(files.keys().all(|(_, path)| {
-        [session(6), session(7), session(8), session(9), session(11)]
-            .iter()
-            .all(|id| !path.contains(id))
-    }));
+    {
+        let files = peer.files.lock().unwrap();
+        assert_eq!(files.len(), 6);
+        assert!(files.keys().all(|(_, path)| {
+            [session(6), session(7), session(8), session(9), session(11)]
+                .iter()
+                .all(|id| !path.contains(id))
+        }));
+    }
     assert!(f.cursor(&recent).is_none() && f.cursor(&secret).is_none());
+
+    // A session is left alone once Antigravity says where it ran, if that
+    // is an excluded directory.
+    assert!(f.cursor(&brain(10)).is_some());
+    listed
+        .execute(
+            "UPDATE conversation_summaries SET workspace_uris=?2 WHERE conversation_id=?1",
+            [session(10), below("secret/late")],
+        )
+        .unwrap();
+    eventually("the session is left alone", || {
+        f.cursor(&brain(10)).is_none()
+    })
+    .await;
+    f.append(&brain(10), b"more\n");
+    settle().await;
+    assert_eq!(peer.uploaded(), 7);
+}
+
+#[tokio::test]
+async fn antigravity_sessions_are_the_conversations_its_database_lists() {
+    let mut f = Fixture::new();
+    let (peer, origin) = serve().await;
+    let session = |n: u32| format!("{n:08}-2222-4333-8444-555555555555");
+    let log = |n: u32| {
+        format!(
+            "brain/{}/.system_generated/logs/transcript_full.jsonl",
+            session(n)
+        )
+    };
+    let local = |n: u32| format!(".gemini/antigravity-cli/{}", log(n));
+    let stored = |n: u32| peer.stored("antigravity", &log(n));
+    for n in 1..=6 {
+        f.write(&local(n), format!("step of {n}\n").as_bytes());
+    }
+    let db = f.summaries();
+    list(&db, &session(1), r#"["file:///work/one"]"#, "");
+    // One ran nowhere that is recorded, and another was started by the first.
+    list(&db, &session(2), "", "");
+    list(&db, &session(3), r#"["file:///work/one"]"#, &session(1));
+    let connection = f.control.connect(origin.clone(), KEY.into());
+    eventually("the listed sessions are stored", || peer.uploaded() == 3).await;
+    settle().await;
+    assert_eq!(peer.uploaded(), 3);
+    for n in 1..=3 {
+        assert_eq!(stored(n).unwrap(), format!("step of {n}\n").as_bytes());
+    }
+    {
+        let files = peer.files.lock().unwrap();
+        let cwd = |n: u32| files[&("antigravity".to_owned(), log(n))].cwd.clone();
+        assert_eq!(cwd(1).as_deref(), Some("%2Fwork%2Fone"));
+        assert_eq!(cwd(2), None);
+    }
+
+    // Files that no conversation is listed for are nobody's session, until
+    // Antigravity lists one, which it may do after writing them.
+    f.append(&local(4), b"more\n");
+    f.append(&local(5), b"more\n");
+    settle().await;
+    assert_eq!(peer.uploaded(), 3);
+    assert!(f.cursor(&local(4)).is_none() && f.cursor(&local(5)).is_none());
+    let asked = Instant::now();
+    list(&db, &session(5), r#"["file:///work/five"]"#, "");
+    eventually("the newly listed session is stored", || {
+        stored(5).is_some_and(|stored| stored == b"step of 5\nmore\n")
+    })
+    .await;
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert_eq!(stored(4), None);
+
+    // While the list cannot be read, the sessions known from it go on and
+    // no other is found. The owner is told, and nothing is taken for gone.
+    db.execute_batch("ALTER TABLE conversation_summaries RENAME COLUMN workspace_uris TO other")
+        .unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries(conversation_id,last_modified_time,other) \
+         VALUES(?1,'2026-12-01','[]')",
+        [session(6)],
+    )
+    .unwrap();
+    let unreadable = [(
+        "unreadable".to_owned(),
+        "conversation_summaries.db".to_owned(),
+    )];
+    eventually("the owner is told", || peer.issues() == unreadable).await;
+    let told = peer.told().unwrap();
+    assert_eq!(told["issues"][0]["harness"], "antigravity");
+    assert!(
+        told["issues"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no such column")
+    );
+    assert_eq!(
+        health(&f.store, f.control.state(), f.control.standing())
+            .unwrap()
+            .1["issues"],
+        told["issues"]
+    );
+    f.append(&local(1), b"more\n");
+    eventually("a known session goes on", || {
+        stored(1).unwrap() == b"step of 1\nmore\n"
+    })
+    .await;
+    settle().await;
+    assert_eq!(stored(6), None);
+    assert_eq!(f.counts().tracked, 4);
+    db.execute_batch("ALTER TABLE conversation_summaries RENAME COLUMN other TO workspace_uris")
+        .unwrap();
+    eventually("the issue is withdrawn", || {
+        peer.told().is_some() && peer.issues().is_empty()
+    })
+    .await;
+    eventually("the session listed meanwhile is stored", || {
+        stored(6).is_some()
+    })
+    .await;
+
+    // A conversation that is no longer listed is not a deleted one.
+    db.execute(
+        "DELETE FROM conversation_summaries WHERE conversation_id=?1",
+        [session(2)],
+    )
+    .unwrap();
+    f.append(&local(2), b"more\n");
+    eventually("the unlisted session goes on", || {
+        stored(2).unwrap() == b"step of 2\nmore\n"
+    })
+    .await;
+    assert_eq!(f.counts().tracked, 5);
+
+    // A restart finds the same sessions, and leaves the database as it
+    // was: nothing of its log is folded in, and nothing is written.
+    drop(connection);
+    f.stop().await;
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    drop(db);
+    let home = f.paths.home.clone();
+    let files = || {
+        ["", "-wal"].map(|suffix| {
+            let name = format!(".gemini/antigravity-cli/conversation_summaries.db{suffix}");
+            std::fs::read(home.join(name)).unwrap()
+        })
+    };
+    let before = files();
+    assert!(!before[1].is_empty());
+    f.append(&local(2), b"again\n");
+    f.append(&local(4), b"again\n");
+    f.restart(Config::default()).await;
+    let _connection = f.control.connect(origin, KEY.into());
+    eventually("the unlisted session is still mirrored", || {
+        stored(2).unwrap() == b"step of 2\nmore\nagain\n"
+    })
+    .await;
+    settle().await;
+    assert_eq!(stored(4), None);
+    assert_eq!(f.counts().tracked, 5);
+    assert_eq!(files(), before);
 }
 
 #[tokio::test]
@@ -1249,7 +1414,7 @@ async fn the_server_is_told_how_the_mirroring_stands() {
     // The owner's command line says the same, and the server hears it
     // again after a while though nothing changed.
     assert_eq!(
-        health(&f.store, f.control.state()).unwrap().1,
+        health(&f.store, f.control.state(), None).unwrap().1,
         peer.told().unwrap()
     );
     let reports = peer.reports.lock().unwrap().len();

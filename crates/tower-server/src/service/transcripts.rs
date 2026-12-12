@@ -37,6 +37,7 @@ impl Service {
         peer: Peer,
         connected: bool,
         state: crate::transcripts::State,
+        standing: Option<tower_store::TranscriptProblem>,
     ) -> RpcResult<Value> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -44,7 +45,7 @@ impl Service {
         require(&self.actor(&request.context, peer)?, "admin")?;
         let _: Empty = params(&request.params)?;
         let (remote, mut health) =
-            crate::transcripts::health(&self.store, state).map_err(storage)?;
+            crate::transcripts::health(&self.store, state, standing).map_err(storage)?;
         health["enabled"] = self.allgather_config.transcripts.enabled.into();
         health["connected"] = connected.into();
         health["remote"] = remote.into();

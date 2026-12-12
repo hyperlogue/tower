@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tower_agents::Harness;
 use tower_allgather::transcripts::{Exclusions, HEAD_BYTES, Kind, STATE_MAX_BYTES, session_file};
@@ -52,6 +52,39 @@ pub(super) struct Survey {
     pub found: Vec<Found>,
     /// Harnesses whose directory was there to walk.
     pub walked: BTreeSet<&'static str>,
+    /// What Antigravity's list of conversations held, if it was looked at.
+    pub listing: Option<Listing>,
+}
+/// What a look at Antigravity's list of conversations found.
+#[derive(Default)]
+pub(super) struct Listing {
+    /// Why the list could not be read.
+    pub trouble: Option<String>,
+    /// Sessions listed for the first time.
+    pub fresh: Vec<String>,
+    /// Sessions whose working directory is newly known.
+    pub moved: Vec<String>,
+}
+/// Antigravity's list of conversations, as the owner is told of it.
+pub(super) const LIST: &str = "conversation_summaries.db";
+type Stamp = (u64, u64, Option<SystemTime>);
+/// The Antigravity sessions to mirror. Antigravity lists its conversations
+/// in a database, and a directory of files that it does not list is not a
+/// session.
+#[derive(Default)]
+struct Listed {
+    /// The database and its log as they stood when the list was read.
+    stamp: Option<[Option<Stamp>; 2]>,
+    /// Each listed session, and where it ran.
+    sessions: BTreeMap<String, Option<String>>,
+    /// Sessions mirrored before, which stay mirrored whatever the list
+    /// says now or whether it can be read.
+    kept: BTreeSet<String>,
+}
+impl Listed {
+    fn knows(&self, session: &str) -> bool {
+        self.sessions.contains_key(session) || self.kept.contains(session)
+    }
 }
 /// What to send for a file, and the cursor the bytes continue from.
 pub(super) struct Prepared {
@@ -84,6 +117,7 @@ pub(super) struct Local {
     exclusions: Exclusions,
     /// Working directories already looked up, by harness and session.
     cwds: Mutex<BTreeMap<(&'static str, String), String>>,
+    listed: Mutex<Listed>,
 }
 
 fn millis(metadata: &Metadata) -> u64 {
@@ -144,7 +178,73 @@ impl Local {
             environment,
             exclusions,
             cwds: Mutex::default(),
+            listed: Mutex::default(),
         }
+    }
+    fn listed(&self) -> std::sync::MutexGuard<'_, Listed> {
+        self.listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// The database in which Antigravity lists its conversations, and the
+    /// log beside it that holds what was written last.
+    pub(super) fn list_files(&self) -> Option<[PathBuf; 2]> {
+        let database = tower_agents::inventory::antigravity_summaries(&self.environment)?;
+        let mut log = database.clone().into_os_string();
+        log.push("-wal");
+        Some([database, log.into()])
+    }
+    /// Keeps mirroring `sessions` of Antigravity, which were mirrored before.
+    pub(super) fn keep(&self, sessions: impl IntoIterator<Item = String>) {
+        self.listed().kept = sessions.into_iter().collect();
+    }
+    /// Reads Antigravity's list of conversations again if its database has
+    /// changed since the last reading, or could not be read then.
+    pub(super) fn list(&self) -> Listing {
+        let mut listing = Listing::default();
+        let Some(files) = self.list_files() else {
+            return listing;
+        };
+        let stamp = files.map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some((
+                tower_pal::inode(&metadata),
+                metadata.len(),
+                metadata.modified().ok(),
+            ))
+        });
+        if self.listed().stamp == Some(stamp) {
+            return listing;
+        }
+        let conversations = tower_agents::inventory::antigravity_conversations(&self.environment);
+        let mut listed = self.listed();
+        match conversations {
+            Ok(conversations) => {
+                listed.stamp = Some(stamp);
+                // A conversation that is no longer listed stays known, and
+                // so does the directory of one that no longer names it.
+                for conversation in conversations {
+                    let (id, cwd) = (conversation.id, conversation.cwd);
+                    let Some(known) = listed.sessions.get_mut(&id) else {
+                        if cwd.is_some() {
+                            listing.moved.push(id.clone());
+                        }
+                        listing.fresh.push(id.clone());
+                        listed.sessions.insert(id, cwd);
+                        continue;
+                    };
+                    if cwd.is_some() && *known != cwd {
+                        *known = cwd;
+                        listing.moved.push(id);
+                    }
+                }
+            }
+            Err(trouble) => {
+                listed.stamp = None;
+                listing.trouble = Some(trouble);
+            }
+        }
+        listing
     }
     /// The directories whose changes matter, in the order `inspect` counts them.
     pub(super) fn directories(&self) -> Vec<PathBuf> {
@@ -173,6 +273,33 @@ impl Local {
             size: metadata.len(),
             mtime: millis(metadata),
         })
+    }
+    /// Walks the files of the Antigravity `sessions`.
+    fn sessions<'a>(
+        root: &Root,
+        directory: &Path,
+        sessions: impl IntoIterator<Item = &'a String>,
+        found: &mut Vec<Found>,
+    ) {
+        for session in sessions {
+            let below = directory.join(session);
+            if std::fs::symlink_metadata(&below).is_ok_and(|metadata| metadata.is_dir()) {
+                Self::walk(root, directory, &below, found);
+            }
+        }
+    }
+    /// The files of Antigravity `sessions` as they now stand.
+    pub(super) fn files_of(&self, sessions: &[String]) -> Vec<Found> {
+        let mut found = Vec::new();
+        if let Some(root) = self
+            .roots
+            .iter()
+            .find(|root| root.harness == Harness::Antigravity)
+            && let Ok(directory) = std::fs::canonicalize(root.directory())
+        {
+            Self::sessions(root, &directory, sessions, &mut found);
+        }
+        found
     }
     fn walk(root: &Root, directory: &Path, below: &Path, found: &mut Vec<Found>) {
         for entry in std::fs::read_dir(below).into_iter().flatten().flatten() {
@@ -207,9 +334,21 @@ impl Local {
             let Ok(directory) = std::fs::canonicalize(root.directory()) else {
                 continue;
             };
+            if root.harness == Harness::Antigravity {
+                survey.listing = Some(self.list());
+            }
             if std::fs::read_dir(&directory).is_ok() {
                 survey.walked.insert(root.harness.id());
-                Self::walk(root, &directory, &directory, &mut survey.found);
+                if root.harness == Harness::Antigravity {
+                    let known = {
+                        let listed = self.listed();
+                        let known = listed.sessions.keys().chain(&listed.kept);
+                        known.cloned().collect::<BTreeSet<_>>()
+                    };
+                    Self::sessions(root, &directory, &known, &mut survey.found);
+                } else {
+                    Self::walk(root, &directory, &directory, &mut survey.found);
+                }
             }
         }
         survey
@@ -255,6 +394,10 @@ impl Local {
                 _ => {}
             }
         }
+        if root.harness == Harness::Antigravity {
+            let listed = self.listed();
+            found.retain(|file| listed.knows(&file.session));
+        }
         (found, gone)
     }
     /// The tracked `paths` that no longer exist.
@@ -275,6 +418,9 @@ impl Local {
     }
     fn cwd(&self, harness: &str, session: &str, path: &str, relative: &str) -> Option<String> {
         let root = &self.roots[self.root_of(harness)?];
+        if root.harness == Harness::Antigravity {
+            return self.listed().sessions.get(session).cloned().flatten();
+        }
         let key = (root.harness.id(), session.to_owned());
         let known = |cwds: &Mutex<BTreeMap<_, String>>| {
             cwds.lock()
@@ -302,6 +448,23 @@ impl Local {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, cwd.clone());
         Some(cwd)
+    }
+    /// The paths of `rows` whose sessions an exclusion covers.
+    pub(super) fn excluded(&self, rows: &[TranscriptFile]) -> Vec<String> {
+        if !self.selective() {
+            return Vec::new();
+        }
+        rows.iter()
+            .filter(|row| {
+                !self.admits(
+                    &row.harness,
+                    &row.native_session_id,
+                    &row.path,
+                    &row.relative_path,
+                )
+            })
+            .map(|row| row.path.clone())
+            .collect()
     }
     /// Whether a file's session may be uploaded. While any directory is
     /// excluded, a session waits until its log says where it runs.

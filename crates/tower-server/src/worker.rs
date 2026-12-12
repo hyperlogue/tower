@@ -173,8 +173,9 @@ impl ServiceWorker {
         if request.method == "transcripts.status" {
             let connected = self.transcripts.connected();
             let state = self.transcripts.state();
+            let standing = self.transcripts.standing();
             return self
-                .execute(move |s| s.transcripts_status(&request, peer, connected, state))
+                .execute(move |s| s.transcripts_status(&request, peer, connected, state, standing))
                 .await;
         }
         let since = match self
