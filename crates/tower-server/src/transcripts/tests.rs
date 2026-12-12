@@ -950,6 +950,7 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     );
     assert_eq!(f.control.backfill(Some(0)).await, Ok(Added::default()));
     eventually("the oldest file is stored", || peer.uploaded() == 3).await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
 
     // An old file that is written again is followed without being asked for.
     drop(connection);
