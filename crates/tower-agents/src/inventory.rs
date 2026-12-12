@@ -12,6 +12,7 @@ const MAX_ENTRIES: usize = 50_000;
 const MAX_CANDIDATES: usize = 4096;
 const WINDOW: usize = 64 * 1024;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+const SUMMARIES: &str = "conversation_summaries.db";
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -23,6 +24,18 @@ pub struct Candidate {
     pub git_branch: Option<String>,
     pub updated_at: u64,
     pub namespace: Option<String>,
+}
+/// A conversation in Antigravity's summaries, which list every one it has.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Conversation {
+    pub id: String,
+    /// The first directory of this machine that it names.
+    pub cwd: Option<String>,
+    /// Whether another conversation started it.
+    pub child: bool,
+    pub title: Option<String>,
+    /// When Antigravity last changed it, in epoch milliseconds.
+    pub modified: u64,
 }
 #[derive(Clone, Debug, Default)]
 pub struct InventoryResult {
@@ -215,17 +228,9 @@ pub fn session_files_root(h: Harness, env: &Environment) -> Option<(PathBuf, &'s
     }
 }
 /// The working directory a session was started in: Claude Code and Codex
-/// record it in the session's `log`, Antigravity in its conversation index
-/// or, for a conversation that index does not name, in its summaries.
+/// record it in the session's `log`, Antigravity in its summaries.
 pub fn session_cwd(h: Harness, env: &Environment, id: &str, log: &Path) -> Option<String> {
-    let mut scan = Scan {
-        h,
-        entries: 0,
-        bytes: 0,
-        until: Instant::now() + Duration::from_secs(2),
-        truncated: false,
-        errors: Default::default(),
-    };
+    let mut scan = Scan::new(h, Instant::now() + Duration::from_secs(2));
     let recorded = |records: Vec<Value>, key: &str| {
         records
             .iter()
@@ -236,41 +241,88 @@ pub fn session_cwd(h: Harness, env: &Environment, id: &str, log: &Path) -> Optio
             .or_else(|| recorded(scan.records(log, true), "/cwd")),
         Harness::Codex => recorded(scan.records(log, false), "/payload/cwd"),
         Harness::Antigravity => {
-            let root = roots(h, env)?.0;
-            antigravity_workspaces(&mut scan, &root)
-                .remove(id)
-                .filter(|cwd| Path::new(cwd).is_absolute())
-                .or_else(|| antigravity_summary_workspace(&mut scan, &root, id))
+            conversations(&mut scan, &roots(h, env)?.0.join(SUMMARIES), Some(id))
+                .ok()?
+                .pop()?
+                .cwd
         }
         _ => None,
     }?;
     Path::new(&cwd).is_absolute().then_some(cwd)
 }
-/// The first directory of this machine that Antigravity's summaries name
-/// for a conversation. The database is a running Antigravity's own: it is
-/// only read, and whatever keeps it from being read means no answer.
-fn antigravity_summary_workspace(scan: &mut Scan, root: &Path, id: &str) -> Option<String> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
-    let path = root.join("conversation_summaries.db");
-    if !native_id(id) || !scan.available() || !path.is_file() {
-        return None;
-    }
-    let read = || -> rusqlite::Result<Option<String>> {
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(Duration::from_millis(25))?;
-        conn.query_row(
-            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?1 AND \
-             length(workspace_uris)<=?2",
-            (id, WINDOW as i64),
-            |r| r.get(0),
-        )
-        .optional()
+/// Where Antigravity keeps its summaries of conversations.
+pub fn antigravity_summaries(env: &Environment) -> Option<PathBuf> {
+    Some(roots(Harness::Antigravity, env)?.0.join(SUMMARIES))
+}
+/// The conversations Antigravity lists, newest first: none while it has no
+/// database, and an error that says why when the database cannot be read.
+pub fn antigravity_conversations(env: &Environment) -> Result<Vec<Conversation>, String> {
+    let Some(path) = antigravity_summaries(env) else {
+        return Ok(Vec::new());
     };
-    let uris = read().ok()??;
-    scan.entries += 1;
-    scan.bytes += uris.len();
-    let uris: Vec<Value> = serde_json::from_str(&uris).ok()?;
-    uris.iter().filter_map(Value::as_str).find_map(local_path)
+    let mut scan = Scan::new(
+        Harness::Antigravity,
+        Instant::now() + Duration::from_secs(2),
+    );
+    conversations(&mut scan, &path, None).map_err(|error| match error {
+        // The failure to open names the path, which is nobody else's to see.
+        rusqlite::Error::SqliteFailure(error, message) => message
+            .filter(|_| error.code != rusqlite::ErrorCode::CannotOpen)
+            .unwrap_or_else(|| rusqlite::ffi::code_to_str(error.extended_code).to_owned()),
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        error => error.to_string(),
+    })
+}
+/// Reads Antigravity's summaries of every conversation, or of `only` one.
+/// The database is a running Antigravity's own: it is only read, with no
+/// wait to speak of, and the summaries themselves are left where they are.
+fn conversations(
+    scan: &mut Scan,
+    path: &Path,
+    only: Option<&str>,
+) -> rusqlite::Result<Vec<Conversation>> {
+    use rusqlite::{Connection, OpenFlags};
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(25))?;
+    let mut query = conn.prepare(
+        "SELECT conversation_id,substr(title,1,800),CASE WHEN length(workspace_uris)<=?1 THEN \
+         workspace_uris END,parent_conversation_id<>'',CAST(strftime('%s',last_modified_time) AS \
+         INTEGER) FROM conversation_summaries WHERE ?2 IS NULL OR conversation_id=?2 ORDER BY \
+         last_modified_time DESC LIMIT ?3",
+    )?;
+    let mut rows = query.query((WINDOW as i64, only, MAX_ENTRIES as i64))?;
+    let mut listed = Vec::new();
+    while let Some(row) = rows.next()? {
+        if !scan.available() {
+            break;
+        }
+        scan.entries += 1;
+        let text = |column| {
+            row.get_ref(column)
+                .ok()
+                .and_then(|value| value.as_str().ok())
+        };
+        let Some(id) = text(0).filter(|id| native_id(id)) else {
+            continue;
+        };
+        let uris = text(2).unwrap_or_default();
+        scan.bytes += id.len() + uris.len();
+        listed.push(Conversation {
+            id: id.to_owned(),
+            cwd: serde_json::from_str::<Vec<Value>>(uris)
+                .ok()
+                .and_then(|uris| uris.iter().filter_map(Value::as_str).find_map(local_path)),
+            child: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            title: title(text(1).map(str::trim).filter(|title| !title.is_empty())),
+            modified: row
+                .get::<_, Option<i64>>(4)?
+                .map_or(0, |seconds| (seconds.max(0) as u64).saturating_mul(1000)),
+        });
+    }
+    Ok(listed)
 }
 /// The absolute path that a `file:` URI names on this machine.
 fn local_path(uri: &str) -> Option<String> {
@@ -296,29 +348,6 @@ fn local_path(uri: &str) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
     Some(if trimmed.is_empty() { "/" } else { trimmed }.to_owned())
 }
-/// Antigravity's working directory for each conversation it still lists.
-fn antigravity_workspaces(scan: &mut Scan, root: &Path) -> BTreeMap<String, String> {
-    let mut index = BTreeMap::new();
-    if let Some(Value::Object(map)) = scan.object(&root.join("cache/last_conversations.json")) {
-        for (cwd, id) in map {
-            if let Some(id) = id.as_str().filter(|id| native_id(id)) {
-                index.insert(id.to_owned(), cwd);
-            }
-        }
-    }
-    let history = root.join("history.jsonl");
-    if std::fs::metadata(&history).is_ok_and(|m| m.len() > WINDOW as u64) {
-        scan.truncated = true;
-    }
-    for row in scan.records(&history, true) {
-        if let (Some(id), Some(cwd)) = (string(&row, "/conversationId"), string(&row, "/workspace"))
-            && native_id(id)
-        {
-            index.insert(id.to_owned(), cwd.to_owned());
-        }
-    }
-    index
-}
 struct Scan {
     h: Harness,
     entries: usize,
@@ -328,6 +357,16 @@ struct Scan {
     errors: HashSet<String>,
 }
 impl Scan {
+    fn new(h: Harness, until: Instant) -> Self {
+        Self {
+            h,
+            entries: 0,
+            bytes: 0,
+            until,
+            truncated: false,
+            errors: Default::default(),
+        }
+    }
     fn available(&mut self) -> bool {
         if self.entries >= MAX_ENTRIES || self.bytes >= MAX_BYTES || Instant::now() >= self.until {
             self.truncated = true;
@@ -517,16 +556,10 @@ fn scan(h: Harness, env: &Environment, budget: Instant, include_details: bool) -
             ..Default::default()
         };
     }
-    let mut scan = Scan {
-        h,
-        entries: 0,
-        bytes: 0,
-        until: (Instant::now() + Duration::from_secs(2)).min(budget),
-        truncated: false,
-        errors: Default::default(),
-    };
+    let mut scan = Scan::new(h, (Instant::now() + Duration::from_secs(2)).min(budget));
     let mut files = Vec::new();
     let mut index = BTreeMap::new();
+    let mut out = Vec::new();
     if h == Harness::Kimi {
         let index_path = root.join("session_index.jsonl");
         if std::fs::metadata(&index_path).is_ok_and(|m| m.len() > WINDOW as u64) {
@@ -539,21 +572,45 @@ fn scan(h: Harness, env: &Environment, budget: Instant, include_details: bool) -
         }
         scan.walk(&root.join("sessions"), 2, &mut files);
     } else if h == Harness::Antigravity {
-        index = antigravity_workspaces(&mut scan, &root);
-        for id in index.keys().filter(|id| native_id(id)) {
-            let path = root
+        // Antigravity's summaries say which conversations there are and
+        // where each ran, though not when its transcript last grew.
+        let Ok(listed) = conversations(&mut scan, &root.join(SUMMARIES), None) else {
+            return InventoryResult {
+                errors: vec![format!("{}: inventory_unavailable", h.id())],
+                ..Default::default()
+            };
+        };
+        for listed in listed.into_iter().filter(|listed| !listed.child) {
+            let log = root
                 .join("brain")
-                .join(id)
+                .join(&listed.id)
                 .join(".system_generated/logs/transcript.jsonl");
-            if let Ok(meta) = path.metadata() {
-                files.push((path, millis(meta.modified().unwrap_or(UNIX_EPOCH))));
-            }
+            let updated = log
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .map_or(listed.modified, millis);
+            let cwd = listed.cwd.as_deref().unwrap_or_default();
+            out.extend(candidate(
+                h,
+                &listed.id,
+                cwd,
+                listed.title.as_deref(),
+                updated,
+                None,
+            ));
         }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.native.id.cmp(&b.native.id))
+        });
+        scan.truncated |= out.len() > MAX_CANDIDATES;
+        out.truncate(MAX_CANDIDATES);
     } else {
         scan.walk(&root, depth, &mut files);
     }
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut out = Vec::new();
     for (path, mtime) in files {
         if out.len() >= MAX_CANDIDATES || !scan.available() {
             scan.truncated = true;
@@ -605,17 +662,6 @@ fn scan(h: Harness, env: &Environment, budget: Instant, include_details: bool) -
                         None,
                     )
                 })
-            }
-            Harness::Antigravity => {
-                let id = path
-                    .ancestors()
-                    .nth(3)
-                    .and_then(Path::file_name)
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                index
-                    .get(id)
-                    .and_then(|cwd| candidate(h, id, cwd, None, mtime, None))
             }
             Harness::ClaudeCode | Harness::Codex | Harness::Pi | Harness::Omp
                 if name.ends_with(".jsonl") =>
@@ -828,6 +874,34 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, data).unwrap();
     }
+    /// A database shaped like Antigravity's summaries, holding a row for
+    /// each id, title, list of workspaces and parent.
+    fn summaries(home: &Path, rows: &[[&str; 4]]) -> rusqlite::Connection {
+        let native = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&native).unwrap();
+        let db = rusqlite::Connection::open(native.join(SUMMARIES)).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id text,\
+             title text NOT NULL DEFAULT '',last_modified_time datetime NOT NULL,workspace_uris \
+             text NOT NULL,parent_conversation_id text NOT NULL DEFAULT '',raw_summary blob,\
+             PRIMARY KEY(conversation_id));",
+        )
+        .unwrap();
+        for (row, minute) in rows.iter().zip(10..) {
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES(?1,?2,?5,?3,?4,x'00')",
+                (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    format!("2026-12-01 10:{minute}:00.123456789+00:00"),
+                ),
+            )
+            .unwrap();
+        }
+        db
+    }
     #[test]
     fn inventories_use_native_identity_and_metadata_without_prompts_or_subagents() {
         let root = tempfile::tempdir().unwrap();
@@ -889,14 +963,23 @@ mod tests {
             ".omp/agent/sessions/bucket/session.jsonl",
             "{\"type\":\"session\",\"id\":\"omp-id\",\"cwd\":\"/work/g\"}\n{\"type\":\"title\",\"title\":\"omp\"}\n",
         );
-        write(
+        summaries(
             r,
-            ".gemini/antigravity-cli/cache/last_conversations.json",
-            "{\"/work/h\":\"agy-id\",\"/unsafe\":\"..\"}",
+            &[
+                ["agy-id", " Agy ", r#"["file:///work/h"]"#, ""],
+                ["agy-child", "Child", r#"["file:///work/h"]"#, "agy-id"],
+                ["agy-nowhere", "Nowhere", "", ""],
+                ["..", "Unsafe", r#"["file:///unsafe"]"#, ""],
+            ],
         );
         write(
             r,
             ".gemini/antigravity-cli/brain/agy-id/.system_generated/logs/transcript.jsonl",
+            "{}\n",
+        );
+        write(
+            r,
+            ".gemini/antigravity-cli/brain/agy-unlisted/.system_generated/logs/transcript.jsonl",
             "{}\n",
         );
         write(
@@ -915,6 +998,20 @@ mod tests {
         assert!(!found.truncated);
         assert_eq!(found.candidates.len(), 9, "{found:?}");
         assert!(!format!("{found:?}").contains("SECRET-PROMPT"));
+        let agy = inventory
+            .resolve(&env, Harness::Antigravity, "agy-id")
+            .unwrap();
+        assert_eq!(
+            (agy.cwd.as_str(), agy.title.as_deref()),
+            ("/work/h", Some("Agy"))
+        );
+        for unlisted in ["agy-child", "agy-nowhere", "agy-unlisted"] {
+            assert!(
+                inventory
+                    .resolve(&env, Harness::Antigravity, unlisted)
+                    .is_err()
+            );
+        }
         let pi = inventory.resolve(&env, Harness::Pi, "pi-id").unwrap();
         assert!(pi.native.resume_ref.unwrap().ends_with("session.jsonl"));
         assert_eq!(
@@ -984,11 +1081,7 @@ mod tests {
             "codex/sessions/2026/01/01/rollout-child.jsonl",
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-child\",\"cwd\":\"/child\",\"source\":{\"subagent\":\"review\"}}}\n",
         );
-        write(
-            r,
-            ".gemini/antigravity-cli/history.jsonl",
-            "{\"conversationId\":\"agy-id\",\"workspace\":\"/work/h\"}\n",
-        );
+        summaries(r, &[["agy-id", "", r#"["file:///work/h"]"#, ""]]);
         let env = Environment::from([
             ("HOME".into(), r.to_string_lossy().into_owned()),
             (
@@ -1043,67 +1136,85 @@ mod tests {
         );
     }
     #[test]
-    fn antigravity_summaries_name_the_directory_its_index_does_not() {
+    fn antigravity_sessions_are_the_conversations_its_summaries_list() {
         let root = tempfile::tempdir().unwrap();
         let r = root.path();
-        let native = r.join(".gemini/antigravity-cli");
+        let env = Environment::from([("HOME".into(), r.to_string_lossy().into_owned())]);
+        let cwd = |id: &str| session_cwd(Harness::Antigravity, &env, id, Path::new(""));
+        let listed = || Inventory::default().list(&env, Some(Harness::Antigravity), true);
+        // The files Antigravity also keeps say nothing to Tower.
         write(
             r,
             ".gemini/antigravity-cli/history.jsonl",
-            "{\"conversationId\":\"listed\",\"workspace\":\"/work/index\"}\n",
+            "{\"conversationId\":\"indexed\",\"workspace\":\"/work/index\"}\n",
         );
-        let env = Environment::from([("HOME".into(), r.to_string_lossy().into_owned())]);
-        let cwd = |id: &str| session_cwd(Harness::Antigravity, &env, id, Path::new(""));
-        assert_eq!(cwd("summarized"), None);
+        write(
+            r,
+            ".gemini/antigravity-cli/cache/last_conversations.json",
+            "{\"/work/index\":\"indexed\"}",
+        );
+        write(
+            r,
+            ".gemini/antigravity-cli/brain/indexed/.system_generated/logs/transcript.jsonl",
+            "{}\n",
+        );
+        assert_eq!(antigravity_conversations(&env), Ok(Vec::new()));
+        assert!(listed().candidates.is_empty() && listed().errors.is_empty());
+        assert_eq!(cwd("indexed"), None);
 
-        let path = native.join("conversation_summaries.db");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id TEXT \
-             PRIMARY KEY,title TEXT NOT NULL DEFAULT '',workspace_uris TEXT NOT NULL);",
-        )
-        .unwrap();
-        for (id, uris) in [
-            ("listed", r#"["file:///work/summary"]"#),
-            ("summarized", r#"["file:///work/a%20b/"]"#),
-            (
-                "second",
-                r#"["vscode-remote://host/x","file:///work/second?x#y"]"#,
-            ),
-            ("here", r#"["file://localhost/work/here"]"#),
-            ("root", r#"["file:///"]"#),
-            ("elsewhere", r#"["file://host/share"]"#),
-            ("relative", r#"["file://work"]"#),
-            ("escape", r#"["file:///work/%zz"]"#),
-            ("bytes", r#"["file:///work/%ff"]"#),
-            ("empty", ""),
-            ("none", "[]"),
-            ("text", r#""file:///work/text""#),
-        ] {
-            db.execute(
-                "INSERT INTO conversation_summaries VALUES(?1,'',?2)",
-                [id, uris],
-            )
-            .unwrap();
-        }
         let long = format!(r#"["file:///{}"]"#, "x".repeat(WINDOW));
-        db.execute(
-            "INSERT INTO conversation_summaries VALUES('long','',?1)",
-            [long],
+        let db = summaries(
+            r,
+            &[
+                ["first", "First", r#"["file:///work/a%20b/"]"#, ""],
+                ["child", "", r#"["file:///work/child"]"#, "first"],
+                [
+                    "second",
+                    "",
+                    r#"["vscode-remote://host/x","file:///work/second?x#y"]"#,
+                    "",
+                ],
+                ["here", "", r#"["file://localhost/work/here"]"#, ""],
+                ["root", "", r#"["file:///"]"#, ""],
+                ["elsewhere", "", r#"["file://host/share"]"#, ""],
+                ["relative", "", r#"["file://work"]"#, ""],
+                ["escape", "", r#"["file:///work/%zz"]"#, ""],
+                ["bytes", "", r#"["file:///work/%ff"]"#, ""],
+                ["empty", "", "", ""],
+                ["none", "", "[]", ""],
+                ["text", "", r#""file:///work/text""#, ""],
+                ["long", "", &long, ""],
+            ],
+        );
+        db.execute_batch(
+            "INSERT INTO conversation_summaries(conversation_id,last_modified_time,workspace_uris) \
+             VALUES('blob','2026-12-01',x'5b5d'),(NULL,'2026-12-01','[\"file:///work/null\"]')",
         )
         .unwrap();
-        db.execute(
-            "INSERT INTO conversation_summaries VALUES('blob','',x'5b5d')",
-            [],
-        )
-        .unwrap();
+        write(
+            r,
+            ".gemini/antigravity-cli/brain/first/.system_generated/logs/transcript.jsonl",
+            "{}\n",
+        );
 
-        // The index Tower has always read is believed first.
-        assert_eq!(cwd("listed").as_deref(), Some("/work/index"));
-        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        let conversations = antigravity_conversations(&env).unwrap();
+        assert_eq!(conversations.len(), 14);
+        let named = |id: &str| conversations.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(
+            named("first"),
+            &Conversation {
+                id: "first".into(),
+                cwd: Some("/work/a b".into()),
+                child: false,
+                title: Some("First".into()),
+                modified: 1_796_119_800_000,
+            }
+        );
+        assert!(named("child").child && named("child").cwd.as_deref() == Some("/work/child"));
         assert_eq!(cwd("second").as_deref(), Some("/work/second"));
         assert_eq!(cwd("here").as_deref(), Some("/work/here"));
         assert_eq!(cwd("root").as_deref(), Some("/"));
+        assert_eq!(cwd("child").as_deref(), Some("/work/child"));
         for unknown in [
             "elsewhere",
             "relative",
@@ -1115,22 +1226,44 @@ mod tests {
             "long",
             "blob",
             "missing",
-            "../listed",
+            "indexed",
+            "../first",
         ] {
             assert_eq!(cwd(unknown), None, "{unknown}");
+            assert!(
+                conversations
+                    .iter()
+                    .all(|c| c.id != unknown || c.cwd.is_none())
+            );
         }
+        // A conversation is offered where it ran, unless another started it.
+        let found = listed();
+        assert!(found.errors.is_empty() && !found.truncated);
+        let ids = |found: &InventoryResult| {
+            found
+                .candidates
+                .iter()
+                .map(|c| c.native.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&found), ["first", "root", "here", "second"]);
+        assert_eq!(found.candidates[0].title.as_deref(), Some("First"));
+        assert!(found.candidates[0].updated_at > found.candidates[1].updated_at);
+        assert_eq!(found.candidates[1].updated_at, 1_796_120_040_000);
 
         // Reading leaves Antigravity's database as it was: beside a writer,
         // and alone with a log that was never folded into the database.
+        let path = r.join(".gemini/antigravity-cli").join(SUMMARIES);
         let files = || {
-            let wal = native.join("conversation_summaries.db-wal");
+            let wal = r.join(".gemini/antigravity-cli/conversation_summaries.db-wal");
             (std::fs::read(&path).unwrap(), std::fs::read(wal).unwrap())
         };
         let before = files();
         assert!(!before.1.is_empty());
         db.execute_batch("BEGIN IMMEDIATE; UPDATE conversation_summaries SET title='written'")
             .unwrap();
-        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        assert_eq!(cwd("first").as_deref(), Some("/work/a b"));
+        assert_eq!(ids(&listed()).len(), 4);
         db.execute_batch("ROLLBACK").unwrap();
         assert_eq!(files(), before);
         db.set_db_config(
@@ -1140,7 +1273,9 @@ mod tests {
         .unwrap();
         drop(db);
         assert_eq!(files(), before);
-        assert_eq!(cwd("summarized").as_deref(), Some("/work/a b"));
+        assert_eq!(cwd("first").as_deref(), Some("/work/a b"));
+        assert_eq!(antigravity_conversations(&env).unwrap(), conversations);
+        assert_eq!(ids(&listed()).len(), 4);
         assert_eq!(files(), before);
         let db = rusqlite::Connection::open(&path).unwrap();
         let mode: String = db
@@ -1148,22 +1283,32 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
 
-        // A database that cannot be read, or is not what was expected,
-        // names nothing.
+        // A database that is there and cannot be read is an error, not an
+        // empty list.
+        let unreadable = || {
+            let found = listed();
+            assert!(found.candidates.is_empty());
+            assert_eq!(found.errors, ["antigravity: inventory_unavailable"]);
+            assert_eq!(cwd("first"), None);
+            antigravity_conversations(&env).unwrap_err()
+        };
         db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
             .unwrap();
         let started = Instant::now();
-        assert_eq!(cwd("summarized"), None);
+        assert_eq!(unreadable(), "database is locked");
         assert!(started.elapsed() < Duration::from_secs(1));
         db.execute_batch(
             "ROLLBACK; ALTER TABLE conversation_summaries RENAME COLUMN workspace_uris TO other",
         )
         .unwrap();
-        assert_eq!(cwd("summarized"), None);
+        assert_eq!(unreadable(), "no such column: workspace_uris");
         drop(db);
         std::fs::write(&path, "not a database").unwrap();
-        assert_eq!(cwd("summarized"), None);
-        assert_eq!(cwd("listed").as_deref(), Some("/work/index"));
+        let reason = unreadable();
+        assert!(!reason.contains(&*r.to_string_lossy()), "{reason}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(listed().errors.is_empty());
     }
     #[test]
     fn duplicate_native_ids_are_not_resolved_arbitrarily() {
