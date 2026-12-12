@@ -293,7 +293,8 @@ peer. Edit the list and restart Tower to change access on the same credential.
 A paired Allgather server that offers transcript sync also receives a copy of
 the session files of Claude Code, Codex, and Antigravity: those modified in
 the last three days at first, and everything written afterwards.
-`tower-cli transcripts status` shows how much is left to upload.
+`tower-cli transcripts status` shows how much is left to upload and which
+files could not be mirrored; the server is told the same.
 `tower-cli transcripts backfill --since 2026-01-31` or `--all` sends older
 files and has the server's copies checked again. To leave sessions out by
 working directory, or to switch the copy off:
