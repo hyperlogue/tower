@@ -38,6 +38,9 @@ struct Notes {
     /// The launch and `seq` up to which attention was acknowledged.
     #[serde(default)]
     acknowledged: Option<(String, u64)>,
+    /// The launch and `seq` at which the user asked for attention.
+    #[serde(default)]
+    raised: Option<(String, u64)>,
 }
 
 impl Session {
@@ -59,6 +62,20 @@ impl Session {
             Some(true) => Some(self.state.seq.saturating_add(1)),
             Some(false) => None,
             None => self.state.attention,
+        }
+    }
+    /// The `seq` at which work or a requested end last cleared that need.
+    fn attention_cleared(&self) -> Option<u64> {
+        let stopped = self.lost()
+            && tower_sessions::attention::on_status(
+                &self.state.status,
+                "lost",
+                self.state.stop_requested,
+            ) == Some(false);
+        if stopped {
+            Some(self.state.seq)
+        } else {
+            self.state.attention_cleared
         }
     }
 }
@@ -219,7 +236,8 @@ impl Local {
     }
 
     /// Each session as the daemon's registry would list it, from its latest
-    /// launch. `needs_attention` holds until [`patch_tags`] acknowledges it.
+    /// launch. `needs_attention` holds until [`patch_tags`] acknowledges it;
+    /// one raised there also ends when the session next works.
     ///
     /// [`patch_tags`]: Self::patch_tags
     pub fn records(&self) -> io::Result<Vec<AgentRecord>> {
@@ -239,6 +257,7 @@ impl Local {
     }
     fn record(&self, session: Session) -> io::Result<AgentRecord> {
         let (lost, attention) = (session.lost(), session.attention());
+        let cleared = session.attention_cleared();
         let Session { plan, state, live } = session;
         let notes = self.notes(&plan.id)?;
         let resumable = state.native.is_some()
@@ -247,6 +266,10 @@ impl Local {
             .acknowledged
             .filter(|(generation, _)| *generation == state.generation)
             .map(|(_, seq)| seq);
+        let raised = notes
+            .raised
+            .filter(|(generation, _)| *generation == state.generation)
+            .is_some_and(|(_, seq)| cleared.is_none_or(|cleared| cleared <= seq));
         Ok(AgentRecord {
             generation: None,
             display_name: state.display_name,
@@ -291,22 +314,23 @@ impl Local {
             revision: state.seq,
             labels: Default::default(),
             tags: notes.tags,
-            needs_attention: attention
-                .is_some_and(|since| acknowledged.is_none_or(|seq| since > seq)),
+            needs_attention: raised
+                || attention.is_some_and(|since| acknowledged.is_none_or(|seq| since > seq)),
             task_refs: Vec::new(),
             sync_state: "synced".into(),
             id: plan.id,
         })
     }
 
-    /// Adds and removes tags on a session, and with `clear_attention`
-    /// acknowledges what its latest launch has reported so far.
+    /// Adds and removes tags on a session. `Some(false)` acknowledges what
+    /// its latest launch has reported so far; `Some(true)` marks it as
+    /// needing attention until that is acknowledged or the session works.
     pub fn patch_tags(
         &self,
         id: &str,
         add: &[String],
         remove: &[String],
-        clear_attention: bool,
+        attention: Option<bool>,
     ) -> io::Result<AgentRecord> {
         let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
         // Validates `id` before it names a directory.
@@ -333,11 +357,15 @@ impl Local {
         };
         let mut notes = self.notes(id)?;
         tower_sessions::tags::patch(&mut notes.tags, add, remove).map_err(invalid)?;
-        if clear_attention {
-            notes.acknowledged = Some((
-                session.state.generation.clone(),
-                session.attention().unwrap_or(0).max(session.state.seq),
-            ));
+        let generation = session.state.generation.clone();
+        match attention {
+            Some(true) => notes.raised = Some((generation, session.state.seq)),
+            Some(false) => {
+                let seq = session.attention().unwrap_or(0).max(session.state.seq);
+                notes.acknowledged = Some((generation, seq));
+                notes.raised = None;
+            }
+            None => {}
         }
         tower_pal::write_private(&dir.join("notes.json"), &serde_json::to_vec(&notes)?)?;
         self.record(session)

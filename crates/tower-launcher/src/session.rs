@@ -74,6 +74,7 @@ pub(crate) struct Attention {
     status: String,
     error: Option<String>,
     since: Option<u64>,
+    cleared: Option<u64>,
 }
 impl Attention {
     pub(crate) fn new(state: &RuntimeState) -> Self {
@@ -81,6 +82,7 @@ impl Attention {
             status: state.status.clone(),
             error: state.detail.error.clone(),
             since: state.attention,
+            cleared: state.attention_cleared,
         }
     }
     pub(crate) fn note(&mut self, state: &mut RuntimeState) {
@@ -88,7 +90,7 @@ impl Attention {
         let status = state.status.as_str();
         match attention::on_status(&self.status, status, state.stop_requested) {
             Some(true) => self.since = Some(state.seq),
-            Some(false) => self.since = None,
+            Some(false) => (self.since, self.cleared) = (None, Some(state.seq)),
             None => {}
         }
         if status != "unknown" {
@@ -99,6 +101,7 @@ impl Attention {
         }
         self.error = state.detail.error.clone();
         state.attention = self.since;
+        state.attention_cleared = self.cleared;
     }
 }
 
@@ -190,6 +193,7 @@ mod tests {
         assert_eq!(step("working", 6), None);
         assert_eq!(step("waiting_approval", 7), Some(7));
         assert_eq!(step("working", 8), None);
+        assert_eq!(state.attention_cleared, Some(8));
         state.detail.error = Some("agent_turn_failed".into());
         state.seq = 9;
         attention.note(&mut state);

@@ -113,6 +113,11 @@ pub struct RuntimeState {
     /// decides this for the sessions it observes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<u64>,
+    /// The `seq` at which work or a requested end last cleared that need,
+    /// which also ends a need its user raised by hand before it. Recorded
+    /// only by a launcher with no daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_cleared: Option<u64>,
     /// The Tower version of the launcher that runs the session. A launcher
     /// keeps running across upgrades of the daemon; absent for one that
     /// predates this field.

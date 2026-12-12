@@ -152,6 +152,7 @@ pub async fn run(path: &Path) -> io::Result<i32> {
         stop_requested: false,
         exit_code: None,
         attention: None,
+        attention_cleared: None,
         version: Some(tower_protocol::VERSION.into()),
         private: Default::default(),
     };

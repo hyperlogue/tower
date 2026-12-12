@@ -257,15 +257,21 @@ async fn embedder_runs_watches_and_stops_a_session_without_daemon_or_pool() {
     assert!(record.caps.kill && record.caps.resume && !record.caps.attach);
     assert!(record.needs_attention, "a finished turn awaits its user");
     let pinned = local
-        .patch_tags("one", &["pinned".into()], &[], true)
+        .patch_tags("one", &["pinned".into()], &[], Some(false))
         .unwrap();
     assert!(pinned.tags.contains("pinned") && !pinned.needs_attention);
+    watch.changed().await;
+    let raised = local.patch_tags("one", &[], &[], Some(true)).unwrap();
+    assert!(raised.tags.contains("pinned") && raised.needs_attention);
+    assert!(local.records().unwrap().pop().unwrap().needs_attention);
     watch.changed().await;
     std::fs::write(work.join("phase"), "work").unwrap();
     await_session(&local, &mut watch, "working again", |s| {
         s.state.status == "working"
     })
     .await;
+    let working = local.records().unwrap().pop().unwrap();
+    assert!(!working.needs_attention, "work ends a raised flag");
     std::fs::write(work.join("phase"), "idle").unwrap();
     await_session(&local, &mut watch, "idle again", |s| {
         s.state.status == "idle"
@@ -273,7 +279,11 @@ async fn embedder_runs_watches_and_stops_a_session_without_daemon_or_pool() {
     .await;
     let record = local.records().unwrap().pop().unwrap();
     assert!(record.tags.contains("pinned") && record.needs_attention);
-    assert!(local.patch_tags("absent", &[], &[], true).is_err());
+    let raised = local.patch_tags("one", &[], &[], Some(true)).unwrap();
+    assert!(raised.needs_attention);
+    let cleared = local.patch_tags("one", &[], &[], Some(false)).unwrap();
+    assert!(!cleared.needs_attention);
+    assert!(local.patch_tags("absent", &[], &[], Some(false)).is_err());
 
     let args = std::fs::read_to_string(work.join("claude.args")).unwrap();
     assert!(args.contains("--settings"), "{args}");
