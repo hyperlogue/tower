@@ -203,6 +203,65 @@ fn roots(h: Harness, env: &Environment) -> Option<(PathBuf, usize)> {
         Harness::Opencode => return None,
     })
 }
+/// The directory a harness's session files are named relative to, and the
+/// subdirectory of it that holds them.
+pub fn session_files_root(h: Harness, env: &Environment) -> Option<(PathBuf, &'static str)> {
+    let root = roots(h, env)?.0;
+    match h {
+        Harness::ClaudeCode => Some((root.parent()?.to_path_buf(), "projects")),
+        Harness::Codex => Some((root.parent()?.to_path_buf(), "sessions")),
+        Harness::Antigravity => Some((root, "brain")),
+        _ => None,
+    }
+}
+/// The working directory a session was started in: Claude Code and Codex
+/// record it in the session's `log`, Antigravity in its conversation index.
+pub fn session_cwd(h: Harness, env: &Environment, id: &str, log: &Path) -> Option<String> {
+    let mut scan = Scan {
+        h,
+        entries: 0,
+        bytes: 0,
+        until: Instant::now() + Duration::from_secs(2),
+        truncated: false,
+        errors: Default::default(),
+    };
+    let recorded = |records: Vec<Value>, key: &str| {
+        records
+            .iter()
+            .find_map(|record| string(record, key).map(str::to_owned))
+    };
+    let cwd = match h {
+        Harness::ClaudeCode => recorded(scan.records(log, false), "/cwd")
+            .or_else(|| recorded(scan.records(log, true), "/cwd")),
+        Harness::Codex => recorded(scan.records(log, false), "/payload/cwd"),
+        Harness::Antigravity => antigravity_workspaces(&mut scan, &roots(h, env)?.0).remove(id),
+        _ => None,
+    }?;
+    Path::new(&cwd).is_absolute().then_some(cwd)
+}
+/// Antigravity's working directory for each conversation it still lists.
+fn antigravity_workspaces(scan: &mut Scan, root: &Path) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    if let Some(Value::Object(map)) = scan.object(&root.join("cache/last_conversations.json")) {
+        for (cwd, id) in map {
+            if let Some(id) = id.as_str().filter(|id| native_id(id)) {
+                index.insert(id.to_owned(), cwd);
+            }
+        }
+    }
+    let history = root.join("history.jsonl");
+    if std::fs::metadata(&history).is_ok_and(|m| m.len() > WINDOW as u64) {
+        scan.truncated = true;
+    }
+    for row in scan.records(&history, true) {
+        if let (Some(id), Some(cwd)) = (string(&row, "/conversationId"), string(&row, "/workspace"))
+            && native_id(id)
+        {
+            index.insert(id.to_owned(), cwd.to_owned());
+        }
+    }
+    index
+}
 struct Scan {
     h: Harness,
     entries: usize,
@@ -423,25 +482,7 @@ fn scan(h: Harness, env: &Environment, budget: Instant, include_details: bool) -
         }
         scan.walk(&root.join("sessions"), 2, &mut files);
     } else if h == Harness::Antigravity {
-        if let Some(Value::Object(map)) = scan.object(&root.join("cache/last_conversations.json")) {
-            for (cwd, id) in map {
-                if let Some(id) = id.as_str().filter(|id| native_id(id)) {
-                    index.insert(id.to_owned(), cwd);
-                }
-            }
-        }
-        let history = root.join("history.jsonl");
-        if std::fs::metadata(&history).is_ok_and(|m| m.len() > WINDOW as u64) {
-            scan.truncated = true;
-        }
-        for row in scan.records(&history, true) {
-            if let (Some(id), Some(cwd)) =
-                (string(&row, "/conversationId"), string(&row, "/workspace"))
-                && native_id(id)
-            {
-                index.insert(id.to_owned(), cwd.to_owned());
-            }
-        }
+        index = antigravity_workspaces(&mut scan, &root);
         for id in index.keys().filter(|id| native_id(id)) {
             let path = root
                 .join("brain")
@@ -870,6 +911,78 @@ mod tests {
                 .title
                 .as_deref(),
             Some("Generated")
+        );
+    }
+    #[test]
+    fn session_files_are_rooted_at_the_harness_directory_and_name_their_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        write(
+            r,
+            ".claude/projects/p/claude-id.jsonl",
+            "{\"type\":\"summary\"}\n{\"type\":\"user\",\"cwd\":\"/work/a\"}\n{\"cwd\":\"/work/later\"}\n",
+        );
+        write(
+            r,
+            "codex/sessions/2026/01/01/rollout-child.jsonl",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-child\",\"cwd\":\"/child\",\"source\":{\"subagent\":\"review\"}}}\n",
+        );
+        write(
+            r,
+            ".gemini/antigravity-cli/history.jsonl",
+            "{\"conversationId\":\"agy-id\",\"workspace\":\"/work/h\"}\n",
+        );
+        let env = Environment::from([
+            ("HOME".into(), r.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                r.join("codex").to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(
+            session_files_root(Harness::ClaudeCode, &env),
+            Some((r.join(".claude"), "projects"))
+        );
+        assert_eq!(
+            session_files_root(Harness::Codex, &env),
+            Some((r.join("codex"), "sessions"))
+        );
+        assert_eq!(
+            session_files_root(Harness::Antigravity, &env),
+            Some((r.join(".gemini/antigravity-cli"), "brain"))
+        );
+        assert_eq!(session_files_root(Harness::Pi, &env), None);
+        let cwd = |h, id: &str, log: &str| session_cwd(h, &env, id, &r.join(log));
+        assert_eq!(
+            cwd(
+                Harness::ClaudeCode,
+                "claude-id",
+                ".claude/projects/p/claude-id.jsonl"
+            )
+            .as_deref(),
+            Some("/work/a")
+        );
+        assert_eq!(
+            cwd(
+                Harness::Codex,
+                "codex-child",
+                "codex/sessions/2026/01/01/rollout-child.jsonl"
+            )
+            .as_deref(),
+            Some("/child")
+        );
+        assert_eq!(
+            cwd(Harness::Antigravity, "agy-id", "").as_deref(),
+            Some("/work/h")
+        );
+        assert_eq!(cwd(Harness::Antigravity, "other-id", ""), None);
+        assert_eq!(
+            cwd(
+                Harness::ClaudeCode,
+                "missing",
+                ".claude/projects/p/missing.jsonl"
+            ),
+            None
         );
     }
     #[test]
