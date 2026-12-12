@@ -842,6 +842,27 @@ async fn the_servers_answers_correct_or_end_a_files_upload() {
     settle().await;
     assert_eq!(peer.uploaded(), sent);
     assert_eq!(stored(5).unwrap(), b"one\n");
+    let refused = |peer: &Peer| {
+        peer.issues()
+            .contains(&("rejected".to_owned(), mirrored(&name(5))))
+    };
+    eventually("the refusal is reported", || refused(&peer)).await;
+
+    // A backfill offers the server once more what it refused, though not
+    // what the owner deleted.
+    assert_eq!(f.control.backfill(None).await, Ok(Added::default()));
+    eventually("the refused file is stored", || {
+        stored(5).unwrap() == b"one\ntwo\nthree\n"
+    })
+    .await;
+    eventually("the refusal is withdrawn", || {
+        (f.counts().skipped, f.counts().deleted) == (0, 1) && !refused(&peer)
+    })
+    .await;
+    settle().await;
+    assert_eq!(stored(4).unwrap(), b"one\n");
+    assert_eq!(peer.uploaded(), sent + 1);
+    let sent = peer.uploaded();
 
     // A busy server is given the time it asks for.
     let mut busy = refusal(429, "rate_limited", json!({}));

@@ -740,12 +740,21 @@ impl Syncer {
         }
         let since = since.unwrap_or_else(|| self.recent());
         let added = self.survey(None, since).await;
-        // The server may have lost what the cursors say it holds.
-        for file in self.files.values_mut() {
-            if file.row.mtime >= since {
-                file.compared = Compared::Owed;
+        let mut retried = Vec::new();
+        for (path, file) in &mut self.files {
+            if file.row.mtime < since {
+                continue;
+            }
+            // The server may have lost what the cursors say it holds, and
+            // may take by now what it once refused.
+            file.compared = Compared::Owed;
+            if file.row.state == TranscriptState::Skipped {
+                file.row.state = TranscriptState::Active;
+                file.clear(&[REJECTED]);
+                retried.push(path.clone());
             }
         }
+        self.save(&retried, Vec::new()).await;
         Ok(added)
     }
 
@@ -818,7 +827,8 @@ impl Syncer {
             };
             let row = &mut file.row;
             let seen = (found.size, found.mtime, found.inode);
-            if row.state != TranscriptState::Active || (row.size, row.mtime, row.inode) == seen {
+            // A refused file is still looked at, for a backfill to try it again.
+            if row.state == TranscriptState::Deleted || (row.size, row.mtime, row.inode) == seen {
                 continue;
             }
             if row.whole {

@@ -296,8 +296,9 @@ the last three days at first, and everything written afterwards.
 `tower-cli transcripts status` shows how much is left to upload and which
 files could not be mirrored; the server is told the same.
 `tower-cli transcripts backfill --since 2026-01-31` or `--all` sends older
-files and has the server's copies checked again. To leave sessions out by
-working directory, or to switch the copy off:
+files, has the server's copies checked again, and offers once more the
+files the server refused. To leave sessions out by working directory, or to
+switch the copy off:
 
 ```toml
 [allgather.transcripts]
