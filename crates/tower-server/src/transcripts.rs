@@ -387,6 +387,9 @@ struct Tracked {
     busy: bool,
     /// When a file that could not be read is tried again.
     rest: Option<Instant>,
+    /// Nothing says yet where the file's session ran, so whether it may be
+    /// uploaded is not known.
+    unplaced: bool,
     /// When the file has been quiet long enough to read against the
     /// server's digest of it.
     audit: Option<Instant>,
@@ -401,13 +404,14 @@ impl Tracked {
             compared: Compared::No,
             busy: false,
             rest: None,
+            unplaced: false,
             audit: None,
             failures: 0,
         }
     }
     /// Whether a request for the file may start.
     fn ready(&self, now: Instant) -> bool {
-        !self.busy && self.rest.is_none_or(|rest| rest <= now)
+        !self.busy && !self.unplaced && self.rest.is_none_or(|rest| rest <= now)
     }
     /// Whether the server is to be asked what it holds of the file.
     fn doubted(&self) -> bool {
@@ -859,13 +863,14 @@ impl Syncer {
         self.save(&[], paths).await;
     }
     /// Reads Antigravity's list of conversations if it has changed, and
-    /// takes in the files of sessions it lists for the first time.
+    /// takes in the files of sessions it lists for the first time or
+    /// newly says the directory of.
     async fn relist(&mut self) {
         self.relist = None;
         let local = self.local.clone();
         let Some((listing, found)) = blocking(move || {
             let listing = local.list();
-            let found = local.files_of(&listing.fresh);
+            let found = local.files_of(&listing.changed);
             (listing, found)
         })
         .await
@@ -909,16 +914,22 @@ impl Syncer {
                     });
             }
         }
-        // A session that turns out to have run where an exclusion covers
-        // is mirrored no further.
-        if self.local.selective() && !listing.moved.is_empty() {
-            let moved = listing.moved.into_iter().collect::<BTreeSet<_>>();
-            let antigravity = tower_agents::Harness::Antigravity.id();
+        // While a directory is excluded, Antigravity's files wait for the
+        // list to say where their sessions ran. Once it has, those it puts
+        // in an excluded directory, or nowhere, are mirrored no further.
+        let antigravity = tower_agents::Harness::Antigravity.id();
+        let unplaced = self.local.unplaced();
+        let mut placed = false;
+        for file in self.files.values_mut() {
+            let waits = unplaced && file.row.harness == antigravity;
+            placed |= std::mem::replace(&mut file.unplaced, waits) && !waits;
+        }
+        if self.local.selective() && !unplaced && (placed || !listing.changed.is_empty()) {
             let rows = self
                 .files
                 .values()
                 .map(|file| &file.row)
-                .filter(|row| row.harness == antigravity && moved.contains(&row.native_session_id))
+                .filter(|row| row.harness == antigravity)
                 .cloned()
                 .collect::<Vec<_>>();
             let local = self.local.clone();
@@ -1164,9 +1175,11 @@ impl Syncer {
     }
     fn state(&self, now: Instant) -> State {
         let mut pending = self.files.values().filter(|file| file.pending());
-        // A file that could not be read is not on its way until it can be.
-        let moving =
-            |file: &Tracked| file.rest.is_none() && !self.refused.contains(&file.row.harness);
+        // A file that could not be read is not on its way until it can be,
+        // nor is one whose session is yet to be placed.
+        let moving = |file: &Tracked| {
+            file.rest.is_none() && !file.unplaced && !self.refused.contains(&file.row.harness)
+        };
         if self.link.is_none() || self.hold.is_some_and(|hold| hold > now) {
             State::Waiting
         } else if pending.clone().any(moving) {

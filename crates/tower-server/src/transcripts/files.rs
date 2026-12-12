@@ -60,10 +60,9 @@ pub(super) struct Survey {
 pub(super) struct Listing {
     /// Why the list could not be read.
     pub trouble: Option<String>,
-    /// Sessions listed for the first time.
-    pub fresh: Vec<String>,
-    /// Sessions whose working directory is newly known.
-    pub moved: Vec<String>,
+    /// Sessions listed for the first time, or with a working directory
+    /// they were not known to have.
+    pub changed: Vec<String>,
 }
 /// Antigravity's list of conversations, as the owner is told of it.
 pub(super) const LIST: &str = "conversation_summaries.db";
@@ -75,10 +74,12 @@ type Stamp = (u64, u64, Option<SystemTime>);
 struct Listed {
     /// The database and its log as they stood when the list was read.
     stamp: Option<[Option<Stamp>; 2]>,
+    /// Whether the list has been read at all.
+    read: bool,
     /// Each listed session, and where it ran.
     sessions: BTreeMap<String, Option<String>>,
-    /// Sessions mirrored before, which stay mirrored whatever the list
-    /// says now or whether it can be read.
+    /// Sessions mirrored before, whose files are looked at whatever the
+    /// list says now or whether it can be read.
     kept: BTreeSet<String>,
 }
 impl Listed {
@@ -194,7 +195,7 @@ impl Local {
         log.push("-wal");
         Some([database, log.into()])
     }
-    /// Keeps mirroring `sessions` of Antigravity, which were mirrored before.
+    /// Keeps looking at `sessions` of Antigravity, which were mirrored before.
     pub(super) fn keep(&self, sessions: impl IntoIterator<Item = String>) {
         self.listed().kept = sessions.into_iter().collect();
     }
@@ -220,23 +221,19 @@ impl Local {
         let mut listed = self.listed();
         match conversations {
             Ok(conversations) => {
-                listed.stamp = Some(stamp);
+                (listed.stamp, listed.read) = (Some(stamp), true);
                 // A conversation that is no longer listed stays known, and
                 // so does the directory of one that no longer names it.
                 for conversation in conversations {
                     let (id, cwd) = (conversation.id, conversation.cwd);
-                    let Some(known) = listed.sessions.get_mut(&id) else {
-                        if cwd.is_some() {
-                            listing.moved.push(id.clone());
+                    match listed.sessions.get_mut(&id) {
+                        Some(known) if cwd.is_none() || *known == cwd => continue,
+                        Some(known) => *known = cwd,
+                        None => {
+                            listed.sessions.insert(id.clone(), cwd);
                         }
-                        listing.fresh.push(id.clone());
-                        listed.sessions.insert(id, cwd);
-                        continue;
-                    };
-                    if cwd.is_some() && *known != cwd {
-                        *known = cwd;
-                        listing.moved.push(id);
                     }
+                    listing.changed.push(id);
                 }
             }
             Err(trouble) => {
@@ -449,12 +446,21 @@ impl Local {
             .insert(key, cwd.clone());
         Some(cwd)
     }
-    /// The paths of `rows` whose sessions an exclusion covers.
+    /// Whether Antigravity's sessions wait to be placed: while any directory
+    /// is excluded, and until its list of conversations has been read,
+    /// nothing says where one ran.
+    pub(super) fn unplaced(&self) -> bool {
+        self.selective() && !self.listed().read
+    }
+    /// The paths of `rows` whose sessions may not be uploaded. Those waiting
+    /// to be placed are not among them.
     pub(super) fn excluded(&self, rows: &[TranscriptFile]) -> Vec<String> {
         if !self.selective() {
             return Vec::new();
         }
+        let unplaced = self.unplaced();
         rows.iter()
+            .filter(|row| !unplaced || row.harness != Harness::Antigravity.id())
             .filter(|row| {
                 !self.admits(
                     &row.harness,
@@ -467,17 +473,14 @@ impl Local {
             .collect()
     }
     /// Whether a file's session may be uploaded. While any directory is
-    /// excluded, a session waits until its log says where it runs.
+    /// excluded, only a session known to run outside them all is: its log
+    /// says where it runs, or Antigravity's list of conversations does. A
+    /// conversation that Antigravity lists with no directory never is.
     pub(super) fn admits(&self, harness: &str, session: &str, path: &str, relative: &str) -> bool {
-        if !self.selective() {
-            return true;
-        }
-        match self.cwd(harness, session, path, relative) {
-            Some(cwd) => !self.exclusions.cover(&cwd),
-            // Antigravity records no directory for some conversations,
-            // and nothing else says where one ran.
-            None => harness == Harness::Antigravity.id(),
-        }
+        !self.selective()
+            || self
+                .cwd(harness, session, path, relative)
+                .is_some_and(|cwd| !self.exclusions.cover(&cwd))
     }
 
     /// Reads what `row` has yet to send, at most `chunk` bytes of a log.

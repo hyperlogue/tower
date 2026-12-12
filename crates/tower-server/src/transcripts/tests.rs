@@ -1020,35 +1020,50 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     list(&listed, &session(11), &below("secret/below"), "");
     f.restart(config).await;
     let _connection = f.control.connect(origin, KEY.into());
-    eventually("the open sessions are stored", || peer.uploaded() == 6).await;
+    eventually("the open session is stored", || peer.uploaded() == 5).await;
     f.append(&secret, b"more\n");
     f.append(&recent, b"more\n");
     f.append(&brain(9), b"more\n");
+    f.append(&brain(10), b"more\n");
     f.append(&brain(11), b"more\n");
     f.append(&open, b"more\n");
-    eventually("the open session is followed", || peer.uploaded() == 7).await;
+    eventually("the open session is followed", || peer.uploaded() == 6).await;
     settle().await;
-    assert_eq!(peer.uploaded(), 7);
+    assert_eq!(peer.uploaded(), 6);
     {
         let files = peer.files.lock().unwrap();
-        assert_eq!(files.len(), 6);
-        assert!(files.keys().all(|(_, path)| {
-            [session(6), session(7), session(8), session(9), session(11)]
-                .iter()
-                .all(|id| !path.contains(id))
-        }));
+        assert_eq!(files.len(), 5);
+        assert!(
+            files
+                .keys()
+                .all(|(_, path)| { (6..=11).all(|n| !path.contains(&session(n))) })
+        );
     }
     assert!(f.cursor(&recent).is_none() && f.cursor(&secret).is_none());
+    assert!(f.cursor(&brain(10)).is_none());
+    assert_eq!((f.counts().skipped, peer.issues()), (0, Vec::new()));
 
-    // A session is left alone once Antigravity says where it ran, if that
-    // is an excluded directory.
-    assert!(f.cursor(&brain(10)).is_some());
-    listed
-        .execute(
-            "UPDATE conversation_summaries SET workspace_uris=?2 WHERE conversation_id=?1",
-            [session(10), below("secret/late")],
-        )
-        .unwrap();
+    // A session Antigravity gave no directory is sent once it is given one
+    // that is not excluded, and left alone again once given one that is.
+    let place = |directory: &str| {
+        listed
+            .execute(
+                "UPDATE conversation_summaries SET workspace_uris=?2 WHERE conversation_id=?1",
+                [session(10), below(directory)],
+            )
+            .unwrap()
+    };
+    let placed = Instant::now();
+    place("work");
+    let copy = brain(10).replace(".gemini/antigravity-cli/", "");
+    eventually("the placed session is stored", || {
+        peer.stored("antigravity", &copy)
+            .is_some_and(|stored| stored == b"step\nmore\n")
+    })
+    .await;
+    assert!(placed.elapsed() < Duration::from_secs(5));
+    assert_eq!(peer.uploaded(), 7);
+    place("secret/late");
     eventually("the session is left alone", || {
         f.cursor(&brain(10)).is_none()
     })
@@ -1056,6 +1071,100 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     f.append(&brain(10), b"more\n");
     settle().await;
     assert_eq!(peer.uploaded(), 7);
+}
+
+#[tokio::test]
+async fn an_exclusion_holds_antigravity_sessions_until_their_directory_is_known() {
+    let mut f = Fixture::new();
+    let (peer, origin) = serve().await;
+    let session = |n: u32| format!("{n:08}-2222-4333-8444-555555555555");
+    let log = |n: u32| {
+        format!(
+            "brain/{}/.system_generated/logs/transcript_full.jsonl",
+            session(n)
+        )
+    };
+    let local = |n: u32| format!(".gemini/antigravity-cli/{}", log(n));
+    let stored = |n: u32| peer.stored("antigravity", &log(n));
+    let home = f.paths.home.clone();
+    f.write(&local(1), b"step of 1\n");
+    f.write(&local(2), b"step of 2\n");
+    let db = f.summaries();
+    list(
+        &db,
+        &session(1),
+        &format!(r#"["file://{}/work"]"#, home.display()),
+        "",
+    );
+    list(&db, &session(2), "", "");
+
+    // While nothing is excluded, it does not matter where a session ran.
+    let connection = f.control.connect(origin.clone(), KEY.into());
+    eventually("both sessions are stored", || peer.uploaded() == 2).await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
+    drop(connection);
+    f.stop().await;
+
+    // Once something is, a session that ran nowhere on record is sent no
+    // further. Its cursor goes and its copy stays.
+    let config = Config {
+        exclude: vec!["~/secret".into()],
+        ..Config::default()
+    };
+    f.append(&local(2), b"more\n");
+    f.restart(config.clone()).await;
+    let connection = f.control.connect(origin.clone(), KEY.into());
+    eventually("the session is let go", || f.cursor(&local(2)).is_none()).await;
+    settle().await;
+    assert_eq!(peer.uploaded(), 2);
+    assert_eq!(stored(2).unwrap(), b"step of 2\n");
+    assert_eq!(f.cursor(&local(1)).unwrap().offset, 10);
+    assert_eq!((f.counts().skipped, peer.issues()), (0, Vec::new()));
+    drop(connection);
+    f.stop().await;
+
+    // A list that cannot be read when Tower starts places no session, so
+    // one mirrored before waits where it stopped, cursor and all.
+    db.execute_batch("ALTER TABLE conversation_summaries RENAME COLUMN workspace_uris TO other")
+        .unwrap();
+    f.append(&local(1), b"more\n");
+    f.restart(config).await;
+    let _connection = f.control.connect(origin, KEY.into());
+    let unreadable = [(
+        "unreadable".to_owned(),
+        "conversation_summaries.db".to_owned(),
+    )];
+    eventually("the owner is told what is waited for", || {
+        let told = peer.told().unwrap_or_default();
+        peer.issues() == unreadable && told["state"] == "waiting" && told["pending_bytes"] == 5
+    })
+    .await;
+    settle().await;
+    assert_eq!(peer.uploaded(), 2);
+    assert_eq!(f.cursor(&local(1)).unwrap().offset, 10);
+    assert_eq!(f.counts().tracked, 1);
+
+    // It goes on from there once the list reads, with nothing sent twice.
+    db.execute_batch("ALTER TABLE conversation_summaries RENAME COLUMN other TO workspace_uris")
+        .unwrap();
+    eventually("the session goes on", || {
+        stored(1).unwrap() == b"step of 1\nmore\n"
+    })
+    .await;
+    assert_eq!(
+        peer.uploads(&log(1)),
+        [
+            ("generation=0&offset=0".to_owned(), 10),
+            ("generation=0&offset=10".to_owned(), 5)
+        ]
+    );
+    eventually("the issue is withdrawn", || peer.issues().is_empty()).await;
+    settle().await;
+    assert_eq!(peer.uploaded(), 3);
+    assert_eq!(
+        (stored(2).unwrap(), f.counts().tracked),
+        (b"step of 2\n".to_vec(), 1)
+    );
 }
 
 #[tokio::test]
