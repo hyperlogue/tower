@@ -9,6 +9,7 @@ mod metrics;
 pub mod policy;
 mod service;
 mod sinks;
+mod transcripts;
 mod vcs;
 mod worker;
 use service::Service;
@@ -64,7 +65,7 @@ where
     let backends = backends(database.clone()).await?;
     let execution = backends.execution().cloned();
     let store = Arc::new(tower_store::Store::new(database));
-    let service = Service::new(paths.clone(), store, startup, backends)?;
+    let service = Service::new(paths.clone(), store.clone(), startup, backends)?;
     service.recover_registry()?;
     let service = ServiceWorker::new(service);
     if let Some(execution) = &execution {
@@ -86,6 +87,7 @@ where
     }
     let listener = IpcListener::bind(&paths.socket).await?;
     let http = http::start(&paths, service.clone()).await?;
+    let transcripts = transcripts::start(&paths, store, service.transcripts())?;
     let allgather = allgather::start(paths.clone(), service.clone())?;
     let sinks = sinks::start(&paths, &service)?;
     let shutdown = Arc::new(Notify::new());
@@ -124,6 +126,10 @@ where
     }
     allgather.abort();
     let _ = allgather.await;
+    if let Some(transcripts) = transcripts {
+        transcripts.abort();
+        let _ = transcripts.await;
+    }
     http.shutdown().await;
     tasks.abort_all();
     maintenance.abort();

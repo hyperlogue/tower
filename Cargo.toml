@@ -45,6 +45,7 @@ md-5 = "0.11"
 time = "0.3"
 tokio-tungstenite = "0.30"
 url = "2"
+zstd = { version = "0.14", default-features = false }
 tower-protocol = { path = "crates/tower-protocol" }
 tower-pal = { path = "crates/tower-pal" }
 tower-store = { path = "crates/tower-store" }

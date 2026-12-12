@@ -290,6 +290,16 @@ async fn connection(
     let epoch = worker
         .execute(move |s| s.sync_activate(&handshake_key, &ack.node_name))
         .await??;
+    // The server takes transcript uploads only beside this connection.
+    let _transcripts = (config.transcripts.enabled
+        && config.permits_scope("read")
+        && ack
+            .capabilities
+            .iter()
+            .any(|c| c == tower_allgather::transcripts::CAPABILITY))
+    .then(|| tower_allgather::origin(&config.url).ok())
+    .flatten()
+    .map(|origin| worker.transcripts().connect(origin, key.to_owned()));
     let mut changes = tower_store::changes();
     let key_path = paths.state.join("allgather.key");
     let mut key_changes = tower_pal::FileWatch::new(std::slice::from_ref(&key_path))?;

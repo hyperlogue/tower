@@ -15,6 +15,7 @@ pub(super) struct ServiceWorker {
     delivery_gate: Arc<Semaphore>,
     enrollment_gate: Arc<Semaphore>,
     stop_gate: Arc<Semaphore>,
+    transcripts: crate::transcripts::Control,
 }
 impl ServiceWorker {
     pub(crate) fn vcs(&self) -> Arc<crate::vcs::Vcs> {
@@ -31,6 +32,9 @@ impl ServiceWorker {
     pub(crate) fn authority_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.service.authority_changes()
     }
+    pub(crate) fn transcripts(&self) -> &crate::transcripts::Control {
+        &self.transcripts
+    }
     pub(crate) fn wake(&self) -> Arc<crate::service::Wake> {
         self.service.wake()
     }
@@ -46,6 +50,7 @@ impl ServiceWorker {
             delivery_gate: Arc::new(Semaphore::new(16)),
             enrollment_gate: Arc::new(Semaphore::new(4)),
             stop_gate: Arc::new(Semaphore::new(8)),
+            transcripts: crate::transcripts::Control::new(),
         }
     }
     pub(crate) async fn execute<T: Send + 'static>(
@@ -120,6 +125,9 @@ impl ServiceWorker {
             }
             "session.open" => self.checkout_open(request, peer).await,
             "host.metrics" => self.host_metrics(request, peer).await,
+            "transcripts.status" | "transcripts.backfill" => {
+                self.transcripts_request(request, peer).await
+            }
             "message.send" => self.send_message(request, peer).await,
             "approval.watch" => self.approval_watch(request, peer).await,
             "conversation.list"
@@ -156,6 +164,32 @@ impl ServiceWorker {
         self.execute(move |s| s.authorize_host_metrics(&request, peer))
             .await??;
         Ok(Ok(serde_json::from_value(serde_json::to_value(sample)?)?))
+    }
+    async fn transcripts_request(
+        &self,
+        request: tower_protocol::Request,
+        peer: tower_pal::Peer,
+    ) -> Result<std::result::Result<tower_protocol::Value, tower_protocol::RpcError>> {
+        if request.method == "transcripts.status" {
+            let connected = self.transcripts.connected();
+            return self
+                .execute(move |s| s.transcripts_status(&request, peer, connected))
+                .await;
+        }
+        let since = match self
+            .execute(move |s| s.transcripts_backfill(&request, peer))
+            .await?
+        {
+            Ok(since) => since,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(match self.transcripts.backfill(since).await {
+            Ok(added) => Ok(serde_json::from_value(serde_json::to_value(added)?)?),
+            Err(reason) => Err(tower_protocol::RpcError::application(
+                "unavailable",
+                &reason,
+            )),
+        })
     }
     async fn clipboard_request(
         &self,

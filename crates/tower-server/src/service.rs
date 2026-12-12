@@ -12,6 +12,7 @@ mod messaging;
 mod scan;
 mod sync;
 mod terminal;
+mod transcripts;
 mod vcs;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

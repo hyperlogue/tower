@@ -73,7 +73,7 @@ pub(crate) fn start(service: ServiceWorker, home: &Path) -> Vec<tokio::task::Joi
 }
 
 /// Waits until `dir` exists. Returns false when it cannot be observed.
-async fn appear(dir: &Path, what: &str) -> bool {
+pub(crate) async fn appear(dir: &Path, what: &str) -> bool {
     while !dir.is_dir() {
         match tower_pal::FileWatch::new(&[dir.to_path_buf()]) {
             Ok(mut watch) if !dir.is_dir() => watch.changed().await,

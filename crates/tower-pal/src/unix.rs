@@ -24,6 +24,11 @@ pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
     }
     Ok((metadata.dev(), metadata.ino()))
 }
+/// The inode that `metadata` describes. Unlike a device number, it names
+/// the same file after a restart.
+pub fn inode(metadata: &fs::Metadata) -> u64 {
+    metadata.ino()
+}
 fn denied(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
