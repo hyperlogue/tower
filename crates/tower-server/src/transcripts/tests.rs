@@ -979,6 +979,10 @@ async fn a_backfill_restores_what_the_server_lost() {
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_tried_again() {
     use std::os::unix::fs::PermissionsExt;
+    // Permissions do not keep the superuser out.
+    if tower_pal::uid() == 0 {
+        return;
+    }
     let f = Fixture::new();
     let (peer, origin) = serve().await;
     let log = claude(&format!("{SESSION}.jsonl"));
