@@ -76,6 +76,7 @@ impl Drop for Fixture {
 struct Peer {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     requests: Mutex<Vec<String>>,
+    reports: Mutex<Vec<Value>>,
     connections: AtomicUsize,
     /// Requests made before transcript sync was offered.
     uninvited: AtomicUsize,
@@ -209,14 +210,20 @@ impl Peer {
         self.requests.lock().unwrap().push(line.clone());
         let mut words = line.split(' ');
         let (method, target) = (words.next().unwrap(), words.next().unwrap());
-        let target = target.strip_prefix("/api/tower/transcripts/").unwrap();
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let body = if head.contains("content-encoding: zstd") {
             zstd::bulk::decompress(&request[..length], 16 * 1024 * 1024).unwrap()
         } else {
             request[..length].to_vec()
         };
-        let (status, body) = self.answer(method, path, query, body);
+        let (status, body) = if target == "/api/tower/health" {
+            let report = serde_json::from_slice(&body).unwrap();
+            self.reports.lock().unwrap().push(report);
+            (200, json!({"accepted":true}))
+        } else {
+            let target = target.strip_prefix("/api/tower/transcripts/").unwrap();
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            self.answer(method, path, query, body)
+        };
         let body = body.to_string();
         let response = format!(
             "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -317,21 +324,32 @@ async fn the_daemon_mirrors_session_files_once_the_server_offers_transcript_sync
     );
     assert_eq!(peer.uninvited.load(Ordering::SeqCst), 0);
     assert!(
-        peer.requests.lock().unwrap()[0]
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| !request.contains("/api/tower/health"))
+            .unwrap()
             .starts_with("post /api/tower/transcripts/claude-code/status ")
     );
     let mut status = Value::Null;
     for _ in 0..100 {
         status = f.run(&["transcripts", "status"]);
-        if status["pending_files"] == 0 && status["tracked"] == 2 {
+        if status["state"] == "idle" && status["tracked_files"] == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(status["last_upload_at"].take().is_u64());
     assert_eq!(
         status,
-        json!({"enabled":true,"connected":true,"remote":url.replace("ws:", "http:").trim_end_matches("/tower"),"tracked":2,"pending_files":0,"pending_bytes":0,"skipped":0,"deleted":0})
+        json!({"enabled":true,"connected":true,"remote":url.replace("ws:", "http:").trim_end_matches("/tower"),"state":"idle","tracked_files":2,"pending_files":0,"pending_bytes":0,"skipped_files":0,"deleted_files":0,"last_upload_at":null,"last_verified_at":null,"issues":[]})
     );
+    // The server was told as much of itself when the connection began.
+    let report = peer.reports.lock().unwrap()[0].clone();
+    assert!(report["reported_at"].is_u64());
+    assert!(["idle", "syncing"].contains(&report["transcripts"]["state"].as_str().unwrap()));
+    assert_eq!(report["transcripts"]["issues"], json!([]));
 
     // Older files are sent when asked for, and a growing file as it grows.
     let refused = f

@@ -41,9 +41,12 @@ struct Peer {
     files: Mutex<BTreeMap<(String, String), Copy>>,
     replaced: Mutex<Vec<(String, u64, Vec<u8>)>>,
     puts: Mutex<Vec<Put>>,
-    gets: AtomicUsize,
+    asks: AtomicUsize,
     /// Whether digests are withheld, as after files were restored short.
     undigested: AtomicBool,
+    /// Bytes at the end of each log that its digest does not cover yet.
+    lag: AtomicUsize,
+    reports: Mutex<Vec<Value>>,
     /// Answers given to the next uploads in place of storing them.
     refusals: Mutex<VecDeque<Response>>,
     offline: AtomicBool,
@@ -92,6 +95,62 @@ impl Peer {
     fn uploaded(&self) -> usize {
         self.puts.lock().unwrap().len()
     }
+    fn told(&self) -> Option<Value> {
+        self.reports.lock().unwrap().last().cloned()
+    }
+    /// The kind and path of each issue last reported.
+    fn issues(&self) -> Vec<(String, String)> {
+        self.told().map_or_default(|told| {
+            told["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|issue| {
+                    let text = |key: &str| issue[key].as_str().unwrap().to_owned();
+                    (text("kind"), text("path"))
+                })
+                .collect()
+        })
+    }
+}
+async fn report(
+    State(peer): State<Arc<Peer>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(refused) = peer.admit(&headers) {
+        return refused;
+    }
+    let keys = |value: &Value| {
+        value
+            .as_object()
+            .map_or_default(|object| object.keys().cloned().collect::<BTreeSet<_>>())
+    };
+    let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let health = &body["transcripts"];
+    let issues = health["issues"].as_array().cloned().unwrap_or_default();
+    let strict = keys(&body) == named(&["reported_at", "transcripts"])
+        && keys(health)
+            == named(&[
+                "state",
+                "tracked_files",
+                "pending_files",
+                "pending_bytes",
+                "skipped_files",
+                "deleted_files",
+                "last_upload_at",
+                "last_verified_at",
+                "issues",
+            ])
+        && issues.len() <= 50
+        && issues.iter().all(|issue| {
+            keys(issue) == named(&["kind", "harness", "path", "detected_at", "detail"])
+        });
+    if !strict || !body["reported_at"].is_u64() {
+        return refusal(400, "invalid_health", json!({}));
+    }
+    peer.reports.lock().unwrap().push(health.clone());
+    Json(json!({"accepted":true})).into_response()
 }
 async fn upload(
     State(peer): State<Arc<Peer>>,
@@ -204,7 +263,7 @@ async fn status(
     if let Some(refused) = peer.admit(&headers) {
         return refused;
     }
-    peer.gets.fetch_add(1, Ordering::SeqCst);
+    peer.asks.fetch_add(1, Ordering::SeqCst);
     let sessions = asked["sessions"]
         .as_array()
         .unwrap()
@@ -226,15 +285,23 @@ async fn status(
                     } else {
                         &copy.bytes[..copy.bytes.len().min(4096)]
                     };
+                    let digested = !peer.undigested.load(Ordering::SeqCst);
+                    let whole = match file.kind {
+                        Kind::State => copy.bytes.len(),
+                        Kind::Log => copy
+                            .bytes
+                            .len()
+                            .saturating_sub(peer.lag.load(Ordering::SeqCst)),
+                    } * usize::from(digested);
                     (file.session == session).then(|| {
                         json!({
                             "path": path,
                             "kind": if file.kind == Kind::State { "state" } else { "log" },
                             "generation": copy.generation,
                             "length": copy.bytes.len(),
-                            "sha256": (!copy.bytes.is_empty()
-                                && !peer.undigested.load(Ordering::SeqCst))
-                            .then(|| hex(head)),
+                            "sha256": (!copy.bytes.is_empty() && digested).then(|| hex(head)),
+                            "content_sha256": (whole > 0).then(|| hex(&copy.bytes[..whole])),
+                            "content_length": whole,
                             "source_mtime": 1,
                             "received_at": "2026-12-12T00:00:00.000Z",
                             "deleted": copy.deleted,
@@ -250,6 +317,7 @@ async fn status(
 async fn serve() -> (Arc<Peer>, String) {
     let peer = Arc::new(Peer::default());
     let router = Router::new()
+        .route("/api/tower/health", axum::routing::put(report))
         .route("/api/tower/transcripts/{harness}/status", post(status))
         .route(
             "/api/tower/transcripts/{harness}/{*path}",
@@ -269,6 +337,7 @@ struct Fixture {
     store: Arc<Store>,
     control: Control,
     task: Option<tokio::task::JoinHandle<()>>,
+    pace: Pace,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -283,9 +352,23 @@ const QUICK: Pace = Pace {
     chunk_bytes: 64 * 1024,
     catch_up_rate: 64 * 1024 * 1024,
     rest: Duration::from_millis(300),
+    // Only a restart has uploaded bytes read again.
+    audit_quiet: Duration::from_secs(3600),
+    audit_retry: Duration::from_millis(400),
+    audit_rate: 1024 * 1024 * 1024,
+    report_gap: Duration::from_millis(100),
+    report_beat: Duration::from_millis(1500),
+};
+/// Reads uploaded bytes again soon after a log has gone quiet.
+const AUDITING: Pace = Pace {
+    audit_quiet: Duration::from_millis(250),
+    ..QUICK
 };
 impl Fixture {
     fn new() -> Self {
+        Self::paced(QUICK)
+    }
+    fn paced(pace: Pace) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Watchers name files through the real directory.
         let root = dir.path().canonicalize().unwrap();
@@ -304,26 +387,28 @@ impl Fixture {
         std::fs::create_dir_all(&paths.home).unwrap();
         tower_pal::private_file(&paths.database, true).unwrap();
         let store = Arc::new(Store::open(&paths.database).unwrap());
-        let (control, task) = Self::launch(&paths, &store, Config::default());
+        let (control, task) = Self::launch(&paths, &store, Config::default(), pace);
         Self {
             _dir: dir,
             paths,
             store,
             control,
             task: Some(task),
+            pace,
         }
     }
     fn launch(
         paths: &tower_pal::Paths,
         store: &Arc<Store>,
         config: Config,
+        pace: Pace,
     ) -> (Control, tokio::task::JoinHandle<()>) {
         let control = Control::new();
         let environment = tower_pal::Environment::from([(
             "HOME".to_owned(),
             paths.home.to_string_lossy().into_owned(),
         )]);
-        let task = launch(paths, store.clone(), &control, &config, environment, QUICK)
+        let task = launch(paths, store.clone(), &control, &config, environment, pace)
             .unwrap()
             .unwrap();
         (control, task)
@@ -337,7 +422,7 @@ impl Fixture {
     /// Replaces the syncer with one that starts as a restarted daemon would.
     async fn restart(&mut self, config: Config) {
         self.stop().await;
-        let (control, task) = Self::launch(&self.paths, &self.store, config);
+        let (control, task) = Self::launch(&self.paths, &self.store, config, self.pace);
         (self.control, self.task) = (control, Some(task));
     }
     fn aged(&self, path: &str, days: u32) {
@@ -362,6 +447,14 @@ impl Fixture {
             .open(self.home(path))
             .unwrap();
         file.write_all(bytes).unwrap();
+    }
+    /// How far along the cursors are, whenever they got there.
+    fn counts(&self) -> tower_store::TranscriptCounts {
+        tower_store::TranscriptCounts {
+            last_upload_at: None,
+            last_verified_at: None,
+            ..self.store.transcript_counts().unwrap().1
+        }
     }
     fn cursor(&self, path: &str) -> Option<TranscriptFile> {
         let remote = self.store.transcript_counts().unwrap().0?;
@@ -473,10 +566,7 @@ async fn session_files_are_mirrored_and_followed_as_they_grow() {
             ("generation=0&offset=8".to_owned(), 6)
         ]
     );
-    eventually("the cursors are saved", || {
-        f.store.transcript_counts().unwrap().1.pending_files == 0
-    })
-    .await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
     let (remote, counts) = f.store.transcript_counts().unwrap();
     assert_eq!(remote.as_deref(), Some(origin.as_str()));
     assert_eq!((counts.tracked, counts.skipped, counts.deleted), (7, 0, 0));
@@ -506,10 +596,7 @@ async fn session_files_are_mirrored_and_followed_as_they_grow() {
     // A session the harness deleted is forgotten here and kept there.
     std::fs::remove_dir_all(f.home(&claude(SESSION))).unwrap();
     std::fs::remove_file(f.home(&claude(&log))).unwrap();
-    eventually("the cursors are dropped", || {
-        f.store.transcript_counts().unwrap().1.tracked == 2
-    })
-    .await;
+    eventually("the cursors are dropped", || f.counts().tracked == 2).await;
     assert!(f.cursor(&claude(&log)).is_none());
     assert_eq!(peer.files.lock().unwrap().len(), 6);
 }
@@ -590,7 +677,7 @@ async fn a_lost_cursor_table_is_rebuilt_from_what_the_server_holds() {
     f.write(&claude(&other), b"first\n");
     let connection = f.control.connect(origin.clone(), KEY.into());
     eventually("the files are stored", || {
-        f.store.transcript_counts().unwrap().1
+        f.counts()
             == tower_store::TranscriptCounts {
                 tracked: 3,
                 ..Default::default()
@@ -613,10 +700,7 @@ async fn a_lost_cursor_table_is_rebuilt_from_what_the_server_holds() {
             && peer.stored("claude-code", &mirrored(&other)).unwrap() == b"another file\n"
     })
     .await;
-    eventually("the cursors are saved", || {
-        f.store.transcript_counts().unwrap().1.pending_files == 0
-    })
-    .await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
     assert_eq!(
         peer.uploads(&log),
         [
@@ -645,7 +729,7 @@ async fn a_lost_cursor_table_is_rebuilt_from_what_the_server_holds() {
         .truncate(4);
     f.append(&claude(&log), b"four\n");
     f.restart(Config::default()).await;
-    let gets = peer.gets.load(Ordering::SeqCst);
+    let sent = peer.uploads(&log).len();
     let _connection = f.control.connect(origin.clone(), KEY.into());
     eventually("the gap is filled", || {
         peer.stored("claude-code", &mirrored(&log)).unwrap() == b"one\ntwo\nthree\nfour\n"
@@ -655,21 +739,19 @@ async fn a_lost_cursor_table_is_rebuilt_from_what_the_server_holds() {
         peer.uploads(&log).last().unwrap(),
         &("generation=0&offset=4".to_owned(), 15)
     );
-    assert_eq!(peer.gets.load(Ordering::SeqCst), gets + 1);
+    assert_eq!(peer.uploads(&log).len(), sent + 1);
 
     // Another server is owed everything.
     let (second, elsewhere) = serve().await;
     let _connection = f.control.connect(elsewhere.clone(), KEY.into());
     eventually("the other server holds the files", || {
         second.files.lock().unwrap().len() == 3
-            && f.store.transcript_counts().unwrap()
-                == (
-                    Some(elsewhere.clone()),
-                    tower_store::TranscriptCounts {
-                        tracked: 3,
-                        ..Default::default()
-                    },
-                )
+            && f.store.transcript_counts().unwrap().0.as_ref() == Some(&elsewhere)
+            && f.counts()
+                == tower_store::TranscriptCounts {
+                    tracked: 3,
+                    ..Default::default()
+                }
     })
     .await;
     assert_eq!(
@@ -689,10 +771,7 @@ async fn the_servers_answers_correct_or_end_a_files_upload() {
     }
     let connection = f.control.connect(origin.clone(), KEY.into());
     eventually("the files are stored", || peer.uploaded() == 5).await;
-    eventually("the cursors are saved", || {
-        f.store.transcript_counts().unwrap().1.pending_files == 0
-    })
-    .await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
 
     // Resume where the server says its copy ends.
     peer.files
@@ -754,15 +833,9 @@ async fn the_servers_answers_correct_or_end_a_files_upload() {
         .unwrap()
         .push_back(refusal(413, "too_large", json!({})));
     f.append(&claude(&name(5)), b"two\n");
-    eventually("the fifth file is skipped", || {
-        f.store.transcript_counts().unwrap().1.skipped == 1
-    })
-    .await;
+    eventually("the fifth file is skipped", || f.counts().skipped == 1).await;
     f.append(&claude(&name(4)), b"two\n");
-    eventually("the fourth file is given up", || {
-        f.store.transcript_counts().unwrap().1.deleted == 1
-    })
-    .await;
+    eventually("the fourth file is given up", || f.counts().deleted == 1).await;
     let sent = peer.uploaded();
     f.append(&claude(&name(4)), b"three\n");
     f.append(&claude(&name(5)), b"three\n");
@@ -846,10 +919,7 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     assert_eq!(peer.uploaded(), 3);
     f.append(&revived, b"new\n");
     eventually("the revived file is stored", || peer.uploaded() == 4).await;
-    eventually("the cursors are saved", || {
-        f.store.transcript_counts().unwrap().1.pending_files == 0
-    })
-    .await;
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
     drop(connection);
     f.stop().await;
 
@@ -938,7 +1008,7 @@ async fn a_backfill_restores_what_the_server_lost() {
     }
     let _connection = f.control.connect(origin, KEY.into());
     eventually("the files are stored", || {
-        peer.uploaded() == 3 && f.store.transcript_counts().unwrap().1.pending_files == 0
+        peer.uploaded() == 3 && f.counts().pending_files == 0
     })
     .await;
     peer.files.lock().unwrap().remove(&key(1));
@@ -998,7 +1068,7 @@ async fn a_file_that_cannot_be_read_is_tried_again() {
     eventually("the readable file is stored", || peer.uploaded() == 1).await;
     settle().await;
     assert_eq!(
-        f.store.transcript_counts().unwrap().1,
+        f.counts(),
         tower_store::TranscriptCounts {
             tracked: 2,
             pending_files: 1,
@@ -1006,17 +1076,156 @@ async fn a_file_that_cannot_be_read_is_tried_again() {
             ..Default::default()
         }
     );
+    eventually("the owner is told", || {
+        peer.told().is_some_and(|told| told["state"] == "waiting")
+            && peer.issues()
+                == [(
+                    "unreadable".to_owned(),
+                    mirrored(&format!("{SESSION}.jsonl")),
+                )]
+    })
+    .await;
     mode(0o600);
     eventually("the other file is stored", || peer.uploaded() == 2).await;
-    eventually("the cursors are saved", || {
-        f.store.transcript_counts().unwrap().1.pending_files == 0
+    eventually("the cursors are saved", || f.counts().pending_files == 0).await;
+    eventually("the issue is withdrawn", || {
+        peer.told().is_some_and(|told| told["state"] == "idle") && peer.issues().is_empty()
     })
     .await;
 }
 
 #[tokio::test]
-async fn nothing_runs_when_sync_is_switched_off_or_its_exclusions_are_unreadable() {
+async fn a_log_rewritten_where_it_was_uploaded_is_found_and_sent_again() {
+    use std::io::{Seek, SeekFrom};
+    let f = Fixture::paced(AUDITING);
+    let (peer, origin) = serve().await;
+    let log = format!("{SESSION}.jsonl");
+    let other = format!("{OTHER}.jsonl");
+    let first = vec![b'a'; 6000];
+    f.write(&claude(&log), &first);
+    f.write(&claude(&other), b"other\n");
+    let _connection = f.control.connect(origin, KEY.into());
+    let read = |name: &str| Some(f.cursor(&claude(name))?.verified?.length);
+    eventually(
+        "the quiet logs are read against the server's digests",
+        || (read(&log), read(&other)) == (Some(6000), Some(6)),
+    )
+    .await;
+
+    // What has not changed since is neither asked about nor read again.
+    let asks = peer.asks.load(Ordering::SeqCst);
+    tokio::time::sleep(AUDITING.audit_quiet * 3).await;
+    assert_eq!(peer.asks.load(Ordering::SeqCst), asks);
+    assert_eq!(peer.uploaded(), 2);
+
+    // The server's digest trails a log that grew: the rest is read later.
+    peer.lag.store(3, Ordering::SeqCst);
+    f.append(&claude(&other), b"more\n");
+    eventually("the digested bytes are read", || read(&other) == Some(8)).await;
+    peer.lag.store(0, Ordering::SeqCst);
+    eventually("the rest is read", || read(&other) == Some(11)).await;
+    assert!(peer.issues().is_empty());
+
+    // Bytes past the head change where they lie.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.home(&claude(&log)))
+        .unwrap();
+    file.seek(SeekFrom::Start(5000)).unwrap();
+    file.write_all(b"b").unwrap();
+    drop(file);
+    let mut rewritten = first.clone();
+    rewritten[5000] = b'b';
+    eventually("the rewritten log is a new copy", || {
+        peer.generation("claude-code", &mirrored(&log)) == Some(1)
+            && peer.stored("claude-code", &mirrored(&log)).unwrap() == rewritten
+    })
+    .await;
+    assert_eq!(*peer.replaced.lock().unwrap(), [(mirrored(&log), 0, first)]);
+    let told = [("content_mismatch".to_owned(), mirrored(&log))];
+    eventually("the owner is told", || peer.issues() == told).await;
+    eventually("the new copy is read too", || {
+        f.cursor(&claude(&log)).is_some_and(|row| {
+            row.generation == 1 && row.verified.is_some_and(|seen| seen.length == 6000)
+        })
+    })
+    .await;
+    tokio::time::sleep(AUDITING.report_gap * 3).await;
+    assert_eq!(peer.issues(), told);
+    assert_eq!(peer.generation("claude-code", &mirrored(&other)), Some(0));
+    assert_eq!(peer.uploaded(), 4);
+}
+
+#[tokio::test]
+async fn the_server_is_told_how_the_mirroring_stands() {
     let f = Fixture::new();
+    let (peer, origin) = serve().await;
+    let name = |n: u32| format!("{n:08}-2222-4333-8444-555555555555.jsonl");
+    eventually("the syncer waits for a connection", || {
+        f.control.state() == super::State::Waiting
+    })
+    .await;
+    f.write(&claude(&name(1)), b"one\n");
+    let _connection = f.control.connect(origin, KEY.into());
+    let told = |key: &str| peer.told().map_or(Value::Null, |told| told[key].clone());
+    eventually("the first file is reported", || {
+        told("tracked_files") == 1 && told("pending_files") == 0 && told("state") == "idle"
+    })
+    .await;
+    assert!(told("last_upload_at").is_u64() && told("last_verified_at").is_null());
+    assert!(peer.issues().is_empty());
+
+    // What the server refuses is listed, and so is why an upload waits.
+    peer.refusals
+        .lock()
+        .unwrap()
+        .push_back(refusal(413, "too_large", json!({})));
+    f.write(&claude(&name(2)), b"two\n");
+    eventually("the refusal is reported", || {
+        told("skipped_files") == 1 && peer.issues() == [("rejected".to_owned(), mirrored(&name(2)))]
+    })
+    .await;
+    assert_eq!(
+        peer.told().unwrap()["issues"][0]["detail"],
+        "refused: too_large"
+    );
+    peer.refusals
+        .lock()
+        .unwrap()
+        .push_back(refusal(507, "storage_low", json!({})));
+    f.append(&claude(&name(1)), b"more\n");
+    eventually("the full server is reported", || {
+        told("state") == "waiting"
+            && told("pending_bytes") == 5
+            && peer.issues()
+                == [
+                    ("storage_low".to_owned(), mirrored(&name(1))),
+                    ("rejected".to_owned(), mirrored(&name(2))),
+                ]
+    })
+    .await;
+
+    // The owner's command line says the same, and the server hears it
+    // again after a while though nothing changed.
+    assert_eq!(
+        health(&f.store, f.control.state()).unwrap().1,
+        peer.told().unwrap()
+    );
+    let reports = peer.reports.lock().unwrap().len();
+    tokio::time::sleep(QUICK.report_beat / 2).await;
+    assert_eq!(peer.reports.lock().unwrap().len(), reports);
+    eventually("the report is repeated", || {
+        peer.reports.lock().unwrap().len() > reports
+    })
+    .await;
+    let reports = peer.reports.lock().unwrap();
+    assert_eq!(reports[reports.len() - 1], reports[reports.len() - 2]);
+}
+
+#[tokio::test]
+async fn a_machine_that_mirrors_nothing_says_only_that() {
+    let f = Fixture::new();
+    f.write(&claude(&format!("{SESSION}.jsonl")), b"one\n");
     for config in [
         Config {
             enabled: false,
@@ -1027,16 +1236,28 @@ async fn nothing_runs_when_sync_is_switched_off_or_its_exclusions_are_unreadable
             ..Config::default()
         },
     ] {
-        let control = Control::new();
-        let started = launch(
-            &f.paths,
-            f.store.clone(),
-            &control,
-            &config,
-            Default::default(),
-            QUICK,
-        );
-        assert!(started.unwrap().is_none());
+        let (peer, origin) = serve().await;
+        let (control, task) = Fixture::launch(&f.paths, &f.store, config, QUICK);
         assert!(control.backfill(None).await.is_err());
+        let _connection = control.connect(origin, KEY.into());
+        eventually("the server is told", || peer.told().is_some()).await;
+        settle().await;
+        assert_eq!(
+            peer.told().unwrap(),
+            json!({
+                "state": "disabled",
+                "tracked_files": 0,
+                "pending_files": 0,
+                "pending_bytes": 0,
+                "skipped_files": 0,
+                "deleted_files": 0,
+                "last_upload_at": null,
+                "last_verified_at": null,
+                "issues": [],
+            })
+        );
+        assert_eq!(control.state(), super::State::Disabled);
+        assert_eq!((peer.uploaded(), peer.asks.load(Ordering::SeqCst)), (0, 0));
+        task.abort();
     }
 }

@@ -12,7 +12,7 @@ use std::{
 };
 use tower_agents::Harness;
 use tower_allgather::transcripts::{Exclusions, HEAD_BYTES, Kind, STATE_MAX_BYTES, session_file};
-use tower_store::{TranscriptFile, TranscriptState};
+use tower_store::{TranscriptFile, TranscriptState, TranscriptVerified};
 
 /// One harness's session files: `tree` below `base`, which the server's
 /// paths are relative to.
@@ -62,6 +62,16 @@ pub(super) struct Prepared {
     /// The file's leading bytes, while the cursor still lies among them.
     pub head: Vec<u8>,
     pub cwd: Option<String>,
+    /// Uploaded bytes were rewritten in a file that was not replaced.
+    pub mismatch: bool,
+}
+/// A cursor set against the copy the server reports.
+pub(super) struct Checked {
+    pub row: TranscriptFile,
+    /// Uploaded bytes were rewritten in a file that was not replaced.
+    pub mismatch: bool,
+    /// Bytes read for the digest of all the server holds.
+    pub read: u64,
 }
 pub(super) struct Body {
     pub bytes: Vec<u8>,
@@ -91,6 +101,18 @@ fn leading(file: &mut File, length: u64) -> io::Result<Vec<u8>> {
 }
 pub(super) fn digest(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
+}
+/// The digest of a file's first `length` bytes, which may be many.
+fn long_digest(file: &mut File, length: u64) -> io::Result<Vec<u8>> {
+    let (mut hasher, mut buffer) = (Sha256::new(), vec![0; 256 * 1024]);
+    file.seek(SeekFrom::Start(0))?;
+    let mut file = file.take(length);
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return Ok(hasher.finalize().to_vec()),
+            read => hasher.update(&buffer[..read]),
+        }
+    }
 }
 /// A file reached only through real directories. A link could name
 /// anything on the machine.
@@ -300,7 +322,7 @@ impl Local {
         let (mut file, metadata) = open(&row.path)?;
         let inode = tower_pal::inode(&metadata);
         let size = metadata.len();
-        let mut head = Vec::new();
+        let (mut head, mut mismatch) = (Vec::new(), false);
         let raw = if row.whole {
             if size > STATE_MAX_BYTES {
                 return Err(io::ErrorKind::FileTooLarge.into());
@@ -308,17 +330,17 @@ impl Local {
             row.offset = 0;
             leading(&mut file, STATE_MAX_BYTES)?
         } else {
-            let replaced = row.inode != inode
-                || size < row.offset
-                || match &row.head_sha256 {
-                    Some(sent) => *sent != digest(&leading(&mut file, row.offset.min(HEAD_BYTES))?),
-                    None => false,
-                };
-            if replaced {
+            let rewritten = match &row.head_sha256 {
+                Some(sent) => *sent != digest(&leading(&mut file, row.offset.min(HEAD_BYTES))?),
+                None => false,
+            };
+            let replaced = row.inode != inode || size < row.offset;
+            mismatch = rewritten && !replaced;
+            if rewritten || replaced {
                 // Only a copy the server holds part of needs a successor.
                 row.generation += u64::from(row.offset > 0);
                 row.offset = 0;
-                row.head_sha256 = None;
+                (row.head_sha256, row.verified) = (None, None);
             }
             if row.offset < HEAD_BYTES {
                 head = leading(&mut file, HEAD_BYTES)?;
@@ -358,17 +380,23 @@ impl Local {
             body,
             head,
             cwd,
+            mismatch,
         })
     }
-    /// The cursor `row` should have, given the copy the server reports.
+    /// The cursor `row` should have, given the copy the server reports. A
+    /// `thorough` look also reads all the server has a digest of, unless
+    /// that much was read before and the file has not changed since.
     pub(super) fn compare(
         mut row: TranscriptFile,
         stored: Option<&Stored>,
-    ) -> io::Result<TranscriptFile> {
+        thorough: bool,
+        now: u64,
+    ) -> io::Result<Checked> {
         let (mut file, metadata) = open(&row.path)?;
         let inode = tower_pal::inode(&metadata);
-        let size = metadata.len();
+        let (size, mtime) = (metadata.len(), millis(&metadata));
         let moved = row.offset > 0 && row.inode != inode;
+        let (mut mismatch, mut read) = (false, 0);
         row.head_sha256 = None;
         match stored {
             Some(stored) if stored.deleted => row.state = TranscriptState::Deleted,
@@ -380,33 +408,73 @@ impl Local {
             }
             // A copy restarted here that the server has not seen any of.
             Some(stored) if row.generation > stored.generation => row.offset = 0,
-            Some(stored) if moved || size < stored.length => {
-                row.generation = stored.generation + 1;
-                row.offset = 0;
-            }
             Some(stored) => {
+                // Only bytes this cursor sent from this file can have been rewritten.
+                let ours = row.offset > 0 && !moved && row.generation == stored.generation;
                 row.generation = stored.generation;
                 let head = digest(&leading(&mut file, stored.length.min(HEAD_BYTES))?);
-                match &stored.sha256 {
-                    Some(sent) if *sent == hex(&head) => {
-                        row.offset = stored.length;
-                        row.head_sha256 = Some(head);
+                let begins = stored
+                    .sha256
+                    .as_ref()
+                    .map(|sent| size >= stored.length && *sent == hex(&head));
+                let read_before = ours
+                    && row.verified.is_some_and(|seen| {
+                        seen.mtime == mtime && seen.length >= stored.content_length
+                    });
+                let whole = match &stored.content_sha256 {
+                    Some(sent)
+                        if thorough
+                            && !read_before
+                            && begins == Some(true)
+                            && (1..=stored.length).contains(&stored.content_length) =>
+                    {
+                        read = stored.content_length;
+                        Some(*sent == hex(&long_digest(&mut file, read)?))
                     }
-                    Some(_) => {
-                        row.generation += 1;
-                        row.offset = 0;
-                    }
+                    _ => None,
+                };
+                // A file put in another's place continues the server's copy
+                // only when all of that copy is known to begin it.
+                let continues = if moved {
+                    whole == Some(true) && read == stored.length
+                } else {
+                    whole != Some(false)
+                };
+                match begins {
                     // Without a digest, the server compares what it holds
                     // with the bytes sent over it.
                     None => row.offset = 0,
+                    Some(true) if continues => {
+                        row.offset = stored.length;
+                        row.head_sha256 = Some(head);
+                        if whole == Some(true) {
+                            row.verified = Some(TranscriptVerified {
+                                length: read,
+                                mtime,
+                                at: now,
+                            });
+                        }
+                    }
+                    Some(_) => {
+                        mismatch = ours && size >= stored.length;
+                        row.generation += 1;
+                        row.offset = 0;
+                    }
                 }
             }
             None => row.offset = 0,
         }
+        if row.verified.is_some_and(|seen| seen.length > row.offset) {
+            row.verified = None;
+        }
         row.inode = inode;
         row.size = size;
-        row.mtime = millis(&metadata);
-        Ok(row)
+        row.mtime = mtime;
+        Ok(Checked {
+            row,
+            mismatch,
+            read,
+        })
     }
 }
 fn hex(bytes: &[u8]) -> String {

@@ -5,12 +5,16 @@ mod files;
 mod remote;
 #[cfg(test)]
 mod tests;
-use files::{Found, Local, Prepared};
+use files::{Checked, Found, Local, Prepared};
 use remote::{Failure, Link, Receipt, Stored};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -19,7 +23,7 @@ use tokio::{
     time::Instant,
 };
 use tower_allgather::transcripts::{HEAD_BYTES, STATUS_MAX_SESSIONS};
-use tower_store::{Store, TranscriptFile, TranscriptState};
+use tower_store::{Store, TranscriptFile, TranscriptIssue, TranscriptState};
 
 #[derive(Clone, Copy)]
 struct Pace {
@@ -32,6 +36,17 @@ struct Pace {
     catch_up_rate: u64,
     /// How long a file that could not be read is left alone.
     rest: Duration,
+    /// A log is read against the server's digest of it once nothing has
+    /// changed it for this long,
+    audit_quiet: Duration,
+    /// and again this much later while that digest is of less than was sent.
+    audit_retry: Duration,
+    /// Bytes a second read for such digests.
+    audit_rate: u64,
+    /// Reports to the server are at least this far apart,
+    report_gap: Duration,
+    /// and no further apart than this.
+    report_beat: Duration,
 }
 const PACE: Pace = Pace {
     quiet: Duration::from_secs(2),
@@ -39,8 +54,28 @@ const PACE: Pace = Pace {
     chunk_bytes: 4 * 1024 * 1024,
     catch_up_rate: 4 * 1024 * 1024,
     rest: Duration::from_secs(60),
+    // The server digests a log a minute after its last upload.
+    audit_quiet: Duration::from_secs(300),
+    audit_retry: Duration::from_secs(1800),
+    audit_rate: 32 * 1024 * 1024,
+    report_gap: Duration::from_secs(30),
+    report_beat: Duration::from_secs(300),
 };
 const UPLOADS: usize = 2;
+/// Uploaded bytes one request has read against the server's digests, after
+/// which no further file joins it.
+const AUDIT_BATCH: u64 = 64 * 1024 * 1024;
+/// Failed uploads in a row that make a file's trouble worth telling.
+const FAILURES: u32 = 3;
+const ISSUES: usize = 50;
+/// How long a rewritten file stays listed once it has been sent again.
+const MISMATCH_SHOWN: u64 = 86_400_000;
+const MISMATCH: &str = "content_mismatch";
+const REJECTED: &str = "rejected";
+const UNREADABLE: &str = "unreadable";
+const STORAGE_LOW: &str = "storage_low";
+const UPLOAD_FAILED: &str = "upload_failed";
+const REWRITTEN: &str = "Local bytes differ from the uploaded copy";
 /// Files each macOS watcher keeps open to hear writes through held descriptors.
 const FOLLOWED: usize = 32;
 
@@ -56,10 +91,31 @@ enum Command {
         reply: oneshot::Sender<Result<Added, String>>,
     },
 }
+/// How the mirroring stands, as the server and the owner are told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum State {
+    Disabled,
+    Idle,
+    Syncing,
+    /// Backing off, or without a connection.
+    Waiting,
+}
+impl State {
+    const ALL: [Self; 4] = [Self::Disabled, Self::Idle, Self::Syncing, Self::Waiting];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Syncing => "syncing",
+            Self::Waiting => "waiting",
+        }
+    }
+}
 struct Shared {
     link: watch::Sender<Option<Arc<Link>>>,
     commands: mpsc::Sender<Command>,
     seat: Mutex<Option<mpsc::Receiver<Command>>>,
+    state: Arc<AtomicU8>,
 }
 /// How the rest of the daemon reaches the syncer.
 #[derive(Clone)]
@@ -89,6 +145,7 @@ impl Control {
             link: watch::channel(None).0,
             commands,
             seat: Mutex::new(Some(seat)),
+            state: Arc::default(),
         }))
     }
     pub(crate) fn connect(&self, origin: String, key: String) -> Connected {
@@ -99,9 +156,12 @@ impl Control {
             link,
         }
     }
-    /// Whether the syncer runs beside a connection that takes its uploads.
+    /// Whether a connection is up that the server takes uploads beside.
     pub(crate) fn connected(&self) -> bool {
-        self.0.link.receiver_count() > 0 && self.0.link.borrow().is_some()
+        self.0.link.borrow().is_some()
+    }
+    pub(crate) fn state(&self) -> State {
+        State::ALL[usize::from(self.0.state.load(Ordering::Relaxed)) % State::ALL.len()]
     }
     /// Starts tracking files modified since `since`, in epoch milliseconds,
     /// or within the configured lookback.
@@ -117,7 +177,76 @@ impl Control {
     }
 }
 
-/// Starts the syncer, unless the owner switched it off.
+/// The server the cursors belong to, and what it and the owner are told of
+/// the mirroring.
+pub(crate) fn health(store: &Store, state: State) -> tower_store::Result<(Option<String>, Value)> {
+    // A machine that mirrors nothing says nothing of its files.
+    let (remote, counts, problems) = if state == State::Disabled {
+        Default::default()
+    } else {
+        let (remote, counts) = store.transcript_counts()?;
+        (remote, counts, store.transcript_problems()?)
+    };
+    let now = now_ms();
+    let mut issues = problems
+        .into_iter()
+        .filter(|problem| {
+            let issue = &problem.issue;
+            problem.pending || issue.kind != MISMATCH || issue.at + MISMATCH_SHOWN > now
+        })
+        // The server takes no longer path, and no report that has one.
+        .filter(|problem| problem.relative_path.encode_utf16().count() <= 1024)
+        .take(ISSUES)
+        .map(|problem| {
+            json!({
+                "kind": problem.issue.kind,
+                "harness": problem.harness,
+                "path": problem.relative_path,
+                "detected_at": problem.issue.at,
+                "detail": problem.issue.detail,
+            })
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let health = json!({
+            "state": state.name(),
+            "tracked_files": counts.tracked,
+            "pending_files": counts.pending_files,
+            "pending_bytes": counts.pending_bytes,
+            "skipped_files": counts.skipped,
+            "deleted_files": counts.deleted,
+            "last_upload_at": counts.last_upload_at,
+            "last_verified_at": counts.last_verified_at,
+            "issues": issues,
+        });
+        // The server takes reports of up to 64 KiB.
+        if health.to_string().len() <= 60_000 || issues.pop().is_none() {
+            return Ok((remote, health));
+        }
+    }
+}
+/// Tells each connection that nothing is mirrored from this machine.
+async fn decline(
+    store: Arc<Store>,
+    client: reqwest::Client,
+    mut link: watch::Receiver<Option<Arc<Link>>>,
+    beat: Duration,
+) {
+    loop {
+        let connected = link.borrow_and_update().clone();
+        if let (Some(connected), Ok((_, health))) = (&connected, health(&store, State::Disabled)) {
+            let _ = remote::health(&client, connected, &health).await;
+        }
+        tokio::select! {
+            changed = link.changed() => if changed.is_err() {
+                return;
+            },
+            () = tokio::time::sleep(beat), if connected.is_some() => {}
+        }
+    }
+}
+
+/// Starts the syncer, or what tells the server that the owner switched it off.
 pub(crate) fn start(
     paths: &tower_pal::Paths,
     store: Arc<Store>,
@@ -142,22 +271,29 @@ fn launch(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    let (Some(commands), true) = (seat, config.enabled) else {
+    let Some(commands) = seat else {
         return Ok(None);
-    };
-    // Uploading what an unreadable exclusion meant to keep back is the one
-    // mistake that cannot be undone, so nothing is uploaded instead.
-    let exclusions = match config.exclusions(&paths.home) {
-        Ok(exclusions) => exclusions,
-        Err(error) => {
-            eprintln!("tower: transcript sync is off: {error}");
-            return Ok(None);
-        }
     };
     let Some(client) = remote::client() else {
         return Err(crate::Error::Other(
             "Cannot create transcript client".into(),
         ));
+    };
+    // Uploading what an unreadable exclusion meant to keep back is the one
+    // mistake that cannot be undone, so nothing is uploaded instead.
+    let exclusions = config.enabled.then(|| {
+        config
+            .exclusions(&paths.home)
+            .map_err(|error| eprintln!("tower: transcript sync is off: {error}"))
+    });
+    let Some(Ok(exclusions)) = exclusions else {
+        let link = control.0.link.subscribe();
+        return Ok(Some(tokio::spawn(decline(
+            store,
+            client,
+            link,
+            pace.report_beat,
+        ))));
     };
     let (notify, events) = mpsc::unbounded_channel();
     let syncer = Syncer {
@@ -178,6 +314,9 @@ fn launch(
         hold: None,
         backoff: Duration::from_secs(1),
         budget: Instant::now(),
+        audit_after: Instant::now(),
+        state: control.0.state.clone(),
+        reports: Reports::new(),
         refused: BTreeSet::new(),
         notify,
         events,
@@ -206,6 +345,11 @@ struct Tracked {
     busy: bool,
     /// When a file that could not be read is tried again.
     rest: Option<Instant>,
+    /// When the file has been quiet long enough to read against the
+    /// server's digest of it.
+    audit: Option<Instant>,
+    /// Uploads that failed in a row.
+    failures: u32,
 }
 impl Tracked {
     fn new(row: TranscriptFile) -> Self {
@@ -215,6 +359,8 @@ impl Tracked {
             compared: Compared::No,
             busy: false,
             rest: None,
+            audit: None,
+            failures: 0,
         }
     }
     /// Whether a request for the file may start.
@@ -227,6 +373,42 @@ impl Tracked {
             Compared::No => self.pending(),
             Compared::Owed => self.row.state == TranscriptState::Active,
             Compared::Yes => false,
+        }
+    }
+    /// Whether a log's uploaded bytes have changed, or grown, since they
+    /// were read against the server's digest of them.
+    fn unaudited(&self) -> bool {
+        let row = &self.row;
+        row.state == TranscriptState::Active
+            && !row.whole
+            && row.offset > 0
+            && row.offset == row.size
+            && row
+                .verified
+                .is_none_or(|seen| seen.mtime != row.mtime || seen.length < row.offset)
+    }
+    /// Records what keeps the file from being mirrored, when first seen.
+    /// Rewritten bytes are news each time.
+    fn flag(&mut self, kind: &str, detail: &str) {
+        let known = |issue: &TranscriptIssue| issue.kind == kind && kind != MISMATCH;
+        if !self.row.issue.as_ref().is_some_and(known) {
+            self.row.issue = Some(TranscriptIssue {
+                kind: kind.to_owned(),
+                detail: detail
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(250)
+                    .collect(),
+                at: now_ms(),
+            });
+        }
+    }
+    /// Drops an issue that a success has answered.
+    fn clear(&mut self, kinds: &[&str]) {
+        if let Some(issue) = &self.row.issue
+            && kinds.contains(&issue.kind.as_str())
+        {
+            self.row.issue = None;
         }
     }
     fn pending(&self) -> bool {
@@ -256,7 +438,7 @@ enum Outcome {
     /// The file is no longer there.
     Gone,
     /// The file could not be read.
-    Unreadable,
+    Unreadable(String),
     /// The file will never be taken as it is.
     Unsendable(&'static str),
     /// Nothing was left to send.
@@ -264,6 +446,8 @@ enum Outcome {
     Sent {
         row: TranscriptFile,
         head: Vec<u8>,
+        /// Uploaded bytes were rewritten in a file that was not replaced.
+        mismatch: bool,
         result: Result<Receipt, Failure>,
     },
 }
@@ -276,11 +460,36 @@ enum Done {
     },
     Verified {
         harness: String,
-        paths: Vec<String>,
+        /// Each file asked about, and whether all the server has a digest
+        /// of was to be read.
+        paths: Vec<(String, bool)>,
         started: Instant,
         /// Each file's corrected cursor, unless the file could not be read.
-        result: Result<Vec<(String, std::io::Result<TranscriptFile>)>, Failure>,
+        result: Result<Vec<(String, std::io::Result<Checked>)>, Failure>,
     },
+    /// What the server was told, unless it had been told the same.
+    Reported(Result<Option<Value>, Failure>),
+}
+struct Reports {
+    busy: bool,
+    /// Whether what a report says may have changed.
+    stale: bool,
+    /// When the next may go.
+    next: Instant,
+    /// What the server was last told, and when.
+    told: Option<(Instant, Value)>,
+    refused: bool,
+}
+impl Reports {
+    fn new() -> Self {
+        Self {
+            busy: false,
+            stale: true,
+            next: Instant::now(),
+            told: None,
+            refused: false,
+        }
+    }
 }
 type Changes = (usize, Option<BTreeSet<PathBuf>>);
 
@@ -306,6 +515,10 @@ struct Syncer {
     backoff: Duration,
     /// When the next chunk of a file nobody is writing may go.
     budget: Instant,
+    /// When files may next be read against the server's digests.
+    audit_after: Instant,
+    state: Arc<AtomicU8>,
+    reports: Reports,
     /// Harnesses the connected server mirrors nothing for.
     refused: BTreeSet<String>,
     notify: mpsc::UnboundedSender<Changes>,
@@ -369,29 +582,36 @@ async fn send(
         body,
         head,
         cwd,
+        mismatch,
     } = match blocking(move || local.prepare(row, chunk)).await {
         Some(Ok(prepared)) => prepared,
         Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return Outcome::Gone,
         Some(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            return Outcome::Unsendable("state files are limited to 1 MiB");
+            return Outcome::Unsendable("State files are limited to 1 MiB");
         }
-        _ => return Outcome::Unreadable,
+        Some(Err(error)) => return Outcome::Unreadable(error.to_string()),
+        None => return Outcome::Unreadable("The file could not be read".into()),
     };
     let Some(body) = body else {
         return Outcome::Idle(row);
     };
     let result = remote::put(&client, &link, &row, body, cwd.as_deref()).await;
-    Outcome::Sent { row, head, result }
+    Outcome::Sent {
+        row,
+        head,
+        mismatch,
+        result,
+    }
 }
 async fn verify(
     client: reqwest::Client,
     link: Arc<Link>,
     harness: String,
-    rows: Vec<TranscriptFile>,
-) -> Result<Vec<(String, std::io::Result<TranscriptFile>)>, Failure> {
+    rows: Vec<(TranscriptFile, bool)>,
+) -> Result<Vec<(String, std::io::Result<Checked>)>, Failure> {
     let sessions = rows
         .iter()
-        .map(|row| row.native_session_id.clone())
+        .map(|(row, _)| row.native_session_id.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
@@ -399,10 +619,10 @@ async fn verify(
         remote::status(&client, &link, &harness, &sessions).await?;
     blocking(move || {
         rows.into_iter()
-            .map(|row| {
+            .map(|(row, thorough)| {
                 let path = row.path.clone();
                 let stored = stored.get(&row.relative_path);
-                (path, Local::compare(row, stored))
+                (path, Local::compare(row, stored, thorough, now_ms()))
             })
             .collect()
     })
@@ -448,8 +668,9 @@ impl Syncer {
         (self.uploading, self.catching_up, self.verifying) = (0, false, false);
         (self.hold, self.backoff) = (None, Duration::from_secs(1));
         self.refused.clear();
+        self.reports = Reports::new();
         for file in self.files.values_mut() {
-            file.busy = false;
+            (file.busy, file.failures) = (false, 0);
             if file.compared == Compared::Yes {
                 file.compared = Compared::No;
             }
@@ -541,6 +762,7 @@ impl Syncer {
         else {
             return;
         };
+        self.reports.stale = true;
         let store = self.store.clone();
         let saved =
             blocking(move || store.save_transcript_files(&remote, &rows, &gone, now_ms())).await;
@@ -603,6 +825,7 @@ impl Syncer {
                 (row.offset, row.inode) = (0, found.inode);
             }
             (row.size, row.mtime) = (found.size, found.mtime);
+            file.audit = Some(now + self.pace.audit_quiet);
             if since.is_some() {
                 changed.push(found.path);
             } else if file.pending() {
@@ -706,22 +929,35 @@ impl Syncer {
 
     /// Starts whatever requests are due, and names when the next one is.
     fn schedule(&mut self) -> Option<Instant> {
-        let link = self.link.clone()?;
         let now = Instant::now();
+        let state = self.state(now);
+        self.state.store(state as u8, Ordering::Relaxed);
+        let link = self.link.clone()?;
+        let report = self.report(&link, state, now);
         if let Some(hold) = self.hold {
             if now < hold {
-                return Some(hold);
+                return Some(report.map_or(hold, |report| report.min(hold)));
             }
             self.hold = None;
         }
-        if !self.verifying {
-            self.verify(&link);
-        }
+        let audit = if self.verifying {
+            None
+        } else {
+            self.verify(&link)
+        };
         let mut wake = self
             .files
             .values()
-            .filter(|file| file.pending() || file.doubted())
-            .filter_map(|file| file.rest.filter(|rest| *rest > now))
+            .filter_map(|file| {
+                let unaudited = file.unaudited();
+                let audit = file.audit.filter(|_| unaudited);
+                let rest = file
+                    .rest
+                    .filter(|_| unaudited || file.pending() || file.doubted());
+                rest.into_iter().chain(audit).filter(|at| *at > now).min()
+            })
+            .chain(report)
+            .chain(audit)
             .min();
         while self.uploading < UPLOADS {
             let pace = self.pace;
@@ -770,37 +1006,125 @@ impl Syncer {
         }
         wake
     }
-    /// Asks the server what it holds for files about to be uploaded, up to
-    /// as many sessions of one harness as a request may name.
-    fn verify(&mut self, link: &Arc<Link>) {
+    fn state(&self, now: Instant) -> State {
+        let mut pending = self.files.values().filter(|file| file.pending());
+        // A file that could not be read is not on its way until it can be.
+        let moving =
+            |file: &Tracked| file.rest.is_none() && !self.refused.contains(&file.row.harness);
+        if self.link.is_none() || self.hold.is_some_and(|hold| hold > now) {
+            State::Waiting
+        } else if pending.clone().any(moving) {
+            State::Syncing
+        } else if pending.next().is_some() {
+            State::Waiting
+        } else {
+            State::Idle
+        }
+    }
+    /// Tells the server how the mirroring stands once that has changed, and
+    /// every beat regardless. Names when it next would.
+    fn report(&mut self, link: &Arc<Link>, state: State, now: Instant) -> Option<Instant> {
+        let reports = &mut self.reports;
+        if reports.busy {
+            return None;
+        }
+        let beat = reports
+            .told
+            .as_ref()
+            .map(|(at, _)| *at + self.pace.report_beat);
+        let stale = reports.stale
+            || reports
+                .told
+                .as_ref()
+                .is_none_or(|(_, told)| told["state"] != state.name());
+        let due = match beat {
+            Some(beat) if !stale => beat,
+            _ => reports.next,
+        };
+        if now < due {
+            return Some(due);
+        }
+        (reports.busy, reports.stale) = (true, false);
+        // At a beat, the server is told what it knows already.
+        let told = reports
+            .told
+            .as_ref()
+            .filter(|_| beat.is_some_and(|beat| now < beat))
+            .map(|(_, told)| told.clone());
+        let (store, client, link, epoch) = (
+            self.store.clone(),
+            self.client.clone(),
+            link.clone(),
+            self.epoch,
+        );
+        self.work.spawn(async move {
+            let health = blocking(move || health(&store, state)).await;
+            let reported = match health {
+                Some(Ok((_, health))) if told.as_ref() == Some(&health) => Ok(None),
+                Some(Ok((_, health))) => remote::health(&client, &link, &health)
+                    .await
+                    .map(|()| Some(health)),
+                _ => Err(Failure::Unavailable),
+            };
+            (epoch, Done::Reported(reported))
+        });
+        None
+    }
+    /// Asks the server what it holds of files, up to as many sessions of one
+    /// harness as a request may name: first of files about to be uploaded,
+    /// then of those a backfill named, then of quiet logs to read against
+    /// the server's digest of them. Names when it would read the next.
+    fn verify(&mut self, link: &Arc<Link>) -> Option<Instant> {
         let now = Instant::now();
-        let mut unverified = self
+        let free = |file: &Tracked| file.ready(now) && !self.refused.contains(&file.row.harness);
+        let rank = |file: &Tracked| match file.compared {
+            Compared::No | Compared::Owed if file.pending() => Some(0),
+            Compared::Owed if file.row.state == TranscriptState::Active => Some(1),
+            _ if file.unaudited() && file.audit.is_none_or(|at| at <= now) => Some(2),
+            _ => None,
+        };
+        let uploads_wait = self.files.values().any(|file| file.pending() && free(file));
+        let mut due = self
             .files
             .values_mut()
-            .filter(|file| {
-                file.doubted() && file.ready(now) && !self.refused.contains(&file.row.harness)
-            })
+            .filter(|file| free(file))
+            .filter_map(|file| Some((rank(file)?, file)))
             .collect::<Vec<_>>();
-        unverified.sort_by_key(|file| (file.touched.is_none(), std::cmp::Reverse(file.row.mtime)));
-        let Some(harness) = unverified.first().map(|file| file.row.harness.clone()) else {
-            return;
-        };
-        let (mut sessions, mut rows) = (BTreeSet::new(), Vec::new());
-        for file in unverified {
+        let rank = due.iter().map(|(rank, _)| *rank).min()?;
+        if rank > 0 && now < self.audit_after {
+            return Some(self.audit_after);
+        }
+        if rank == 2 && uploads_wait {
+            return None;
+        }
+        due.retain(|(of, _)| *of == rank);
+        due.sort_by_key(|(_, file)| (file.touched.is_none(), std::cmp::Reverse(file.row.mtime)));
+        let harness = due.first()?.1.row.harness.clone();
+        let (mut sessions, mut rows, mut reading) = (BTreeSet::new(), Vec::new(), 0);
+        for (_, file) in due {
             let session = &file.row.native_session_id;
-            if file.row.harness == harness
-                && (sessions.len() < STATUS_MAX_SESSIONS || sessions.contains(session))
+            let thorough = rank > 0 || file.compared == Compared::Owed;
+            if file.row.harness != harness
+                || (sessions.len() >= STATUS_MAX_SESSIONS && !sessions.contains(session))
+                || (thorough && reading >= AUDIT_BATCH)
             {
-                sessions.insert(session.clone());
-                file.busy = true;
-                rows.push(file.row.clone());
+                continue;
             }
+            if thorough {
+                reading += file.row.offset;
+            }
+            sessions.insert(session.clone());
+            file.busy = true;
+            rows.push((file.row.clone(), thorough));
         }
         self.verifying = true;
         let (client, link, epoch) = (self.client.clone(), link.clone(), self.epoch);
         let started = Instant::now();
         self.work.spawn(async move {
-            let paths = rows.iter().map(|row| row.path.clone()).collect();
+            let paths = rows
+                .iter()
+                .map(|(row, thorough)| (row.path.clone(), *thorough))
+                .collect();
             let result = verify(client, link, harness.clone(), rows).await;
             let done = Done::Verified {
                 harness,
@@ -810,6 +1134,7 @@ impl Syncer {
             };
             (epoch, done)
         });
+        None
     }
     fn upload(&mut self, link: &Arc<Link>, path: &str, catch_up: bool) {
         let Some(file) = self.files.get_mut(path) else {
@@ -838,6 +1163,7 @@ impl Syncer {
         let wait = match failure {
             Failure::Offline => Duration::from_secs(30),
             Failure::Wait(wait) => *wait,
+            Failure::Full => Duration::from_secs(300),
             Failure::Unsupported => {
                 if self.refused.insert(harness.to_owned()) {
                     eprintln!("tower: Allgather mirrors no {harness} sessions");
@@ -866,6 +1192,7 @@ impl Syncer {
                     return;
                 };
                 file.busy = false;
+                let now = Instant::now();
                 let skip = |row: &mut TranscriptFile, reason: &str| {
                     row.state = TranscriptState::Skipped;
                     eprintln!(
@@ -876,12 +1203,23 @@ impl Syncer {
                 let mut paused = None;
                 match *outcome {
                     Outcome::Gone => return self.forget(vec![path]).await,
-                    Outcome::Unreadable => file.rest = Some(Instant::now() + self.pace.rest),
-                    Outcome::Unsendable(reason) => skip(&mut file.row, reason),
-                    Outcome::Idle(row) => file.settle(row, started),
+                    Outcome::Unreadable(why) => {
+                        file.rest = Some(now + self.pace.rest);
+                        file.flag(UNREADABLE, &why);
+                    }
+                    Outcome::Unsendable(reason) => {
+                        skip(&mut file.row, reason);
+                        file.flag(REJECTED, reason);
+                    }
+                    Outcome::Idle(row) => {
+                        file.settle(row, started);
+                        file.rest = None;
+                        file.clear(&[UNREADABLE]);
+                    }
                     Outcome::Sent {
                         mut row,
                         head,
+                        mut mismatch,
                         result,
                     } => {
                         let before = row.offset;
@@ -890,10 +1228,12 @@ impl Syncer {
                             row.head_sha256 = (length > 0 && length <= head.len())
                                 .then(|| files::digest(&head[..length]));
                         };
+                        let (mut sent, mut refused) = (false, None);
                         match result {
-                            Ok(_) if row.whole => row.offset = row.size,
+                            Ok(_) if row.whole => (row.offset, sent) = (row.size, true),
                             Ok(receipt) => {
                                 (row.generation, row.offset) = (receipt.generation, receipt.offset);
+                                sent = true;
                                 if before < HEAD_BYTES {
                                     leading(&mut row);
                                 }
@@ -904,23 +1244,59 @@ impl Syncer {
                                     leading(&mut row);
                                 }
                             }
+                            // The server found other bytes where it holds some.
                             Err(Failure::Conflict { generation }) => {
                                 row.generation = row.generation.max(generation) + 1;
                                 (row.offset, row.head_sha256) = (0, None);
+                                mismatch = true;
                             }
-                            Err(Failure::Generation { generation, offset }) => {
-                                (row.generation, row.offset) = (generation, offset);
-                                row.head_sha256 = None;
-                                file.compared = Compared::No;
+                            // What that copy is has to be asked.
+                            Err(Failure::Generation) => file.compared = Compared::No,
+                            Err(Failure::Deleted) => {
+                                (row.state, row.issue) = (TranscriptState::Deleted, None);
                             }
-                            Err(Failure::Deleted) => row.state = TranscriptState::Deleted,
-                            Err(Failure::Refused(reason)) => skip(&mut row, &reason),
+                            Err(Failure::Refused(reason)) => {
+                                skip(&mut row, &reason);
+                                refused = Some(reason);
+                            }
                             Err(failure) => paused = Some(failure),
                         }
-                        if paused.is_none() {
-                            self.backoff = Duration::from_secs(1);
+                        if row.verified.is_some_and(|seen| seen.length > row.offset) {
+                            row.verified = None;
+                        }
+                        if sent {
+                            row.uploaded_at = Some(now_ms());
                         }
                         file.settle(row, started);
+                        file.rest = None;
+                        file.clear(&[UNREADABLE]);
+                        if sent {
+                            file.failures = 0;
+                            file.audit = Some(now + self.pace.audit_quiet);
+                            file.clear(&[STORAGE_LOW, UPLOAD_FAILED]);
+                        }
+                        if mismatch {
+                            file.flag(MISMATCH, REWRITTEN);
+                        }
+                        if let Some(reason) = &refused {
+                            file.flag(REJECTED, reason);
+                        }
+                        match &paused {
+                            Some(Failure::Full) => {
+                                file.flag(
+                                    STORAGE_LOW,
+                                    "The server is short of room for transcripts",
+                                );
+                            }
+                            Some(Failure::Unavailable) => {
+                                file.failures += 1;
+                                if file.failures >= FAILURES {
+                                    file.flag(UPLOAD_FAILED, "Uploads of this file keep failing");
+                                }
+                            }
+                            Some(_) => {}
+                            None => self.backoff = Duration::from_secs(1),
+                        }
                     }
                 }
                 if let Some(failure) = paused {
@@ -936,7 +1312,7 @@ impl Syncer {
                 result,
             } => {
                 self.verifying = false;
-                for path in &paths {
+                for (path, _) in &paths {
                     if let Some(file) = self.files.get_mut(path) {
                         file.busy = false;
                     }
@@ -946,22 +1322,68 @@ impl Syncer {
                     Err(failure) => return self.pause(&failure, &harness),
                 };
                 self.backoff = Duration::from_secs(1);
-                let mut gone = Vec::new();
-                for (path, row) in rows {
-                    match (self.files.get_mut(&path), row) {
-                        (Some(file), Ok(row)) => {
-                            file.settle(row, started);
-                            file.compared = Compared::Yes;
+                let now = Instant::now();
+                let thorough = paths
+                    .iter()
+                    .filter(|(_, thorough)| *thorough)
+                    .map(|(path, _)| path)
+                    .collect::<BTreeSet<_>>();
+                let (mut gone, mut read) = (Vec::new(), 0);
+                for (path, checked) in rows {
+                    match (self.files.get_mut(&path), checked) {
+                        (Some(file), Ok(checked)) => {
+                            read += checked.read;
+                            file.settle(checked.row, started);
+                            (file.compared, file.rest) = (Compared::Yes, None);
+                            file.clear(&[UNREADABLE]);
+                            if checked.mismatch {
+                                file.flag(MISMATCH, REWRITTEN);
+                            }
+                            if file.row.state == TranscriptState::Deleted {
+                                file.row.issue = None;
+                            }
+                            // The server's digest is not yet of all it holds.
+                            if thorough.contains(&path) && file.unaudited() {
+                                file.audit = Some(now + self.pace.audit_retry);
+                            }
                         }
                         (Some(_), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                             gone.push(path);
                         }
-                        (Some(file), Err(_)) => file.rest = Some(Instant::now() + self.pace.rest),
+                        (Some(file), Err(error)) => {
+                            file.rest = Some(now + self.pace.rest);
+                            file.flag(UNREADABLE, &error.to_string());
+                        }
                         _ => {}
                     }
                 }
+                let pause = read as f64 / self.pace.audit_rate as f64;
+                self.audit_after = now + Duration::from_secs_f64(pause);
                 self.forget(gone).await;
+                let paths = paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
                 self.save(&paths, Vec::new()).await;
+            }
+            Done::Reported(reported) => {
+                let now = Instant::now();
+                let reports = &mut self.reports;
+                (reports.busy, reports.next) = (false, now + self.pace.report_gap);
+                match reported {
+                    Ok(Some(told)) => reports.told = Some((now, told)),
+                    Ok(None) => {}
+                    Err(failure) => {
+                        reports.stale = true;
+                        match failure {
+                            Failure::Wait(wait) => reports.next = reports.next.max(now + wait),
+                            Failure::Refused(reason) => {
+                                reports.next = now + self.pace.report_beat;
+                                if !std::mem::replace(&mut reports.refused, true) {
+                                    eprintln!("tower: Allgather refuses sync reports: {reason}");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }

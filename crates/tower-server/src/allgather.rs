@@ -290,9 +290,9 @@ async fn connection(
     let epoch = worker
         .execute(move |s| s.sync_activate(&handshake_key, &ack.node_name))
         .await??;
-    // The server takes transcript uploads only beside this connection.
-    let _transcripts = (config.transcripts.enabled
-        && config.permits_scope("read")
+    // The server takes transcript uploads and sync reports only beside
+    // this connection.
+    let _transcripts = (config.permits_scope("read")
         && ack
             .capabilities
             .iter()

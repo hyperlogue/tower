@@ -24,6 +24,12 @@ pub(super) struct Stored {
     pub length: u64,
     /// Of the whole of a state file, and of a log's first 4 KiB.
     pub sha256: Option<String>,
+    /// Of the first `content_length` bytes, which trail a log still being
+    /// written. An older server gives neither.
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    #[serde(default)]
+    pub content_length: u64,
     pub deleted: bool,
 }
 pub(super) enum Failure {
@@ -37,15 +43,14 @@ pub(super) enum Failure {
         generation: u64,
     },
     /// The server holds a newer copy than the cursor knows.
-    Generation {
-        generation: u64,
-        offset: u64,
-    },
+    Generation,
     /// The owner deleted the server's copy.
     Deleted,
     /// The server sees no control connection for this key.
     Offline,
     Wait(Duration),
+    /// The server is short of room for transcripts.
+    Full,
     /// The server will never take this file.
     Refused(String),
     /// The server mirrors nothing for this harness.
@@ -104,14 +109,11 @@ async fn answer<T: serde::de::DeserializeOwned>(
             Some(generation) => Failure::Conflict { generation },
             None => Failure::Unavailable,
         },
-        (409, "transcript_generation") => match (detail("generation"), detail("offset")) {
-            (Some(generation), Some(offset)) => Failure::Generation { generation, offset },
-            _ => Failure::Unavailable,
-        },
+        (409, "transcript_generation") => Failure::Generation,
         (409, "machine_offline") | (401 | 403, _) => Failure::Offline,
         (410, _) => Failure::Deleted,
         (429, _) => Failure::Wait(Duration::from_secs(retry.unwrap_or(5).clamp(1, 300))),
-        (507, _) => Failure::Wait(Duration::from_secs(300)),
+        (507, _) => Failure::Full,
         (404, "unsupported_harness") => Failure::Unsupported,
         (400 | 404 | 413 | 415, code) => Failure::Refused(
             error["message"]
@@ -194,4 +196,19 @@ pub(super) async fn status(
         .flat_map(|session| session.files)
         .map(|file| (file.path.clone(), file))
         .collect())
+}
+/// Tells the server how the mirroring stands, for its owner to see.
+pub(super) async fn health(
+    client: &reqwest::Client,
+    link: &Link,
+    transcripts: &Value,
+) -> Result<(), Failure> {
+    let report = serde_json::json!({
+        "reported_at": crate::service::now_ms(),
+        "transcripts": transcripts,
+    });
+    let request = client
+        .put(format!("{}/api/tower/health", link.origin))
+        .json(&report);
+    answer::<Value>(request, link, 65536).await.map(|_| ())
 }

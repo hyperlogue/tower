@@ -172,8 +172,9 @@ impl ServiceWorker {
     ) -> Result<std::result::Result<tower_protocol::Value, tower_protocol::RpcError>> {
         if request.method == "transcripts.status" {
             let connected = self.transcripts.connected();
+            let state = self.transcripts.state();
             return self
-                .execute(move |s| s.transcripts_status(&request, peer, connected))
+                .execute(move |s| s.transcripts_status(&request, peer, connected, state))
                 .await;
         }
         let since = match self

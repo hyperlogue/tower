@@ -36,22 +36,18 @@ impl Service {
         request: &Request,
         peer: Peer,
         connected: bool,
+        state: crate::transcripts::State,
     ) -> RpcResult<Value> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Empty {}
         require(&self.actor(&request.context, peer)?, "admin")?;
         let _: Empty = params(&request.params)?;
-        let (remote, counts) = self.store.transcript_counts().map_err(storage)?;
-        value(serde_json::json!({
-            "enabled": self.allgather_config.transcripts.enabled,
-            "connected": connected,
-            "remote": remote,
-            "tracked": counts.tracked,
-            "pending_files": counts.pending_files,
-            "pending_bytes": counts.pending_bytes,
-            "skipped": counts.skipped,
-            "deleted": counts.deleted,
-        }))
+        let (remote, mut health) =
+            crate::transcripts::health(&self.store, state).map_err(storage)?;
+        health["enabled"] = self.allgather_config.transcripts.enabled.into();
+        health["connected"] = connected.into();
+        health["remote"] = remote.into();
+        value(health)
     }
 }
