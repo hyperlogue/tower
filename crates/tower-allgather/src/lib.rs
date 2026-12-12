@@ -1,4 +1,5 @@
 //! Shared Allgather configuration, endpoint validation and pairing code format.
+pub mod transcripts;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use std::io::{Error, Result};
@@ -10,6 +11,7 @@ pub struct Config {
     pub url: String,
     pub policy_id: String,
     pub scopes: Option<Vec<String>>,
+    pub transcripts: transcripts::Config,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -18,6 +20,7 @@ impl Default for Config {
             url: String::new(),
             policy_id: "tower".into(),
             scopes: None,
+            transcripts: Default::default(),
         }
     }
 }
