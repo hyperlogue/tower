@@ -311,9 +311,10 @@ exclude = ["~/private", "~/clients/*"]
 ```
 
 An excluded directory covers everything below it. While any directory is
-excluded, a Claude Code or Codex session is uploaded only once its log names
-its working directory. Antigravity sessions for which Antigravity records no
-working directory are uploaded. Restart Tower after a config change.
+excluded, a session is uploaded only once its working directory is known: a
+Claude Code or Codex session when its log names it, an Antigravity session
+when Antigravity records it. A session with no recorded working directory is
+not uploaded. Restart Tower after a config change.
 
 Other configuration examples:
 
