@@ -643,7 +643,7 @@ fn only_status_writes_commit_without_waiting_for_the_disk() {
 
 #[test]
 fn transcript_cursors_belong_to_one_remote_and_count_what_is_pending() {
-    let (_dir, s) = setup();
+    let (dir, s) = setup();
     let file = |path: &str, offset: u64, size: u64, state| TranscriptFile {
         path: path.into(),
         harness: "claude-code".into(),
@@ -657,6 +657,17 @@ fn transcript_cursors_belong_to_one_remote_and_count_what_is_pending() {
         size,
         mtime: 1_700_000_000_000,
         state,
+        uploaded_at: (offset > 0).then_some(offset),
+        verified: (offset == size).then_some(TranscriptVerified {
+            length: offset,
+            mtime: 1_700_000_000_000,
+            at: 7,
+        }),
+        issue: (state == TranscriptState::Skipped).then(|| TranscriptIssue {
+            kind: "rejected".into(),
+            detail: "Too large".into(),
+            at: 3,
+        }),
     };
     assert_eq!(s.transcript_counts().unwrap(), (None, Default::default()));
     let files = [
@@ -679,8 +690,19 @@ fn transcript_cursors_belong_to_one_remote_and_count_what_is_pending() {
                 pending_bytes: 20,
                 skipped: 1,
                 deleted: 1,
+                last_upload_at: Some(10),
+                last_verified_at: Some(7),
             }
         )
+    );
+    assert_eq!(
+        s.transcript_problems().unwrap(),
+        [TranscriptProblem {
+            harness: "claude-code".into(),
+            relative_path: "projects/p/c.json".into(),
+            pending: false,
+            issue: files[2].issue.clone().unwrap(),
+        }]
     );
     let moved = file("/a.jsonl", 30, 30, TranscriptState::Active);
     s.save_transcript_files(
@@ -700,4 +722,14 @@ fn transcript_cursors_belong_to_one_remote_and_count_what_is_pending() {
             .is_empty()
     );
     assert_eq!(s.transcript_counts().unwrap(), (None, Default::default()));
+    // A table left by an earlier build is replaced.
+    s.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE transcript_sync; CREATE TABLE transcript_sync(path TEXT)")
+        .unwrap();
+    drop(s);
+    let s = Store::open(&dir.path().join("db")).unwrap();
+    s.save_transcript_files("https://one.example", &files, &[], 1)
+        .unwrap();
+    assert_eq!(s.transcript_files("https://one.example").unwrap(), files);
 }

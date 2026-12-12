@@ -136,6 +136,14 @@ impl Database {
         )",
         )?;
         conn.execute_batch(include_str!("grants.sql"))?;
+        // Transcript cursors are rebuilt from what the server holds, so a
+        // table of an earlier shape is dropped rather than migrated.
+        if conn
+            .prepare("SELECT issue_at FROM transcript_sync")
+            .is_err()
+        {
+            conn.execute_batch("DROP TABLE IF EXISTS transcript_sync")?;
+        }
         conn.execute_batch(include_str!("transcripts.sql"))?;
         // Pairing enforces session rules on local callers too. The marker
         // keeps the default removable: it is offered to each database once.

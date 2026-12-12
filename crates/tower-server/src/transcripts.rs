@@ -272,7 +272,7 @@ enum Done {
         path: String,
         catch_up: bool,
         started: Instant,
-        outcome: Outcome,
+        outcome: Box<Outcome>,
     },
     Verified {
         harness: String,
@@ -635,6 +635,9 @@ impl Syncer {
                 size: found.size,
                 mtime: found.mtime,
                 state: TranscriptState::Active,
+                uploaded_at: None,
+                verified: None,
+                issue: None,
             });
             let file = self.files.entry(found.path.clone()).or_insert(file);
             if since.is_none() && file.pending() {
@@ -819,7 +822,7 @@ impl Syncer {
         let (row, chunk, epoch) = (file.row.clone(), self.pace.chunk_bytes, self.epoch);
         let (path, started) = (path.to_owned(), Instant::now());
         self.work.spawn(async move {
-            let outcome = send(client, link, local, row, chunk).await;
+            let outcome = Box::new(send(client, link, local, row, chunk).await);
             let done = Done::Upload {
                 path,
                 catch_up,
@@ -871,7 +874,7 @@ impl Syncer {
                     );
                 };
                 let mut paused = None;
-                match outcome {
+                match *outcome {
                     Outcome::Gone => return self.forget(vec![path]).await,
                     Outcome::Unreadable => file.rest = Some(Instant::now() + self.pace.rest),
                     Outcome::Unsendable(reason) => skip(&mut file.row, reason),

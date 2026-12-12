@@ -6,7 +6,10 @@ mod messaging;
 mod transcripts;
 mod vcs;
 pub use messaging::{DeliveryState, StoredApproval};
-pub use transcripts::{TranscriptCounts, TranscriptFile, TranscriptState};
+pub use transcripts::{
+    TranscriptCounts, TranscriptFile, TranscriptIssue, TranscriptProblem, TranscriptState,
+    TranscriptVerified,
+};
 pub use vcs::{CHECKOUT_OBSERVATION_CHANGED, StoredCheckout, StoredVcsOperation};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
