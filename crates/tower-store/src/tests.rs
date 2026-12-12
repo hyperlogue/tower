@@ -640,3 +640,65 @@ fn only_status_writes_commit_without_waiting_for_the_disk() {
     assert!(s.update(&update("missing", 1, "working"), 400).is_err());
     assert_eq!(level(&s), 2);
 }
+
+#[test]
+fn transcript_cursors_belong_to_one_remote_and_count_what_is_pending() {
+    let (_dir, s) = setup();
+    let file = |path: &str, offset: u64, size: u64, state| TranscriptFile {
+        path: path.into(),
+        harness: "claude-code".into(),
+        native_session_id: "11111111-2222-4333-8444-555555555555".into(),
+        relative_path: format!("projects/p{path}"),
+        whole: path.ends_with(".json"),
+        device: u64::MAX,
+        inode: 7,
+        head_sha256: (offset > 0).then(|| vec![1; 32]),
+        generation: 2,
+        offset,
+        size,
+        mtime: 1_700_000_000_000,
+        state,
+    };
+    assert_eq!(s.transcript_counts().unwrap(), (None, Default::default()));
+    let files = [
+        file("/a.jsonl", 10, 30, TranscriptState::Active),
+        file("/b.jsonl", 5, 5, TranscriptState::Active),
+        file("/c.json", 0, 4, TranscriptState::Skipped),
+        file("/d.jsonl", 9, 20, TranscriptState::Deleted),
+        file("/e.jsonl", 9, 3, TranscriptState::Active),
+    ];
+    s.save_transcript_files("https://one.example", &files, &[], 1)
+        .unwrap();
+    assert_eq!(s.transcript_files("https://one.example").unwrap(), files);
+    assert_eq!(
+        s.transcript_counts().unwrap(),
+        (
+            Some("https://one.example".into()),
+            TranscriptCounts {
+                tracked: 3,
+                pending_files: 2,
+                pending_bytes: 20,
+                skipped: 1,
+                deleted: 1,
+            }
+        )
+    );
+    let moved = file("/a.jsonl", 30, 30, TranscriptState::Active);
+    s.save_transcript_files(
+        "https://one.example",
+        std::slice::from_ref(&moved),
+        &["/e.jsonl".into(), "/missing".into()],
+        2,
+    )
+    .unwrap();
+    let kept = s.transcript_files("https://one.example").unwrap();
+    assert_eq!(kept.len(), 4);
+    assert_eq!(kept[0], moved);
+    assert_eq!(s.transcript_counts().unwrap().1.pending_files, 0);
+    assert!(
+        s.transcript_files("https://two.example")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(s.transcript_counts().unwrap(), (None, Default::default()));
+}

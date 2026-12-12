@@ -3,8 +3,10 @@
 mod database;
 pub use database::{Database, changes, table_changes, touch};
 mod messaging;
+mod transcripts;
 mod vcs;
 pub use messaging::{DeliveryState, StoredApproval};
+pub use transcripts::{TranscriptCounts, TranscriptFile, TranscriptState};
 pub use vcs::{CHECKOUT_OBSERVATION_CHANGED, StoredCheckout, StoredVcsOperation};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

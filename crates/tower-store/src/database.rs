@@ -136,6 +136,7 @@ impl Database {
         )",
         )?;
         conn.execute_batch(include_str!("grants.sql"))?;
+        conn.execute_batch(include_str!("transcripts.sql"))?;
         // Pairing enforces session rules on local callers too. The marker
         // keeps the default removable: it is offered to each database once.
         let tx = conn.transaction()?;
