@@ -179,15 +179,14 @@ pub(super) async fn status(
     struct Status {
         sessions: Vec<Session>,
     }
-    let query = sessions
-        .iter()
-        .map(|session| format!("session={session}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let request = client.get(format!(
-        "{}/api/tower/transcripts/{harness}?{query}",
-        link.origin
-    ));
+    // As many sessions as one request may name do not fit every proxy's
+    // limit on a query string.
+    let request = client
+        .post(format!(
+            "{}/api/tower/transcripts/{harness}/status",
+            link.origin
+        ))
+        .json(&serde_json::json!({ "sessions": sessions }));
     let status: Status = answer(request, link, 32 * 1024 * 1024).await?;
     Ok(status
         .sessions

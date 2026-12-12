@@ -5,7 +5,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path as Segments, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::post,
 };
 use serde_json::{Value, json};
 use std::{
@@ -198,17 +198,18 @@ async fn upload(
 async fn status(
     State(peer): State<Arc<Peer>>,
     Segments(harness): Segments<String>,
-    RawQuery(query): RawQuery,
     headers: HeaderMap,
+    Json(asked): Json<Value>,
 ) -> Response {
     if let Some(refused) = peer.admit(&headers) {
         return refused;
     }
     peer.gets.fetch_add(1, Ordering::SeqCst);
-    let query = query.unwrap_or_default();
-    let sessions = query
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("session="))
+    let sessions = asked["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session.as_str().unwrap())
         .collect::<Vec<_>>();
     assert!((1..=200).contains(&sessions.len()));
     let files = peer.files.lock().unwrap();
@@ -249,7 +250,7 @@ async fn status(
 async fn serve() -> (Arc<Peer>, String) {
     let peer = Arc::new(Peer::default());
     let router = Router::new()
-        .route("/api/tower/transcripts/{harness}", get(status))
+        .route("/api/tower/transcripts/{harness}/status", post(status))
         .route(
             "/api/tower/transcripts/{harness}/{*path}",
             axum::routing::put(upload),

@@ -132,10 +132,14 @@ impl Peer {
     }
     fn answer(&self, method: &str, path: &str, query: &str, body: Vec<u8>) -> (u16, Value) {
         let mut files = self.files.lock().unwrap();
-        if method == "get" {
-            let sessions = query
-                .split('&')
-                .map(|pair| pair.strip_prefix("session=").unwrap())
+        if method == "post" {
+            let path = path.strip_suffix("/status").unwrap();
+            let asked: Value = serde_json::from_slice(&body).unwrap();
+            let sessions = asked["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|session| session.as_str().unwrap())
                 .map(|session| {
                     let files = files
                         .iter()
@@ -205,11 +209,8 @@ impl Peer {
         self.requests.lock().unwrap().push(line.clone());
         let mut words = line.split(' ');
         let (method, target) = (words.next().unwrap(), words.next().unwrap());
-        let (path, query) = target
-            .strip_prefix("/api/tower/transcripts/")
-            .unwrap()
-            .split_once('?')
-            .unwrap();
+        let target = target.strip_prefix("/api/tower/transcripts/").unwrap();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let body = if head.contains("content-encoding: zstd") {
             zstd::bulk::decompress(&request[..length], 16 * 1024 * 1024).unwrap()
         } else {
@@ -317,7 +318,7 @@ async fn the_daemon_mirrors_session_files_once_the_server_offers_transcript_sync
     assert_eq!(peer.uninvited.load(Ordering::SeqCst), 0);
     assert!(
         peer.requests.lock().unwrap()[0]
-            .starts_with("get /api/tower/transcripts/claude-code?session=")
+            .starts_with("post /api/tower/transcripts/claude-code/status ")
     );
     let mut status = Value::Null;
     for _ in 0..100 {
