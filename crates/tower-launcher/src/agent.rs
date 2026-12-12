@@ -232,14 +232,9 @@ async fn serve(
     } else {
         None
     };
-    if let Some(identity) = server.as_ref().and_then(|server| server.process) {
-        state
-            .private
-            .insert("server_pid".into(), serde_json::json!(identity.pid));
-        state.private.insert(
-            "server_start_time".into(),
-            serde_json::json!(identity.start_time),
-        );
+    let mut service = server.as_ref().map(super::app_server::Server::service);
+    if let Some(process) = &mut service {
+        record_service(state, *process.borrow_and_update());
         publisher.publish(state).await?;
     }
     if commands.requested() {
@@ -273,6 +268,16 @@ async fn serve(
                 stop_signal = true;
             }
             _ = activity.changed() => {}
+            Some(identity) = async {
+                let service = service.as_mut()?;
+                service.changed().await.ok()?;
+                Some(*service.borrow_and_update())
+            }, if service.is_some() => {
+                record_service(state, identity);
+                state.seq = state.seq.saturating_add(1);
+                state.updated_at = now();
+                publisher.publish(state).await?;
+            }
             result = child.wait(), if child_exit.is_none() => {
                 child_exit = Some(result?.code().unwrap_or(128));
                 if stop_confirmed || server.is_none() {
@@ -567,6 +572,15 @@ async fn serve(
             publisher.publish(state).await?;
         }
     }
+}
+
+fn record_service(state: &mut RuntimeState, identity: tower_pal::ProcessIdentity) {
+    state
+        .private
+        .insert("server_pid".into(), identity.pid.into());
+    state
+        .private
+        .insert("server_start_time".into(), identity.start_time.into());
 }
 
 struct PendingReport {

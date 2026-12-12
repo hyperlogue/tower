@@ -10,7 +10,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use tower_agents::{
     Harness,
@@ -77,15 +77,15 @@ struct State {
     pending: BTreeSet<(u64, String)>,
     selecting: bool,
     uncertain: bool,
-    options: BTreeMap<String, Value>,
+    approved: Option<(String, Value)>,
 }
 struct Shared {
     state: Mutex<State>,
-    selection: tokio::sync::watch::Sender<()>,
+    selection: watch::Sender<()>,
     paused: AtomicBool,
     gate: RwLock<()>,
     next_snapshot: AtomicU64,
-    process: Option<tower_pal::ProcessIdentity>,
+    process: watch::Sender<tower_pal::ProcessIdentity>,
     config: Config,
     shell: PathBuf,
     root: PathBuf,
@@ -97,7 +97,6 @@ struct Shared {
     clipboard: bool,
 }
 pub(crate) struct Server {
-    pub process: Option<tower_pal::ProcessIdentity>,
     relay: tokio::task::JoinHandle<()>,
     shared: Arc<Shared>,
     pub messages: mpsc::Sender<Submission>,
@@ -108,6 +107,9 @@ impl Drop for Server {
     }
 }
 impl Server {
+    pub(crate) fn service(&self) -> watch::Receiver<tower_pal::ProcessIdentity> {
+        self.shared.process.subscribe()
+    }
     pub(crate) fn available(&self) -> bool {
         !self.shared.paused.load(Ordering::Acquire) && !self.relay.is_finished()
     }
@@ -176,9 +178,7 @@ impl Shared {
     }
 
     fn service_exited(&self) -> bool {
-        let Some(process) = self.process else {
-            return false;
-        };
+        let process = *self.process.borrow();
         match tower_pal::process_identity(process.pid) {
             Ok(current) => current.start_time != process.start_time,
             Err(error) => error.kind() == io::ErrorKind::NotFound,
@@ -188,33 +188,72 @@ impl Shared {
         let client = Client::connect(&self.config.endpoint)
             .await
             .map_err(io::Error::other)?;
-        if !same_process(self.process, client.process()) {
+        if !same_process(*self.process.borrow(), client.process()) {
             return Err(io::Error::other(
                 "Codex service identity changed or is unavailable",
             ));
         }
         Ok(client)
     }
+    fn blocked(&self) -> bool {
+        self.paused.load(Ordering::Acquire) || self.state.lock().unwrap().uncertain
+    }
     fn lost(&self, connection: u64) {
         let mut state = self.state.lock().unwrap();
         if state.pending.iter().any(|(id, _)| *id == connection) {
             state.uncertain = true;
-            self.paused.store(true, Ordering::Release);
-        }
-        if state
-            .selected
-            .as_ref()
-            .is_some_and(|(id, _)| *id == connection)
-        {
-            self.paused.store(true, Ordering::Release);
         }
     }
+
+    async fn admit(
+        &self,
+        peer: Option<tower_pal::ProcessIdentity>,
+        workers: &mut tokio::task::JoinSet<u64>,
+    ) -> io::Result<()> {
+        let peer = peer.ok_or_else(|| io::Error::other("Missing Codex service identity"))?;
+        if same_process(*self.process.borrow(), Some(peer)) {
+            if self.state.lock().unwrap().uncertain {
+                return Err(io::Error::other("Codex submission outcome is unknown"));
+            }
+            return Ok(());
+        }
+        if !self.service_exited() {
+            return Err(io::Error::other(
+                "Original Codex service may still be running",
+            ));
+        }
+        let mut client = Client::connect(&self.config.endpoint)
+            .await
+            .map_err(io::Error::other)?;
+        if !same_process(peer, client.process()) {
+            return Err(io::Error::other("Codex service changed during reconnect"));
+        }
+        let shell = tower_agents::codex_host::local_shell(&mut client)
+            .await
+            .map_err(io::Error::other)?;
+        if shell != self.shell {
+            return Err(io::Error::other("Codex service shell changed"));
+        }
+        let _gate = self.gate.write().await;
+        if self.paused.load(Ordering::Acquire) {
+            return Err(io::Error::other("Codex session is stopping"));
+        }
+        // Retire every old worker before clearing its in-flight requests.
+        // Keep the approved options for threads restored by the daemon.
+        workers.shutdown().await;
+        {
+            let mut state = self.state.lock().unwrap();
+            *state = State {
+                approved: state.approved.take(),
+                ..State::default()
+            };
+        }
+        self.process.send_replace(peer);
+        Ok(())
+    }
 }
-fn same_process(
-    a: Option<tower_pal::ProcessIdentity>,
-    b: Option<tower_pal::ProcessIdentity>,
-) -> bool {
-    matches!((a,b),(Some(a),Some(b)) if a.pid==b.pid && a.start_time==b.start_time)
+fn same_process(a: tower_pal::ProcessIdentity, b: Option<tower_pal::ProcessIdentity>) -> bool {
+    b.is_some_and(|b| a.pid == b.pid && a.start_time == b.start_time)
 }
 pub(crate) async fn start(
     plan: &LauncherPlan,
@@ -227,18 +266,18 @@ pub(crate) async fn start(
     let host = tower_agents::codex_host::ensure_configured(&host.paths, config)
         .await
         .map_err(io::Error::other)?;
-    if host.process.is_none() {
-        return Err(io::Error::other("Cannot verify Codex service identity"));
-    }
+    let identity = host
+        .process
+        .ok_or_else(|| io::Error::other("Cannot verify Codex service identity"))?;
     let relay_path = Path::new(&plan.control_socket).with_extension("relay.sock");
     let listener = tower_pal::IpcListener::bind(&relay_path).await?;
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
-        selection: tokio::sync::watch::channel(()).0,
+        selection: watch::channel(()).0,
         paused: AtomicBool::new(false),
         gate: RwLock::new(()),
         next_snapshot: AtomicU64::new(0),
-        process: host.process,
+        process: watch::channel(identity).0,
         config: host.config,
         shell: host.shell,
         root: Path::new(&plan.state_dir).join("codex-environments"),
@@ -252,7 +291,7 @@ pub(crate) async fn start(
     let relay_shared = shared.clone();
     let relay = tokio::spawn(async move {
         let mut workers = tokio::task::JoinSet::new();
-        let mut connections = BTreeMap::new();
+        let mut connections = BTreeMap::<u64, mpsc::Sender<Submission>>::new();
         let mut next_connection = 0u64;
         loop {
             tokio::select! {
@@ -271,6 +310,12 @@ pub(crate) async fn start(
                     if relay_shared.paused.load(Ordering::Acquire) || connections.len() >= 8 {
                         continue;
                     }
+                    // Complete the downstream handshake only once the endpoint is ready.
+                    let Ok(upstream) = codex_service::connect(&relay_shared.config.endpoint).await else { continue };
+                    if relay_shared.admit(upstream.process, &mut workers).await.is_err() {
+                        continue;
+                    }
+                    connections.retain(|_, tx| !tx.is_closed());
                     let id = next_connection;
                     next_connection = next_connection.saturating_add(1);
                     let (tx, rx) = mpsc::channel(16);
@@ -278,7 +323,7 @@ pub(crate) async fn start(
                     let shared = relay_shared.clone();
                     let events = events.clone();
                     workers.spawn(async move {
-                        let _ = bridge(id, stream, shared.clone(), events, rx).await;
+                        let _ = bridge(id, stream, upstream, shared.clone(), events, rx).await;
                         shared.lost(id);
                         id
                     });
@@ -288,7 +333,7 @@ pub(crate) async fn start(
                     let target = selected
                         .filter(|(_, thread)| thread == &submission.thread)
                         .and_then(|(id, _)| connections.get(&id));
-                    if relay_shared.paused.load(Ordering::Acquire) {
+                    if relay_shared.blocked() {
                         let _ = submission.result.send(Err(delivery_unavailable()));
                     } else if let Some(target) = target {
                         if let Err(error) = target.try_send(submission) {
@@ -309,7 +354,6 @@ pub(crate) async fn start(
         ],
     );
     Ok(Server {
-        process: shared.process,
         relay,
         shared,
         messages,
@@ -507,20 +551,14 @@ async fn send_delta(
 async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value> {
     let original = value["params"].clone();
     let target = value["params"]["threadId"].as_str().map(str::to_owned);
-    let (selected, known) = {
+    let (approved, attached) = {
         let state = shared.state.lock().unwrap();
-        (
-            state.selected.as_ref().map(|(_, id)| id.clone()),
-            target
-                .as_ref()
-                .and_then(|id| state.options.get(id))
-                .cloned(),
-        )
+        (state.approved.clone(), state.selected.is_some())
     };
+    // A restored thread can already be loaded before the TUI reattaches.
     let mut control = shared.control().await?;
-    if let Some(previous) = selected
-        .as_ref()
-        .filter(|id| value["method"] != "thread/resume" || Some(*id) != target.as_ref())
+    if let Some((previous, _)) = &approved
+        && (value["method"] != "thread/resume" || Some(previous) != target.as_ref())
         && control
             .thread_status(previous)
             .await
@@ -537,7 +575,7 @@ async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value>
             .await
             .map_err(io::Error::other)?;
         if result["thread"]["status"]["type"] != "notLoaded" && value["method"] == "thread/resume" {
-            let Some(options) = known.filter(|_| selected.as_ref() == target.as_ref()) else {
+            let Some((_, options)) = approved.filter(|(thread, _)| thread == id) else {
                 return Err(io::Error::other(
                     "Codex thread is already loaded by another owner",
                 ));
@@ -547,7 +585,11 @@ async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value>
                     "Unload the Codex thread before changing launch options",
                 ));
             }
-            return Ok(options);
+            // A replacement may have restored the thread without our environment
+            // or unload delay. Apply them again on the first resume.
+            if attached {
+                return Ok(options);
+            }
         }
         Some(result)
     } else {
@@ -610,6 +652,7 @@ fn same_options(request: &Value, original: &Value) -> bool {
     request.as_object().is_some_and(|params| {
         params.iter().all(|(key, value)| {
             key == "threadId"
+                || (key == "excludeTurns" && value.is_boolean())
                 || value.is_null()
                 || (key == "config" && value.as_object().is_some_and(serde_json::Map::is_empty))
                 || original.get(key) == Some(value)
@@ -619,6 +662,7 @@ fn same_options(request: &Value, original: &Value) -> bool {
 async fn bridge(
     connection: u64,
     stream: tower_pal::IpcStream,
+    upstream: codex_service::Connection,
     shared: Arc<Shared>,
     events: mpsc::Sender<AgentEvent>,
     mut submissions: mpsc::Receiver<Submission>,
@@ -634,12 +678,6 @@ async fn bridge(
     .await
     .map_err(|_| io::Error::other("Relay handshake timed out"))?
     .map_err(io::Error::other)?;
-    let upstream = codex_service::connect(&shared.config.endpoint)
-        .await
-        .map_err(io::Error::other)?;
-    if !same_process(shared.process, upstream.process) {
-        return Err(io::Error::other("Codex service identity changed"));
-    }
     let mut upstream = upstream.socket.peekable();
     let mut monitor = Monitor::default();
     let mut messages = BTreeMap::new();
@@ -677,10 +715,7 @@ async fn bridge(
                     .is_some_and(|(owner, thread)| {
                         *owner == connection && monitor.thread.as_deref() == Some(thread.as_str())
                     });
-            if !owned
-                || shared.paused.load(Ordering::Acquire)
-                || send(upstream.get_mut(), &request).await.is_err()
-            {
+            if !owned || shared.blocked() || send(upstream.get_mut(), &request).await.is_err() {
                 monitor.history = None;
             }
         }
@@ -688,7 +723,7 @@ async fn bridge(
             _ = selection.changed(), if !client_open => {}
             Some(submission) = submissions.recv() => {
                 let _gate = shared.gate.read().await;
-                if shared.paused.load(Ordering::Acquire)
+                if shared.blocked()
                     || monitor.thread.as_deref() != Some(&submission.thread)
                     || messages.len() >= 16
                 {
@@ -730,7 +765,7 @@ async fn bridge(
                             continue;
                         }
                         let _gate = shared.gate.read().await;
-                        if shared.paused.load(Ordering::Acquire) {
+                        if shared.blocked() {
                             if method.is_some() {
                                 reject(&mut client, &id, "Tower is stopping this Codex session")
                                     .await?;
@@ -746,10 +781,9 @@ async fn bridge(
                             .map(|(_, id)| id.clone());
                         let changes_cwd = value["params"]["cwd"].as_str().is_some_and(|cwd| {
                             let state = shared.state.lock().unwrap();
-                            selected
-                                .as_ref()
-                                .and_then(|id| state.options.get(id))
-                                .and_then(|options| options["cwd"].as_str())
+                            state.approved.as_ref()
+                                .filter(|(id, _)| Some(id) == selected.as_ref())
+                                .and_then(|(_, options)| options["cwd"].as_str())
                                 .is_some_and(|old| cwd != old)
                         }) && !lifecycle(&value)
                             && !method.as_deref().is_some_and(read_only);
@@ -876,7 +910,7 @@ async fn bridge(
                             .remove(&(connection, key));
                         let reply = tower_agents::delivery::codex_reply(&value, message.steer);
                         if matches!(reply, CodexReply::CannotQueue) {
-                            if shared.paused.load(Ordering::Acquire)
+                            if shared.blocked()
                                 || monitor.thread.as_deref() != Some(&message.thread)
                             {
                                 let _ = message.result.send(Err(delivery_unavailable()));
@@ -939,8 +973,7 @@ async fn bridge(
                                 if !value["result"]["thread"]["cwd"].is_null() {
                                     options["cwd"] = value["result"]["thread"]["cwd"].clone();
                                 }
-                                state.options.clear();
-                                state.options.insert(id.clone(), options);
+                                state.approved = Some((id.clone(), options));
                             } else if value.get("error").is_none() {
                                 state.uncertain = true;
                                 shared.paused.store(true, Ordering::Release);
@@ -967,7 +1000,8 @@ async fn bridge(
                         && let Some(thread) = native_thread
                     {
                         let mut state = shared.state.lock().unwrap();
-                        if let Some(options) = state.options.get_mut(thread)
+                        if let Some((id, options)) = &mut state.approved
+                            && id == thread
                             && let Some(settings) = value["params"]["threadSettings"].as_object()
                         {
                             for (key, value) in settings {
@@ -1516,7 +1550,7 @@ mod tests {
     fn reattaching_cannot_change_a_loaded_threads_options() {
         let original = json!({"model":"original","cwd":"/work","config":{"x":1}});
         assert!(same_options(
-            &json!({"threadId":"thread","cwd":"/work","model":null,"config":{}}),
+            &json!({"threadId":"thread","excludeTurns":true,"cwd":"/work","model":null,"config":{}}),
             &original
         ));
         assert!(!same_options(
@@ -1690,14 +1724,14 @@ mod tests {
         Arc::new(Shared {
             state: Mutex::new(State {
                 selected: Some((0, "owned".into())),
-                options: BTreeMap::from([("owned".into(), json!({"cwd":"/work"}))]),
+                approved: Some(("owned".into(), json!({"cwd":"/work"}))),
                 ..Default::default()
             }),
-            selection: tokio::sync::watch::channel(()).0,
+            selection: watch::channel(()).0,
             paused: AtomicBool::new(false),
             gate: RwLock::new(()),
             next_snapshot: AtomicU64::new(0),
-            process: Some(tower_pal::process_identity(tower_pal::pid()).unwrap()),
+            process: watch::channel(tower_pal::process_identity(tower_pal::pid()).unwrap()).0,
             config,
             shell: PathBuf::from("/bin/bash"),
             root: PathBuf::from("/unused"),
@@ -1709,6 +1743,65 @@ mod tests {
         })
     }
     #[tokio::test]
+    async fn reconnect_requires_a_verified_replacement_before_retiring_requests() {
+        let fixture = fake(|request| {
+            assert_eq!(request["method"], "environment/info");
+            json!({"result":{"shell":{"path":"/bin/bash"}}})
+        })
+        .await;
+        let shared = shared(fixture.config.clone());
+        let mut workers = tokio::task::JoinSet::new();
+        let peer = *shared.process.borrow();
+        shared.lost(0);
+        shared.admit(Some(peer), &mut workers).await.unwrap();
+        assert!(shared.selected_thread("owned"));
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .insert((0, "pending".into()));
+        shared.lost(0);
+        assert!(shared.blocked());
+        assert!(shared.admit(None, &mut workers).await.is_err());
+        assert!(shared.admit(Some(peer), &mut workers).await.is_err());
+        let mut other = peer;
+        other.start_time += 1;
+        assert!(shared.admit(Some(other), &mut workers).await.is_err());
+        assert!(fixture.calls.lock().unwrap().is_empty());
+
+        shared.process.send_replace(other);
+        let mut service = shared.process.subscribe();
+        workers.spawn(std::future::pending());
+        shared.admit(Some(peer), &mut workers).await.unwrap();
+        assert!(workers.is_empty());
+        assert!(!shared.blocked());
+        assert!(service.has_changed().unwrap());
+        assert_eq!(*service.borrow_and_update(), peer);
+        let state = shared.state.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert!(state.selected.is_none());
+        assert_eq!(state.approved.as_ref().unwrap().0, "owned");
+    }
+    #[tokio::test]
+    async fn reconnect_cannot_switch_away_from_a_loaded_thread() {
+        let fixture = fake(|request| {
+            assert_eq!(request["method"], "thread/read");
+            assert_eq!(request["params"]["threadId"], "owned");
+            json!({"result":{"thread":{"id":"owned","status":{"type":"idle"}}}})
+        })
+        .await;
+        let shared = shared(fixture.config.clone());
+        shared.state.lock().unwrap().selected = None;
+        let mut request = json!({"method":"thread/resume","params":{"threadId":"other"}});
+        let error = prepare_thread(&shared, &mut request).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Close the current Codex conversation")
+        );
+    }
+    #[tokio::test]
     async fn uncertain_submission_preserves_the_supervisor_and_closes_admission() {
         let shared = shared(Config {
             endpoint: PathBuf::from("/unused"),
@@ -1717,7 +1810,6 @@ mod tests {
         shared.state.lock().unwrap().uncertain = true;
         let (messages, _) = mpsc::channel(1);
         let mut server = Server {
-            process: shared.process,
             relay: tokio::spawn(std::future::pending()),
             shared: shared.clone(),
             messages,
@@ -1728,16 +1820,16 @@ mod tests {
     }
     #[tokio::test]
     async fn cleanup_succeeds_after_the_service_exited() {
-        let mut shared = shared(Config {
+        let shared = shared(Config {
             endpoint: PathBuf::from("/unused"),
             managed: false,
         });
-        let process = Arc::get_mut(&mut shared).unwrap().process.as_mut().unwrap();
-        process.start_time += 1;
+        shared
+            .process
+            .send_modify(|process| process.start_time += 1);
         shared.state.lock().unwrap().uncertain = true;
         let (messages, _) = mpsc::channel(1);
         let mut server = Server {
-            process: shared.process,
             relay: tokio::spawn(std::future::pending()),
             shared,
             messages,
@@ -1769,7 +1861,6 @@ mod tests {
         let shared = shared(fixture.config.clone());
         let (messages, _) = mpsc::channel(1);
         let mut server = Server {
-            process: shared.process,
             relay,
             shared,
             messages,
@@ -1801,7 +1892,10 @@ mod tests {
         let selected = shared.clone();
         let worker = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let relay = bridge(0, stream, shared, observations, submissions);
+            let upstream = codex_service::connect(&shared.config.endpoint)
+                .await
+                .unwrap();
+            let relay = bridge(0, stream, upstream, shared, observations, submissions);
             tokio::pin!(relay);
             std::future::poll_fn(|cx| {
                 counted.fetch_add(1, Ordering::Relaxed);
@@ -1876,7 +1970,10 @@ mod tests {
         let (_messages, submissions) = mpsc::channel(4);
         let worker = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            bridge(0, stream, shared, observations, submissions).await
+            let upstream = codex_service::connect(&shared.config.endpoint)
+                .await
+                .unwrap();
+            bridge(0, stream, upstream, shared, observations, submissions).await
         });
         let mut client = codex_service::connect(&path).await.unwrap().socket;
         send(

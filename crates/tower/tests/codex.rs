@@ -64,7 +64,8 @@ impl Fixture {
         let r = self.command(&["--json"]).args(args).output().unwrap();
         assert!(
             r.status.success(),
-            "CLI {args:?}: {}\ndaemon: {}\npool: {}",
+            "CLI {args:?}: {} {}\ndaemon: {}\npool: {}",
+            String::from_utf8_lossy(&r.stdout),
             String::from_utf8_lossy(&r.stderr),
             std::fs::read_to_string(self.root.path().join("state/tower/logs/tower.log"))
                 .unwrap_or_default(),
@@ -229,9 +230,7 @@ async fn gateway_mode(tool: bool) -> (u16, tokio::task::JoinHandle<()>) {
     });
     (port, task)
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires installed Codex; uses only a local fixture API"]
-async fn real_codex_shared_host_attach_restart_and_kitty_reattach() {
+async fn launch_codex() -> (Fixture, tokio::task::JoinHandle<()>, Value) {
     let f = Fixture::new();
     let (port, api) = gateway().await;
     let home = f.root.path().join("codex");
@@ -266,6 +265,69 @@ trust_level = "trusted"
         "--",
         "Reply with ready.",
     ]);
+    (f, api, opened)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires installed Codex; uses only a local fixture API"]
+async fn real_codex_reconnects_after_app_server_restart_with_draft_intact() {
+    let (f, api, opened) = launch_codex().await;
+    let id = opened["id"].as_str().unwrap();
+    let first = f.response(id, 0).await;
+    let terminal = f.attach(id);
+    restored(&terminal).await;
+    let before = f.call(&["get", id]);
+    written(&terminal, b"\x1b[200~Draft before update\x1b[201~").await;
+    let snapshot = || {
+        f.call(&["snapshot", id])["buffer"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !snapshot().contains("Draft before update") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("draft did not appear");
+    let restart = f
+        .program("codex", &["app-server", "daemon", "restart"])
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let current = f.call(&["get", id]);
+            if current["pid"].is_number()
+                && current["pid"] != before["pid"]
+                && current["status"] == "idle"
+            {
+                assert_eq!(current["native_session_id"], before["native_session_id"]);
+                assert_eq!(current["generation"], before["generation"]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("reconnect failed: {} {}", f.call(&["get", id]), snapshot()));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(snapshot().contains("Draft before update"));
+    written(&terminal, b"\r").await;
+    f.response(id, first).await;
+    assert_eq!(
+        f.call(&["get", id])["status_detail"]["last_prompt"],
+        "Draft before update"
+    );
+    f.call(&["kill", id]);
+    api.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires installed Codex; uses only a local fixture API"]
+async fn real_codex_shared_host_attach_restart_and_kitty_reattach() {
+    let (f, api, opened) = launch_codex().await;
     let id = opened["id"].as_str().unwrap();
     let first = f.response(id, 0).await;
     let delivery = f.call(&["send", id, "A Tower-delivered message: reply with ready."]);

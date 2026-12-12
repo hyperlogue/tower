@@ -58,7 +58,14 @@ pub async fn ensure_configured(paths: &Paths, config: Config) -> Result<Host> {
         }
         Err(e) => return Err(e),
     };
-    let process = client.process();
+    Ok(Host {
+        config,
+        process: client.process(),
+        shell: local_shell(&mut client).await?,
+    })
+}
+
+pub async fn local_shell(client: &mut Client) -> Result<PathBuf> {
     let info = client
         .request("environment/info", json!({"environmentId":"local"}))
         .await?;
@@ -79,11 +86,7 @@ pub async fn ensure_configured(paths: &Paths, config: Config) -> Result<Host> {
              for example `SHELL=/bin/bash codex app-server daemon restart`",
         ));
     }
-    Ok(Host {
-        config,
-        process,
-        shell,
-    })
+    Ok(shell)
 }
 
 /// Asks Codex to start its own app-server daemon. The daemon inherits this
