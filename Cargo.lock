@@ -1888,6 +1888,7 @@ dependencies = [
  "tower-server",
  "tower-sessions",
  "tower-terminal",
+ "zstd",
 ]
 
 [[package]]

@@ -50,3 +50,4 @@ futures-util.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
 md-5.workspace = true
+zstd.workspace = true

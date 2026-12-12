@@ -301,6 +301,11 @@ enum Command {
     },
     /// Show the cached repository catalog and its freshness.
     Catalog,
+    /// Follow the upload of native session files to Allgather.
+    Transcripts {
+        #[command(subcommand)]
+        command: TranscriptsCommand,
+    },
     /// Invoke an implemented JSON-RPC method. Prints the result as JSON.
     Rpc {
         method: String,
@@ -328,6 +333,20 @@ enum GrantsCommand {
 enum AttentionCommand {
     /// Clear the session's current needs-attention flag.
     Clear { id: String },
+}
+#[derive(Subcommand)]
+enum TranscriptsCommand {
+    /// Count the tracked session files and the bytes still to upload.
+    Status,
+    /// Upload session files older than the configured lookback as well.
+    Backfill {
+        /// Files modified on or after this UTC date, as YYYY-MM-DD.
+        #[arg(long, conflicts_with = "all")]
+        since: Option<String>,
+        /// Every session file on this machine.
+        #[arg(long)]
+        all: bool,
+    },
 }
 #[derive(Subcommand)]
 enum HostCommand {
@@ -825,6 +844,16 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Command::Checkout { command } => vcs::checkout(&client, command).await?,
         Command::Vcs { command } => vcs::vcs(&client, command).await?,
         Command::Catalog => print_json(&client.call("catalog.get", &serde_json::json!({})).await?)?,
+        Command::Transcripts { command } => {
+            let (method, params) = match command {
+                TranscriptsCommand::Status => ("transcripts.status", serde_json::json!({})),
+                TranscriptsCommand::Backfill { since, all } => (
+                    "transcripts.backfill",
+                    serde_json::json!({"since":since,"all":all}),
+                ),
+            };
+            print_json(&client.call(method, &params).await?)?;
+        }
         Command::Launch {
             harness,
             mode,
