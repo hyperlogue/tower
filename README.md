@@ -290,6 +290,26 @@ permission list in `tower/peers/<credential-fingerprint>.toml` under the
 config directory. These entries restrict the host-wide permissions for that
 peer. Edit the list and restart Tower to change access on the same credential.
 
+A paired Allgather server that offers transcript sync also receives a copy of
+the session files of Claude Code, Codex, and Antigravity: those modified in
+the last three days at first, and everything written afterwards.
+`tower-cli transcripts status` shows how much is left to upload.
+`tower-cli transcripts backfill --since 2026-01-31` or `--all` sends older
+files and has the server's copies checked again. To leave sessions out by
+working directory, or to switch the copy off:
+
+```toml
+[allgather.transcripts]
+enabled = true
+lookback_days = 3
+exclude = ["~/private", "~/clients/*"]
+```
+
+An excluded directory covers everything below it. While any directory is
+excluded, a Claude Code or Codex session is uploaded only once its log names
+its working directory. Antigravity sessions that its own index no longer
+lists are uploaded. Restart Tower after a config change.
+
 Other configuration examples:
 
 ```toml

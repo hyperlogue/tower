@@ -3,6 +3,12 @@ managed = true
 # Permissions for requests from the connected Allgather server.
 # scopes = ["read", "send", "acp:control", "terminal:control"]
 
+# Session files of Claude Code, Codex, and Antigravity are copied to the
+# paired Allgather server, except sessions of these working directories.
+# [allgather.transcripts]
+# enabled = true
+# exclude = ["~/private"]
+
 [policy]
 # Local rules are checked in order. Unmatched operations ask for approval.
 # CLI rules take precedence over these defaults. Restart after editing this file.
