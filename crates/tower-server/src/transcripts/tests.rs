@@ -917,6 +917,25 @@ async fn the_servers_answers_correct_or_end_a_files_upload() {
 }
 
 #[tokio::test]
+async fn zero_lookback_still_follows_new_writes() {
+    let mut f = Fixture::new();
+    let (peer, origin) = serve().await;
+    let log = claude("00000001-2222-4333-8444-555555555555.jsonl");
+    f.write(&log, b"old\n");
+    f.aged(&log, 1);
+    f.restart(Config {
+        lookback_days: 0,
+        ..Config::default()
+    })
+    .await;
+    let _connection = f.control.connect(origin, KEY.into());
+    settle().await;
+    assert!(f.cursor(&log).is_none());
+    f.append(&log, b"new\n");
+    eventually("the changed log is stored", || peer.uploaded() == 1).await;
+}
+
+#[tokio::test]
 async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent() {
     let mut f = Fixture::new();
     let (peer, origin) = serve().await;
@@ -961,6 +980,10 @@ async fn old_files_wait_for_a_backfill_and_excluded_directories_are_never_sent()
     f.restart(Config::default()).await;
     let connection = f.control.connect(origin.clone(), KEY.into());
     settle().await;
+    // A metadata event can name an old file without any new content.
+    f.aged(&revived, 31);
+    settle().await;
+    assert!(f.cursor(&revived).is_none());
     assert_eq!(peer.uploaded(), 3);
     f.append(&revived, b"new\n");
     eventually("the revived file is stored", || peer.uploaded() == 4).await;

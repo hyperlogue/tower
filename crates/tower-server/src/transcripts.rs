@@ -327,6 +327,7 @@ fn launch(
     let syncer = Syncer {
         paths: paths.clone(),
         store,
+        watch_since: 0,
         lookback: Duration::from_secs(u64::from(config.lookback_days) * 86_400),
         pace,
         local: Arc::new(Local::new(environment, exclusions)),
@@ -540,6 +541,8 @@ struct Syncer {
     paths: tower_pal::Paths,
     store: Arc<Store>,
     lookback: Duration,
+    /// Fixed at activation so delayed events still admit new writes with zero lookback.
+    watch_since: u64,
     pace: Pace,
     local: Arc<Local>,
     client: reqwest::Client,
@@ -783,6 +786,7 @@ impl Syncer {
         })
         .await
         .ok_or("session files cannot be looked at")?;
+        self.watch_since = self.recent();
         self.remote = Some(origin.to_owned());
         self.files = rows
             .into_iter()
@@ -970,14 +974,14 @@ impl Syncer {
         added
     }
     /// Takes in files as they now stand. A walk admits untracked files
-    /// modified since `since`; a watcher's report admits any, and marks what
-    /// it names as being written.
+    /// modified since `since`. Watchers can report preexisting files through
+    /// metadata or directory events, so they use the initial cutoff.
     async fn absorb(&mut self, found: Vec<Found>, since: Option<u64>) -> Added {
         let now = Instant::now();
         let (mut fresh, mut changed) = (Vec::new(), Vec::new());
         for found in found {
             let Some(file) = self.files.get_mut(&found.path) else {
-                if since.is_none_or(|since| found.mtime >= since) {
+                if found.mtime >= since.unwrap_or(self.watch_since) {
                     fresh.push(found);
                 }
                 continue;
