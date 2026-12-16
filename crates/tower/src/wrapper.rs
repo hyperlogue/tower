@@ -55,7 +55,7 @@ pub(crate) async fn run(
         fork: false,
         native_home: None,
     };
-    let invocation = tower_agents::config::prepare(&spec, root.path(), &exe, env)?;
+    let mut invocation = tower_agents::config::prepare(&spec, root.path(), &exe, env)?;
     let mut stop = tower_pal::Termination::new()?;
     let mut child = tower_pal::spawn_inherited(&invocation.argv, &invocation.env, &cwd)?;
     let pid = child.id().ok_or("Agent exited during launch")?;
@@ -80,6 +80,7 @@ pub(crate) async fn run(
     let mut kill_at: Option<tokio::time::Instant> = None;
     let status = loop {
         tokio::select! {
+            () = invocation.preferences_changed() => {}
             result = child.wait() => break result?,
             () = stop.recv(), if !stopping => {
                 stopping = true;

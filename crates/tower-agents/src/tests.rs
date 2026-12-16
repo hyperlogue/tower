@@ -998,3 +998,115 @@ fn omp_generated_ui_observer_preserves_native_calls_and_emits_only_prompt_state(
     assert!(!pi.contains("blocking_prompt"));
     assert!(!pi.contains("createObserver"));
 }
+
+fn agy_session(root: &Path, name: &str) -> config::Invocation {
+    config::prepare(
+        &spec(Harness::Antigravity, root),
+        &root.join(name),
+        &root.join("tower"),
+        tower_pal::Environment::from([(
+            "GEMINI_DIR".into(),
+            root.join("native").to_string_lossy().into_owned(),
+        )]),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn antigravity_preferences_reach_new_sessions_while_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut first = agy_session(root, "first");
+    let native = root.join("native/antigravity-cli/settings.json");
+    let session = root.join("first/gemini/antigravity-cli/settings.json");
+    assert!(!native.exists());
+    let mut settings = config::json_file(&session).unwrap();
+    settings["trustedWorkspaces"] = json!(["/workspace"]);
+    settings["model"] = json!("selected");
+    config::save_json(&session, &settings).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        first.preferences_changed(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        config::json_file(&native).unwrap(),
+        json!({
+            "trustedWorkspaces":["/workspace"], "model":"selected"
+        })
+    );
+    assert!(!root.join("native/config/hooks.json").exists());
+    let _second = agy_session(root, "second");
+    let inherited =
+        config::json_file(&root.join("second/gemini/antigravity-cli/settings.json")).unwrap();
+    assert_eq!(
+        inherited["trustedWorkspaces"],
+        settings["trustedWorkspaces"]
+    );
+    assert_eq!(inherited["model"], "selected");
+    assert!(inherited["statusLine"]["command"].is_string());
+}
+
+#[test]
+fn antigravity_exit_merges_trust_changes_and_preserves_other_sessions_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let native = root.join("native/antigravity-cli/settings.json");
+    tower_pal::ensure_user_dir(native.parent().unwrap()).unwrap();
+    config::save_json(
+        &native,
+        &json!({
+            "trustedWorkspaces":["/old"], "model":"base", "theme":"old",
+            "statusLine":{"command":"user"}
+        }),
+    )
+    .unwrap();
+    let first = agy_session(root, "first");
+    let second = agy_session(root, "second");
+    config::save_json(
+        &root.join("first/gemini/antigravity-cli/settings.json"),
+        &json!({
+            "trustedWorkspaces":["/one"], "model":"new", "theme":"old"
+        }),
+    )
+    .unwrap();
+    drop(first);
+    config::save_json(
+        &root.join("second/gemini/antigravity-cli/settings.json"),
+        &json!({
+            "trustedWorkspaces":["/old", "/two"], "model":"base",
+            "statusLine":{"command":"injected"}, "hooks":{}
+        }),
+    )
+    .unwrap();
+    drop(second);
+    assert_eq!(
+        config::json_file(&native).unwrap(),
+        json!({
+            "trustedWorkspaces":["/one","/two"], "model":"new", "statusLine":{"command":"user"}
+        })
+    );
+}
+
+#[test]
+fn antigravity_does_not_reset_preferences_on_missing_or_invalid_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let native = root.join("native/antigravity-cli/settings.json");
+    tower_pal::ensure_user_dir(native.parent().unwrap()).unwrap();
+    config::save_json(&native, &json!({"model":"base"})).unwrap();
+    let first = agy_session(root, "first");
+    std::fs::remove_file(root.join("first/gemini/antigravity-cli/settings.json")).unwrap();
+    drop(first);
+    assert_eq!(config::json_file(&native).unwrap(), json!({"model":"base"}));
+    let second = agy_session(root, "second");
+    std::fs::write(&native, "{").unwrap();
+    config::save_json(
+        &root.join("second/gemini/antigravity-cli/settings.json"),
+        &json!({"model":"new"}),
+    )
+    .unwrap();
+    drop(second);
+    assert_eq!(std::fs::read_to_string(&native).unwrap(), "{");
+}

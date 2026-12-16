@@ -6,9 +6,21 @@ use std::{
 };
 use tower_pal::{Environment, read_config, write_private};
 
+use crate::agents::antigravity::preferences::Preferences;
+
 pub struct Invocation {
     pub argv: Vec<String>,
     pub env: Environment,
+    preferences: Option<Preferences>,
+}
+
+impl Invocation {
+    pub async fn preferences_changed(&mut self) {
+        match &mut self.preferences {
+            Some(preferences) => preferences.changed().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -317,5 +329,14 @@ pub fn prepare(
             h.resume_args(reference)
         });
     }
-    Ok(Invocation { argv, env })
+    let preferences = if h == Harness::Antigravity {
+        Some(Preferences::new(&env, dir)?)
+    } else {
+        None
+    };
+    Ok(Invocation {
+        argv,
+        env,
+        preferences,
+    })
 }

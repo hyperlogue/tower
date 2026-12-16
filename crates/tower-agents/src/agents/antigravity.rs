@@ -1,4 +1,5 @@
 mod observation;
+pub(crate) mod preferences;
 use crate::config::shell_quote;
 use crate::config::{home, hook, json_file, mirror, save_json};
 use crate::events::{EventKind, count};
