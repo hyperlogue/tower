@@ -278,7 +278,6 @@ async fn serve(
                 state.updated_at = now();
                 publisher.publish(state).await?;
             }
-            () = invocation.preferences_changed() => {}
             result = child.wait(), if child_exit.is_none() => {
                 child_exit = Some(result?.code().unwrap_or(128));
                 if stop_confirmed || server.is_none() {

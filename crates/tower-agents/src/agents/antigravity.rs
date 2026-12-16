@@ -1,5 +1,4 @@
 mod observation;
-pub(crate) mod preferences;
 use crate::config::shell_quote;
 use crate::config::{home, hook, json_file, mirror, save_json};
 use crate::events::{EventKind, count};
@@ -96,7 +95,7 @@ impl AgentDefinition for Definition {
     }
     fn configure_launch(
         &self,
-        _spec: &AgentSpec,
+        spec: &AgentSpec,
         dir: &Path,
         exe: &Path,
         env: &mut Environment,
@@ -106,43 +105,14 @@ impl AgentDefinition for Definition {
 
         let real = home(env, "GEMINI_DIR", ".gemini")?;
         let overlay = dir.join("gemini");
-        mirror(&real, &overlay, &["config", "antigravity-cli"], &[], &[])?;
+        // Link the directory so agy's atomic settings replacements stay native.
+        mirror(&real, &overlay, &["config"], &["antigravity-cli"], &[])?;
         mirror(
             &real.join("config"),
             &overlay.join("config"),
             &["hooks.json"],
             &[],
             &[],
-        )?;
-        let cli = overlay.join("antigravity-cli");
-        mirror(
-            &real.join("antigravity-cli"),
-            &cli,
-            &["settings.json"],
-            &[
-                "annotations",
-                "bin",
-                "brain",
-                "builtin",
-                "cache",
-                "conversations",
-                "crashes",
-                "implicit",
-                "log",
-                "presence",
-                "updater",
-            ],
-            &[
-                "conversation_summaries.db",
-                "conversation_summaries.db-wal",
-                "conversation_summaries.db-shm",
-                "history.jsonl",
-                "installation_id",
-                "jetski_state.pbtxt",
-                "jetbox_summaries_proto.pb",
-                "last_check.timestamp",
-                "cli.log",
-            ],
         )?;
         let mut hooks = json_file(&real.join("config/hooks.json"))?;
         let mut events = serde_json::Map::new();
@@ -163,44 +133,63 @@ impl AgentDefinition for Definition {
         }
         hooks["tower"] = Value::Object(events);
         save_json(&overlay.join("config/hooks.json"), &hooks)?;
-        let mut settings = json_file(&real.join("antigravity-cli/settings.json"))?;
-        let original = settings
-            .get("statusLine")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let tail = original
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|_| original["enabled"] != false)
-            .map_or_else(
-                || ":".into(),
-                |c| {
-                    format!(
-                        "printf '%s' \"$tower_status\" | /bin/sh -c {}",
-                        shell_quote(c)
-                    )
-                },
-            );
-        let mut line = original.as_object().cloned().unwrap_or_default();
-        line.insert("enabled".into(), true.into());
-        line.insert("type".into(), "command".into());
-        if original.get("command").is_none() {
-            line.insert("stack_with_default".into(), true.into());
-        }
-        line.insert(
-            "command".into(),
-            format!(
-                "tower_status=$(cat); printf '%s' \"$tower_status\" | {} >/dev/null; {tail}",
-                hook(exe, h, "status-update")
-            )
-            .into(),
-        );
-        settings["statusLine"] = Value::Object(line);
-        save_json(&cli.join("settings.json"), &settings)?;
         argv.extend([
             "--gemini_dir".into(),
             overlay.to_string_lossy().into_owned(),
         ]);
+
+        // The managed terminal answers agy's OSC 7501 query. Foreground
+        // wrappers have no terminal observer, so use a session-only callback.
+        if env.contains_key("TOWER_WRAPPER")
+            && !env.contains_key("TOWER_LAUNCHER_SOCKET")
+            && !spec
+                .args
+                .iter()
+                .any(|arg| matches!(arg.split('=').next(), Some("--settings" | "-settings")))
+        {
+            let path = dir.join("status-line.json");
+            let settings = json_file(&real.join("antigravity-cli/settings.json"))?;
+            save_json(
+                &path,
+                &json!({"statusLine": wrapper_status_line(exe, &settings)}),
+            )?;
+            argv.extend(["--settings".into(), path.to_string_lossy().into_owned()]);
+        }
         Ok(())
     }
+}
+
+fn wrapper_status_line(exe: &Path, settings: &Value) -> Value {
+    let original = settings
+        .get("statusLine")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let tail = original
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|_| original["enabled"] != false)
+        .map_or_else(
+            || ":".into(),
+            |c| {
+                format!(
+                    "printf '%s' \"$tower_status\" | /bin/sh -c {}",
+                    shell_quote(c)
+                )
+            },
+        );
+    let mut line = original.as_object().cloned().unwrap_or_default();
+    line.insert("enabled".into(), true.into());
+    line.insert("type".into(), "command".into());
+    if original.get("command").is_none() {
+        line.insert("stack_with_default".into(), true.into());
+    }
+    line.insert(
+        "command".into(),
+        format!(
+            "tower_status=$(cat); printf '%s' \"$tower_status\" | {} >/dev/null; {tail}",
+            hook(exe, Harness::Antigravity, "status-update")
+        )
+        .into(),
+    );
+    Value::Object(line)
 }

@@ -999,114 +999,86 @@ fn omp_generated_ui_observer_preserves_native_calls_and_emits_only_prompt_state(
     assert!(!pi.contains("createObserver"));
 }
 
-fn agy_session(root: &Path, name: &str) -> config::Invocation {
-    config::prepare(
-        &spec(Harness::Antigravity, root),
-        &root.join(name),
-        &root.join("tower"),
-        tower_pal::Environment::from([(
+#[test]
+fn antigravity_shares_native_settings_and_keeps_hooks_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let env = tower_pal::Environment::from([
+        (
             "GEMINI_DIR".into(),
             root.join("native").to_string_lossy().into_owned(),
-        )]),
-    )
-    .unwrap()
-}
-
-#[tokio::test]
-async fn antigravity_preferences_reach_new_sessions_while_running() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let mut first = agy_session(root, "first");
-    let native = root.join("native/antigravity-cli/settings.json");
-    let session = root.join("first/gemini/antigravity-cli/settings.json");
-    assert!(!native.exists());
-    let mut settings = config::json_file(&session).unwrap();
-    settings["trustedWorkspaces"] = json!(["/workspace"]);
-    settings["model"] = json!("selected");
-    config::save_json(&session, &settings).unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        first.preferences_changed(),
-    )
-    .await
-    .unwrap();
+        ),
+        ("TOWER_LAUNCHER_SOCKET".into(), "socket".into()),
+    ]);
+    let launch = |name: &str| {
+        let plan = config::prepare(
+            &spec(Harness::Antigravity, root),
+            &root.join(name),
+            &root.join("tower"),
+            env.clone(),
+        )
+        .unwrap();
+        assert_eq!(&plan.argv[..2], ["agy", "--gemini_dir"]);
+        assert_eq!(plan.argv.len(), 3);
+        let overlay = Path::new(&plan.argv[2]);
+        let hooks = config::json_file(&overlay.join("config/hooks.json")).unwrap();
+        for event in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+            assert!(hooks["tower"][event].is_array());
+        }
+        let cli = overlay.join("antigravity-cli");
+        assert_eq!(
+            cli.read_link().unwrap(),
+            root.join("native/antigravity-cli")
+        );
+        cli.join("settings.json")
+    };
+    let first = launch("first");
+    let second = launch("second");
+    assert!(!first.exists());
+    let settings = json!({"trustedWorkspaces":["/project"],"statusLine":{"command":"user"}});
+    // Simulate agy replacing settings.json atomically through each overlay.
+    let replace = |path: &Path, value: &Value| {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, value.to_string()).unwrap();
+        std::fs::rename(tmp, path).unwrap();
+    };
+    replace(&first, &settings);
+    assert_eq!(config::json_file(&second).unwrap(), settings);
+    let updated = json!({"model":"selected"});
+    replace(&second, &updated);
+    assert_eq!(config::json_file(&first).unwrap(), updated);
     assert_eq!(
-        config::json_file(&native).unwrap(),
-        json!({
-            "trustedWorkspaces":["/workspace"], "model":"selected"
-        })
+        config::json_file(&root.join("native/antigravity-cli/settings.json")).unwrap(),
+        updated
     );
     assert!(!root.join("native/config/hooks.json").exists());
-    let _second = agy_session(root, "second");
-    let inherited =
-        config::json_file(&root.join("second/gemini/antigravity-cli/settings.json")).unwrap();
-    assert_eq!(
-        inherited["trustedWorkspaces"],
-        settings["trustedWorkspaces"]
-    );
-    assert_eq!(inherited["model"], "selected");
-    assert!(inherited["statusLine"]["command"].is_string());
 }
 
 #[test]
-fn antigravity_exit_merges_trust_changes_and_preserves_other_sessions_settings() {
+fn antigravity_wrapper_keeps_status_callback_out_of_native_settings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let native = root.join("native/antigravity-cli/settings.json");
+    let env = tower_pal::Environment::from([
+        ("HOME".into(), root.to_string_lossy().into_owned()),
+        ("TOWER_WRAPPER".into(), "1".into()),
+    ]);
+    let native = root.join(".gemini/antigravity-cli/settings.json");
     tower_pal::ensure_user_dir(native.parent().unwrap()).unwrap();
-    config::save_json(
-        &native,
-        &json!({
-            "trustedWorkspaces":["/old"], "model":"base", "theme":"old",
-            "statusLine":{"command":"user"}
-        }),
-    )
-    .unwrap();
-    let first = agy_session(root, "first");
-    let second = agy_session(root, "second");
-    config::save_json(
-        &root.join("first/gemini/antigravity-cli/settings.json"),
-        &json!({
-            "trustedWorkspaces":["/one"], "model":"new", "theme":"old"
-        }),
-    )
-    .unwrap();
-    drop(first);
-    config::save_json(
-        &root.join("second/gemini/antigravity-cli/settings.json"),
-        &json!({
-            "trustedWorkspaces":["/old", "/two"], "model":"base",
-            "statusLine":{"command":"injected"}, "hooks":{}
-        }),
-    )
-    .unwrap();
-    drop(second);
-    assert_eq!(
-        config::json_file(&native).unwrap(),
-        json!({
-            "trustedWorkspaces":["/one","/two"], "model":"new", "statusLine":{"command":"user"}
-        })
-    );
-}
+    let settings = json!({"model":"base", "statusLine":{"command":"my-status"}});
+    config::save_json(&native, &settings).unwrap();
+    let mut agent = spec(Harness::Antigravity, root);
+    let plan =
+        config::prepare(&agent, &root.join("wrap"), &root.join("tower"), env.clone()).unwrap();
+    assert_eq!(plan.argv[3], "--settings");
+    let overrides = config::json_file(Path::new(&plan.argv[4])).unwrap();
+    assert_eq!(overrides.as_object().unwrap().len(), 1);
+    let cmd = overrides["statusLine"]["command"].as_str().unwrap();
+    assert!(cmd.contains("hook antigravity status-update"));
+    assert!(cmd.contains("my-status"));
+    assert_eq!(config::json_file(&native).unwrap(), settings);
 
-#[test]
-fn antigravity_does_not_reset_preferences_on_missing_or_invalid_settings() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let native = root.join("native/antigravity-cli/settings.json");
-    tower_pal::ensure_user_dir(native.parent().unwrap()).unwrap();
-    config::save_json(&native, &json!({"model":"base"})).unwrap();
-    let first = agy_session(root, "first");
-    std::fs::remove_file(root.join("first/gemini/antigravity-cli/settings.json")).unwrap();
-    drop(first);
-    assert_eq!(config::json_file(&native).unwrap(), json!({"model":"base"}));
-    let second = agy_session(root, "second");
-    std::fs::write(&native, "{").unwrap();
-    config::save_json(
-        &root.join("second/gemini/antigravity-cli/settings.json"),
-        &json!({"model":"new"}),
-    )
-    .unwrap();
-    drop(second);
-    assert_eq!(std::fs::read_to_string(&native).unwrap(), "{");
+    agent.args.push("--settings={}".into());
+    let explicit =
+        config::prepare(&agent, &root.join("explicit"), &root.join("tower"), env).unwrap();
+    assert_eq!(&explicit.argv[3..], ["--settings={}"]);
 }
