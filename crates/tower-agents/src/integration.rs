@@ -59,13 +59,19 @@ fn save(path: &Path, h: Harness, value: Value) -> io::Result<()> {
     };
     tower_pal::write_owned_config(path, &bytes)
 }
-fn harness(name: &str) -> io::Result<Harness> {
-    Harness::parse(name)
-        .filter(|h| matches!(h, Harness::ClaudeCode | Harness::Codex))
-        .ok_or_else(|| invalid("Supported integrations: claude, codex"))
-}
 pub fn hooks(name: &str, project: bool, install: bool) -> io::Result<PathBuf> {
-    let h = harness(name)?;
+    let h = match Harness::parse(name) {
+        Some(Harness::Antigravity) => {
+            if project {
+                return Err(invalid(
+                    "The Antigravity plugin is installed at user scope only",
+                ));
+            }
+            return crate::agents::antigravity::plugin::manage(&tower_pal::environment(), install);
+        }
+        Some(h @ (Harness::ClaudeCode | Harness::Codex)) => h,
+        _ => return Err(invalid("Hooks support claude, codex, and antigravity")),
+    };
     let path = location(h, project, false)?;
     let mut config = read(&path, h)?;
     let hooks = config
@@ -129,7 +135,9 @@ pub fn hooks(name: &str, project: bool, install: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 pub fn mcp(name: &str, project: bool, install: bool) -> io::Result<PathBuf> {
-    let h = harness(name)?;
+    let h = Harness::parse(name)
+        .filter(|h| matches!(h, Harness::ClaudeCode | Harness::Codex))
+        .ok_or_else(|| invalid("Supported integrations: claude, codex"))?;
     let path = location(h, project, true)?;
     let mut config = read(&path, h)?;
     let servers = config

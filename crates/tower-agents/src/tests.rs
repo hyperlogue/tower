@@ -34,6 +34,7 @@ fn configurations_preserve_native_state_and_limit_owned_changes() {
         "default_model = 'my-model'\n[[hooks]]\nevent = 'Stop'\ncommand = 'user-hook'\n",
     )
     .unwrap();
+    agents::antigravity::plugin::manage(&env, true).unwrap();
     for h in Harness::ALL {
         let dir = root.join(h.id());
         let plan = config::prepare(
@@ -123,17 +124,9 @@ fn configurations_preserve_native_state_and_limit_owned_changes() {
                 assert!(Path::new(&plan.argv[2]).is_file());
             }
             Harness::Antigravity => {
-                assert_eq!(plan.argv[1], "--gemini_dir");
-                let cfg: Value = serde_json::from_slice(
-                    &std::fs::read(Path::new(&plan.argv[2]).join("config/hooks.json")).unwrap(),
-                )
-                .unwrap();
-                assert!(
-                    cfg["tower"]["Stop"][0]["command"]
-                        .as_str()
-                        .unwrap()
-                        .ends_with("printf '{}'")
-                );
+                assert_eq!(plan.argv, ["agy"]);
+                assert_eq!(plan.env["AGY_CLI_EMBEDDED"], "1");
+                assert!(!dir.join("gemini").exists());
             }
         }
     }
@@ -1000,17 +993,22 @@ fn omp_generated_ui_observer_preserves_native_calls_and_emits_only_prompt_state(
 }
 
 #[test]
-fn antigravity_shares_native_settings_and_keeps_hooks_local() {
+fn antigravity_uses_the_selected_home_without_modifying_user_hooks() {
+    use agents::antigravity::plugin;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    let native = root.join("native");
     let env = tower_pal::Environment::from([
-        (
-            "GEMINI_DIR".into(),
-            root.join("native").to_string_lossy().into_owned(),
-        ),
+        ("GEMINI_DIR".into(), native.to_string_lossy().into_owned()),
         ("TOWER_LAUNCHER_SOCKET".into(), "socket".into()),
     ]);
-    let launch = |name: &str| {
+    let global = native.join("config/hooks.json");
+    tower_pal::ensure_user_dir(global.parent().unwrap()).unwrap();
+    let user = r#"{"custom":{"Stop":[]}}"#;
+    std::fs::write(&global, user).unwrap();
+    let dir = plugin::manage(&env, true).unwrap();
+    assert_eq!(dir, native.join("config/plugins/tower"));
+    for name in ["first", "second"] {
         let plan = config::prepare(
             &spec(Harness::Antigravity, root),
             &root.join(name),
@@ -1018,40 +1016,98 @@ fn antigravity_shares_native_settings_and_keeps_hooks_local() {
             env.clone(),
         )
         .unwrap();
-        assert_eq!(&plan.argv[..2], ["agy", "--gemini_dir"]);
-        assert_eq!(plan.argv.len(), 3);
-        let overlay = Path::new(&plan.argv[2]);
-        let hooks = config::json_file(&overlay.join("config/hooks.json")).unwrap();
-        for event in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
-            assert!(hooks["tower"][event].is_array());
-        }
-        let cli = overlay.join("antigravity-cli");
-        assert_eq!(
-            cli.read_link().unwrap(),
-            root.join("native/antigravity-cli")
-        );
-        cli.join("settings.json")
-    };
-    let first = launch("first");
-    let second = launch("second");
-    assert!(!first.exists());
-    let settings = json!({"trustedWorkspaces":["/project"],"statusLine":{"command":"user"}});
-    // Simulate agy replacing settings.json atomically through each overlay.
-    let replace = |path: &Path, value: &Value| {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, value.to_string()).unwrap();
-        std::fs::rename(tmp, path).unwrap();
-    };
-    replace(&first, &settings);
-    assert_eq!(config::json_file(&second).unwrap(), settings);
-    let updated = json!({"model":"selected"});
-    replace(&second, &updated);
-    assert_eq!(config::json_file(&first).unwrap(), updated);
-    assert_eq!(
-        config::json_file(&root.join("native/antigravity-cli/settings.json")).unwrap(),
-        updated
+        assert_eq!(plan.argv, ["agy", "--gemini_dir", native.to_str().unwrap()]);
+        assert!(!root.join(name).join("gemini").exists());
+    }
+    let disabled = native.join("config/config.json");
+    std::fs::write(&disabled, r#"{"plugins":{"tower":{"enabled":false}}}"#).unwrap();
+    assert!(
+        plugin::require(&env)
+            .unwrap_err()
+            .to_string()
+            .contains(r#"agy --gemini_dir "$GEMINI_DIR" plugin enable tower"#)
     );
-    assert!(!root.join("native/config/hooks.json").exists());
+    plugin::manage(&env, false).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_to_string(&global).unwrap(), user);
+}
+
+#[test]
+fn antigravity_plugin_uses_only_the_current_sessions_helper() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let env = tower_pal::Environment::from([("HOME".into(), root.to_string_lossy().into_owned())]);
+    let dir = agents::antigravity::plugin::manage(&env, true).unwrap();
+    let hooks = config::json_file(&dir.join("hooks.json")).unwrap();
+    let called = root.join("called");
+    for mode in ["standalone", "TOWER_WRAPPER", "TOWER_LAUNCHER_SOCKET"] {
+        let helper = root.join(format!("helper for {mode}"));
+        std::fs::write(&helper, "#!/bin/sh\necho \"$@\" > called\necho ignored\n").unwrap();
+        tower_pal::make_executable(&helper).unwrap();
+        for event in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+            let mut handler = &hooks["tower"][event][0];
+            if event == "PostToolUse" {
+                assert_eq!(handler["matcher"], "*");
+                handler = &handler["hooks"][0];
+            }
+            let out = std::process::Command::new("sh")
+                .args(["-c", handler["command"].as_str().unwrap()])
+                .current_dir(root)
+                .env_clear()
+                .env(mode, "1")
+                .env(config::HELPER, &helper)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"{}");
+            if mode == "standalone" {
+                assert!(!called.exists());
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(&called).unwrap(),
+                    format!("hook antigravity {event}\n")
+                );
+                std::fs::remove_file(&called).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn antigravity_plugin_repairs_missing_files_but_preserves_foreign_files_and_links() {
+    use agents::antigravity::plugin;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let env = tower_pal::Environment::from([("HOME".into(), root.to_string_lossy().into_owned())]);
+    let dir = plugin::manage(&env, true).unwrap();
+    let hooks = dir.join("hooks.json");
+    std::fs::remove_file(&hooks).unwrap();
+    assert!(plugin::require(&env).is_err());
+    plugin::manage(&env, true).unwrap();
+    plugin::require(&env).unwrap();
+
+    std::fs::write(&hooks, "{}").unwrap();
+    assert!(plugin::require(&env).is_err());
+    for install in [true, false] {
+        assert!(plugin::manage(&env, install).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{}");
+    assert!(dir.join("plugin.json").is_file());
+    std::fs::write(&hooks, "{").unwrap();
+    assert!(
+        plugin::require(&env)
+            .unwrap_err()
+            .to_string()
+            .contains("tower-cli hooks install antigravity")
+    );
+    std::fs::remove_file(&hooks).unwrap();
+    plugin::manage(&env, true).unwrap();
+    let other = root.join("other");
+    std::fs::rename(&dir, &other).unwrap();
+    tower_pal::symlink(&other, &dir).unwrap();
+    assert!(plugin::manage(&env, false).is_err());
+    assert!(dir.is_symlink());
+    assert!(other.join("plugin.json").is_file());
 }
 
 #[test]
@@ -1062,6 +1118,7 @@ fn antigravity_wrapper_keeps_status_callback_out_of_native_settings() {
         ("HOME".into(), root.to_string_lossy().into_owned()),
         ("TOWER_WRAPPER".into(), "1".into()),
     ]);
+    agents::antigravity::plugin::manage(&env, true).unwrap();
     let native = root.join(".gemini/antigravity-cli/settings.json");
     tower_pal::ensure_user_dir(native.parent().unwrap()).unwrap();
     let settings = json!({"model":"base", "statusLine":{"command":"my-status"}});
@@ -1069,8 +1126,8 @@ fn antigravity_wrapper_keeps_status_callback_out_of_native_settings() {
     let mut agent = spec(Harness::Antigravity, root);
     let plan =
         config::prepare(&agent, &root.join("wrap"), &root.join("tower"), env.clone()).unwrap();
-    assert_eq!(plan.argv[3], "--settings");
-    let overrides = config::json_file(Path::new(&plan.argv[4])).unwrap();
+    assert_eq!(plan.argv[1], "--settings");
+    let overrides = config::json_file(Path::new(&plan.argv[2])).unwrap();
     assert_eq!(overrides.as_object().unwrap().len(), 1);
     let cmd = overrides["statusLine"]["command"].as_str().unwrap();
     assert!(cmd.contains("hook antigravity status-update"));
@@ -1080,5 +1137,5 @@ fn antigravity_wrapper_keeps_status_callback_out_of_native_settings() {
     agent.args.push("--settings={}".into());
     let explicit =
         config::prepare(&agent, &root.join("explicit"), &root.join("tower"), env).unwrap();
-    assert_eq!(&explicit.argv[3..], ["--settings={}"]);
+    assert_eq!(&explicit.argv[1..], ["--settings={}"]);
 }

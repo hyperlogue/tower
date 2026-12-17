@@ -86,6 +86,15 @@ State is persisted in `$XDG_STATE_HOME/tower` (`~/.local/state/tower/tower.db`).
 
 Ensure target agent CLIs are available on `PATH`.
 
+For Antigravity, run `tower-cli hooks install antigravity` once as the user
+running the agent on each host. Tower checks for the plugin before launch or
+resume. If disabled, run `agy plugin enable tower` on that host.
+
+The plugin lives in `~/.gemini/config/plugins/tower/` (or under `$GEMINI_DIR`).
+It uses the helper supplied by each Tower session, so ordinary Tower upgrades
+need no reinstall. Standalone `agy` sessions ignore the hooks. To remove the
+plugin, run `tower-cli hooks uninstall antigravity` (user scope only).
+
 ```sh
 # Launch an agent session (attaches interactively by default)
 tower-cli launch claude --cwd "$PWD"

@@ -81,6 +81,17 @@ impl Fixture {
             .current_dir(self.root.path());
         c
     }
+    fn install_antigravity(&self) {
+        let out = self
+            .command(&["hooks", "install", "antigravity"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     fn call(&self, args: &[&str]) -> Value {
         let out = self.command(&["--json"]).args(args).output().unwrap();
         assert!(
@@ -188,8 +199,53 @@ done
 "#;
 
 #[test]
+fn antigravity_requires_an_enabled_plugin_before_launch() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    std::fs::write(root.join("bin/agy"), "#!/bin/sh\ntouch ran\n").unwrap();
+    let reject = |args: &[&str], hint: &str| {
+        let out = f.command(args).output().unwrap();
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(message.contains(hint), "{args:?} {message}");
+        assert!(!root.join("ran").exists());
+    };
+    let install = "tower-cli hooks install antigravity";
+    reject(&["launch", "agy", "--headless"], install);
+    reject(&["launch", "antigravity", "--defer"], install);
+    reject(&["run", "agy"], install);
+    reject(
+        &["hooks", "install", "agy", "--scope", "project"],
+        "user scope",
+    );
+    assert!(!root.join(".gemini/config/plugins").exists());
+
+    f.install_antigravity();
+    f.install_antigravity();
+    let config = root.join(".gemini/config");
+    let disabled = r#"{"plugins":{"tower":{"enabled":false}}}"#;
+    std::fs::write(config.join("config.json"), disabled).unwrap();
+    reject(&["launch", "agy", "--headless"], "agy plugin enable tower");
+    reject(&["hooks", "install", "agy"], "agy plugin enable tower");
+    assert!(
+        f.command(&["hooks", "uninstall", "agy"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!config.join("plugins/tower").exists());
+    assert_eq!(
+        std::fs::read_to_string(config.join("config.json")).unwrap(),
+        disabled
+    );
+    reject(&["launch", "agy", "--headless"], install);
+}
+
+#[test]
 fn antigravity_messages_reach_the_conversation_once_its_agent_runs_a_tower_command() {
     let f = Fixture::new();
+    f.install_antigravity();
     let root = f.root.path();
     let bin = root.join("bin/agy");
     std::fs::write(&bin, AGY).unwrap();
@@ -319,6 +375,7 @@ exec "$HOME/bin/real-git" "$@"
 #[test]
 fn all_nine_harnesses_report_state_survive_daemon_restart_and_resume() {
     let f = Fixture::new();
+    f.install_antigravity();
     let mut ids = Vec::new();
     for h in [
         "claude", "codex", "reasonix", "kimi", "grok", "opencode", "pi", "agy", "omp",

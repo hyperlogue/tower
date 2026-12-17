@@ -290,6 +290,13 @@ fn image_size(red: u8, width: u32, height: u32) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clipboard_two_clients_paste_sources_shims_detach_and_restart() {
     let f = Fixture::new();
+    assert!(
+        f.command(&["hooks", "install", "antigravity"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let a_image = image_size(32, 256, 128);
     assert!(a_image.len() > 64 * 1024);
     let b_image = image(224);

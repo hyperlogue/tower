@@ -1,6 +1,7 @@
 mod observation;
+pub(crate) mod plugin;
 use crate::config::shell_quote;
-use crate::config::{home, hook, json_file, mirror, save_json};
+use crate::config::{hook, json_file, save_json};
 use crate::events::{EventKind, count};
 use crate::{Harness, definition::*, runtime::AgentSpec};
 use serde_json::Value;
@@ -82,7 +83,7 @@ impl AgentDefinition for Definition {
         }
     }
     fn prohibited_options(&self) -> &'static [&'static str] {
-        &["--gemini_dir"]
+        &["--gemini_dir", "-gemini_dir", "--server", "-server"]
     }
     fn resume_options(&self) -> ResumeOptions {
         ResumeOptions {
@@ -101,42 +102,14 @@ impl AgentDefinition for Definition {
         env: &mut Environment,
         argv: &mut Vec<String>,
     ) -> io::Result<()> {
-        let h = self.kind();
-
-        let real = home(env, "GEMINI_DIR", ".gemini")?;
-        let overlay = dir.join("gemini");
-        // Link the directory so agy's atomic settings replacements stay native.
-        mirror(&real, &overlay, &["config"], &["antigravity-cli"], &[])?;
-        mirror(
-            &real.join("config"),
-            &overlay.join("config"),
-            &["hooks.json"],
-            &[],
-            &[],
-        )?;
-        let mut hooks = json_file(&real.join("config/hooks.json"))?;
-        let mut events = serde_json::Map::new();
-        for name in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
-            let handler = json!({
-                "type": "command",
-                "command": format!("{} >/dev/null; printf '{{}}'", hook(exe, h, name)),
-                "timeout": 5,
-            });
-            events.insert(
-                name.into(),
-                if name == "PostToolUse" {
-                    json!([{"matcher":"*","hooks":[handler]}])
-                } else {
-                    json!([handler])
-                },
-            );
+        let real = plugin::require(env)?;
+        // The shared server can outlive this session and its helper environment.
+        // Older agy releases ignore this variable and already run embedded.
+        env.insert("AGY_CLI_EMBEDDED".into(), "1".into());
+        // agy itself doesn't read the optional GEMINI_DIR override.
+        if env.contains_key("GEMINI_DIR") {
+            argv.extend(["--gemini_dir".into(), real.to_string_lossy().into_owned()]);
         }
-        hooks["tower"] = Value::Object(events);
-        save_json(&overlay.join("config/hooks.json"), &hooks)?;
-        argv.extend([
-            "--gemini_dir".into(),
-            overlay.to_string_lossy().into_owned(),
-        ]);
 
         // The managed terminal answers agy's OSC 7501 query. Foreground
         // wrappers have no terminal observer, so use a session-only callback.

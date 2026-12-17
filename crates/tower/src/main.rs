@@ -264,6 +264,7 @@ enum Command {
         #[command(subcommand)]
         command: Option<IntegrationCommand>,
     },
+    /// Install or remove lifecycle hooks, including the Antigravity plugin.
     Hooks {
         #[command(subcommand)]
         command: IntegrationCommand,

@@ -142,6 +142,15 @@ pub(crate) fn nested(exe: &Path, h: Harness, names: &[&str]) -> Value {
     Value::Object(map)
 }
 pub fn validate(spec: &AgentSpec) -> io::Result<()> {
+    validate_args(spec)?;
+    // Fail before reserving a terminal. The launcher checks the effective
+    // project environment again when it actually starts the agent.
+    if spec.harness == Harness::Antigravity {
+        crate::agents::antigravity::plugin::require(&tower_pal::environment())?;
+    }
+    Ok(())
+}
+fn validate_args(spec: &AgentSpec) -> io::Result<()> {
     if !Path::new(&spec.cwd).is_absolute()
         || spec.args.iter().any(|s| s.contains('\0'))
         || spec.args.iter().map(String::len).sum::<usize>() > 64 * 1024
@@ -281,7 +290,7 @@ pub fn prepare(
     exe: &Path,
     mut env: Environment,
 ) -> io::Result<Invocation> {
-    validate(spec)?;
+    validate_args(spec)?;
     tower_pal::private_dir(dir)?;
     let bin = dir.join("bin");
     tower_pal::private_dir(&bin)?;
