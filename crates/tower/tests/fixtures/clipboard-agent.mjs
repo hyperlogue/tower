@@ -5,7 +5,10 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 if (process.argv[2] === 'queue') process.exit(1);
 process.stdin.setRawMode(true);
-spawnSync(process.env.TOWER_TEST_BIN, ['hook', process.argv[1].includes('claude') ? 'claude-code' : 'codex', 'SessionStart'], {input: JSON.stringify({session_id:'fixture-native', cwd:process.cwd()})});
+const agy = process.argv[1].endsWith('/agy');
+const harness = agy ? 'antigravity' : 'claude-code';
+const start = agy ? {conversationId:'fixture-native'} : {session_id:'fixture-native', cwd:process.cwd()};
+spawnSync(process.env.TOWER_TEST_BIN, ['hook', harness, 'SessionStart'], {input: JSON.stringify(start)});
 process.stdout.write('READY\r\n\x1b[?2004h');
 let pending = '';
 process.stdin.on('data', bytes => {
@@ -13,7 +16,11 @@ process.stdin.on('data', bytes => {
     pending += String.fromCharCode(byte);
     let image;
     if (pending === '\x16') {
-      const read = spawnSync('xclip', ['-selection','clipboard','-t','image/png','-o']);
+      const xclip = type => spawnSync('xclip', ['-selection','clipboard','-t',type,'-o']);
+      if (agy && !xclip('TARGETS').stdout.toString().split('\n').includes('image/png')) {
+        throw new Error('Missing PNG clipboard target');
+      }
+      const read = xclip('image/png');
       image = read.status === 0 ? read.stdout : Buffer.alloc(0);
       pending = '';
     } else if (pending.startsWith('\x1b[200~') && pending.endsWith('\x1b[201~')) {

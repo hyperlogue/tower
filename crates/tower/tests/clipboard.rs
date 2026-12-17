@@ -31,7 +31,7 @@ impl Fixture {
             &format!("#!{}", node.display()),
             1,
         );
-        for name in ["codex", "claude"] {
+        for name in ["codex", "claude", "agy"] {
             let bin = path.join("bin").join(name);
             let source = if name == "codex" {
                 include_str!("fixtures/codex-host.mjs").replacen(
@@ -299,20 +299,18 @@ async fn clipboard_two_clients_paste_sources_shims_detach_and_restart() {
         .to_owned();
     let a = f.provider("A", &a_image).await;
     let b = f.provider("B", &b_image).await;
-    for (harness, id) in [
-        ("codex", codex),
-        (
-            "claude",
-            f.call(&["launch", "claude", "--headless"])["id"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        ),
-    ] {
-        if harness == "claude" && tower_pal::operating_system() != "linux" {
-            f.call(&["kill", &id]);
+    for harness in ["codex", "claude", "agy"] {
+        if harness != "codex" && tower_pal::operating_system() != "linux" {
             continue;
         }
+        let id = if harness == "codex" {
+            codex.clone()
+        } else {
+            f.call(&["launch", harness, "--headless"])["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
         let mut ca = f.attach(&id, a.identity()).await;
         output(&mut ca, "READY").await;
         let mut cb = f.attach(&id, b.identity()).await;

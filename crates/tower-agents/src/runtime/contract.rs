@@ -255,7 +255,7 @@ pub enum ClipboardPaste {
 pub fn clipboard_paste(harness: Harness) -> Option<ClipboardPaste> {
     match harness {
         Harness::Codex => Some(ClipboardPaste::FileUrl),
-        Harness::ClaudeCode if tower_pal::operating_system() == "linux" => {
+        Harness::ClaudeCode | Harness::Antigravity if tower_pal::operating_system() == "linux" => {
             Some(ClipboardPaste::NativeKey)
         }
         _ => None,
