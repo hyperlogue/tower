@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const CPU_PRIME_GAP: Duration = Duration::from_millis(200);
 const MAX_CPU_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,8 +31,7 @@ pub struct HostSampler {
 
 impl HostSampler {
     pub fn sample(&mut self, home: &Path) -> HostSample {
-        let now = Instant::now();
-        let cpu_percent = self.observe_cpu(now, platform::cpu());
+        let cpu_percent = self.sample_cpu(platform::cpu, || std::thread::sleep(CPU_PRIME_GAP));
         let (memory_used_bytes, memory_total_bytes) = platform::memory();
         let disk = disk_usage(home);
         HostSample {
@@ -41,6 +41,20 @@ impl HostSampler {
             disk_available_bytes: disk.map(|(available, _)| available),
             disk_used_bytes: disk.map(|(_, used)| used),
         }
+    }
+
+    fn sample_cpu(
+        &mut self,
+        mut read: impl FnMut() -> Option<CpuCounters>,
+        wait: impl FnOnce(),
+    ) -> Option<f64> {
+        let counters = read()?;
+        if let Some(percent) = self.observe_cpu(Instant::now(), Some(counters)) {
+            return Some(percent);
+        }
+        // A cold or stale baseline needs a second reading in this request.
+        wait();
+        self.observe_cpu(Instant::now(), read())
     }
 
     fn observe_cpu(&mut self, now: Instant, counters: Option<CpuCounters>) -> Option<f64> {
@@ -253,6 +267,64 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_and_stale_cpu_samples_prime_once_but_warm_samples_do_not_wait() {
+        let mut sampler = HostSampler::default();
+        let a = CpuCounters {
+            busy: 10,
+            total: 100,
+        };
+        let b = CpuCounters {
+            busy: 15,
+            total: 120,
+        };
+        for previous in [
+            None,
+            Some((
+                Instant::now() - MAX_CPU_WINDOW - Duration::from_secs(1),
+                CpuCounters { busy: 0, total: 0 },
+            )),
+        ] {
+            sampler.previous_cpu = previous;
+            let mut readings = [a, b].into_iter();
+            let mut waited = false;
+            assert_eq!(
+                sampler.sample_cpu(|| readings.next(), || waited = true),
+                Some(25.0)
+            );
+            assert!(waited);
+            let c = CpuCounters {
+                busy: 25,
+                total: 140,
+            };
+            assert_eq!(
+                sampler.sample_cpu(|| Some(c), || panic!("warm sample waited")),
+                Some(50.0)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_unchanged_cpu_counters_stay_unavailable() {
+        let mut sampler = HostSampler::default();
+        assert_eq!(sampler.sample_cpu(|| None, || panic!("no baseline")), None);
+        let mut reads = 0;
+        assert_eq!(
+            sampler.sample_cpu(
+                || {
+                    reads += 1;
+                    Some(CpuCounters {
+                        busy: 10,
+                        total: 100,
+                    })
+                },
+                || {}
+            ),
+            None
+        );
+        assert_eq!(reads, 2);
+    }
 
     #[test]
     fn cpu_counts_iowait_as_idle_and_does_not_double_count_guests() {
