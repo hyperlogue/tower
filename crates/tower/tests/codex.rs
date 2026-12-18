@@ -270,6 +270,47 @@ trust_level = "trusted"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires installed Codex; uses only a local fixture API"]
+async fn real_codex_side_conversation_keeps_the_main_thread_selected() {
+    let (f, api, opened) = launch_codex().await;
+    let id = opened["id"].as_str().unwrap();
+    let first = f.response(id, 0).await;
+    let terminal = f.attach(id);
+    restored(&terminal).await;
+    let before = f.call(&["get", id]);
+    written(&terminal, b"/side Reply in the side conversation.").await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    written(&terminal, b"\r").await;
+    let side = f.response(id, first).await;
+    let during = f.call(&["get", id]);
+    assert_eq!(during["native_session_id"], before["native_session_id"]);
+    assert_eq!(
+        during["status_detail"]["last_prompt"],
+        before["status_detail"]["last_prompt"]
+    );
+    written(&terminal, b"\x03").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.call(&["snapshot", id])["buffer"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("TOWER-TEST-REPLY-{first}"))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("closing the side conversation did not restore the main thread");
+    f.call(&["send", id, "Continue the main conversation."]);
+    f.response(id, side).await;
+    assert_eq!(
+        f.call(&["get", id])["native_session_id"],
+        before["native_session_id"]
+    );
+    f.call(&["kill", id]);
+    api.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires installed Codex; uses only a local fixture API"]
 async fn real_codex_reconnects_after_app_server_restart_with_draft_intact() {
     let (f, api, opened) = launch_codex().await;
     let id = opened["id"].as_str().unwrap();

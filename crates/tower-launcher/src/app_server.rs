@@ -74,10 +74,52 @@ async fn submit(
 #[derive(Default)]
 struct State {
     selected: Option<(u64, String)>,
+    side_threads: BTreeSet<String>,
     pending: BTreeSet<(u64, String)>,
     selecting: bool,
     uncertain: bool,
-    approved: Option<(String, Value)>,
+    approved: Option<(String, ThreadOptions)>,
+}
+
+#[derive(Clone, Debug)]
+struct ThreadOptions {
+    original: Value,
+    config: Value,
+}
+
+enum Request {
+    Select(ThreadOptions),
+    SideFork(String),
+    Unsubscribe(String),
+    Other,
+}
+
+impl State {
+    fn owns_selection(&self, connection: u64, thread: &str) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|(owner, id)| *owner == connection && id == thread)
+    }
+
+    fn routes(&self, connection: u64, thread: &str) -> bool {
+        self.selected.as_ref().is_some_and(|(owner, id)| {
+            id == thread || (*owner == connection && self.side_threads.contains(thread))
+        })
+    }
+
+    fn side_forked(&mut self, connection: u64, parent: &str, reply: &Value) {
+        let thread = &reply["result"]["thread"];
+        if self.owns_selection(connection, parent)
+            && reply.get("error").is_none()
+            && thread["ephemeral"] == true
+            && !background(thread)
+            && (thread["forkedFromId"].is_null() || thread["forkedFromId"] == parent)
+            && let Some(id) = thread["id"].as_str().filter(|id| events::native_id(id))
+            && id != parent
+        {
+            self.side_threads.insert(id.into());
+        }
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -138,7 +180,10 @@ impl Server {
                             return Err(io::Error::other("Codex submission outcome is unknown"));
                         }
                         if state.pending.is_empty() {
-                            return Ok(state.selected.as_ref().map(|(_, id)| id.clone()));
+                            return Ok(state
+                                .selected
+                                .as_ref()
+                                .map(|(_, id)| (id.clone(), state.side_threads.clone())));
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -146,35 +191,48 @@ impl Server {
             })
             .await
             .map_err(|_| io::Error::other("Codex requests have not settled"))??;
-            let Some(thread) = settled else {
+            let Some((thread, sides)) = settled else {
                 self.relay.abort();
                 let _ = (&mut self.relay).await;
                 return Ok(());
             };
             let mut control = self.shared.control().await?;
+            for side in &sides {
+                // Ephemeral forks have no goal or turn history to query. An empty
+                // turn ID interrupts the current turn before the last subscriber leaves.
+                if control
+                    .thread_status(side)
+                    .await
+                    .map_err(io::Error::other)?
+                    == ThreadStatus::Active
+                {
+                    control
+                        .request("turn/interrupt", json!({"threadId":side,"turnId":""}))
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+            }
             control
                 .stop_thread(&thread, None)
                 .await
                 .map_err(io::Error::other)?;
             self.relay.abort();
             let _ = (&mut self.relay).await;
-            control
-                .wait_unloaded(&thread, Duration::from_secs(5))
-                .await
-                .map_err(io::Error::other)
+            for id in sides.iter().chain([&thread]) {
+                control
+                    .wait_unloaded(id, Duration::from_secs(5))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|_| io::Error::other("Codex cleanup timed out"))?
     }
 }
 impl Shared {
-    fn selected_thread(&self, id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .selected
-            .as_ref()
-            .is_some_and(|(_, selected)| selected == id)
+    fn routes(&self, connection: u64, thread: &str) -> bool {
+        self.state.lock().unwrap().routes(connection, thread)
     }
 
     fn service_exited(&self) -> bool {
@@ -386,9 +444,9 @@ fn native_thread(value: &Value) -> Option<&str> {
             .flatten()
     })
 }
-fn native_visible(value: &Value, selected: Option<&str>) -> bool {
+fn native_visible(value: &Value, state: &State, connection: u64) -> bool {
     if let Some(thread) = native_thread(value) {
-        return Some(thread) == selected;
+        return state.routes(connection, thread);
     }
     matches!(
         value["method"].as_str(),
@@ -443,12 +501,15 @@ fn text_delta_thread(text: &str) -> Option<&str> {
     (delta.method == METHOD).then_some(delta.params.thread)
 }
 
+fn side_fork(value: &Value) -> bool {
+    value["method"] == "thread/fork" && value["params"]["ephemeral"] == true
+}
 fn lifecycle(value: &Value) -> bool {
     matches!(
         value["method"].as_str(),
         Some("thread/start" | "thread/resume" | "thread/fork")
     ) && !background(&value["params"])
-        && !(value["method"] == "thread/fork" && value["params"]["ephemeral"] == true)
+        && !side_fork(value)
 }
 fn read_only(method: &str) -> bool {
     matches!(
@@ -471,24 +532,65 @@ fn read_only(method: &str) -> bool {
             | "experimentalFeature/list"
     )
 }
-fn mutation_allowed(value: &Value, selected: Option<&str>) -> bool {
+fn native_request(
+    value: &mut Value,
+    state: &State,
+    connection: u64,
+) -> Result<Request, &'static str> {
+    const OUTSIDE: &str = "This operation is outside the managed conversation; use a \
+                           normal terminal for standalone shell commands";
     let Some(method) = value["method"].as_str() else {
-        return true;
+        return Ok(Request::Other);
     };
-    if matches!(method, "command/exec" | "process/spawn") {
-        return false;
+    if read_only(method) || method == "initialized" {
+        return Ok(Request::Other);
     }
-    if lifecycle(value) || read_only(method) {
-        return true;
+    let params = &value["params"];
+    let thread = params["threadId"].as_str().ok_or(OUTSIDE)?;
+    let (_, selected) = state.selected.as_ref().ok_or(OUTSIDE)?;
+    let approved = state
+        .approved
+        .as_ref()
+        .filter(|(id, _)| selected == id)
+        .map(|(_, options)| options);
+    if let Some(cwd) = params["cwd"].as_str()
+        && let Some(old) = approved.and_then(|o| o.original["cwd"].as_str())
+        && cwd != old
+    {
+        return Err("Restart the conversation to change its approved project environment");
+    }
+    if side_fork(value) {
+        // A path overrides threadId on the server. Only the selected thread can be a source.
+        if !state.owns_selection(connection, thread)
+            || !params["path"].is_null()
+            || background(params)
+        {
+            return Err(OUTSIDE);
+        }
+        let parent = thread.to_owned();
+        // Codex does not inherit the launcher environment or unload delay on a fork.
+        value["params"]["config"] = approved.ok_or(OUTSIDE)?.config.clone();
+        return Ok(Request::SideFork(parent));
+    }
+    if !state.routes(connection, thread) {
+        return Err(OUTSIDE);
     }
     // Config writes are host-wide, while thread controls belong to this relay only.
-    if method.starts_with("config/") {
-        return false;
+    if method.starts_with("config/") || matches!(method, "command/exec" | "process/spawn") {
+        return Err(OUTSIDE);
     }
-    method == "initialized"
-        || value["params"]["threadId"]
-            .as_str()
-            .is_some_and(|id| Some(id) == selected)
+    if method == "thread/unsubscribe" {
+        return Ok(Request::Unsubscribe(thread.to_owned()));
+    }
+    if thread != selected
+        && !matches!(
+            method,
+            "thread/inject_items" | "turn/start" | "turn/steer" | "turn/interrupt"
+        )
+    {
+        return Err(OUTSIDE);
+    }
+    Ok(Request::Other)
 }
 async fn reject(
     client: &mut codex_service::Socket,
@@ -519,6 +621,7 @@ async fn send_delta(
     client: &mut codex_service::Socket,
     upstream: &mut Peekable<codex_service::Socket>,
     shared: &Shared,
+    connection: u64,
     first: Message,
 ) -> io::Result<()> {
     const MAX_FRAME_BYTES: usize = 4096;
@@ -534,7 +637,7 @@ async fn send_delta(
                     return false;
                 };
                 text.len() <= MAX_FRAME_BYTES
-                    && text_delta_thread(text).is_some_and(|id| shared.selected_thread(id))
+                    && text_delta_thread(text).is_some_and(|id| shared.routes(connection, id))
             });
             let Some(Some(Ok(frame))) = ready.now_or_never() else {
                 break;
@@ -548,7 +651,7 @@ async fn send_delta(
     .map_err(io::Error::other)
 }
 
-async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value> {
+async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<ThreadOptions> {
     let original = value["params"].clone();
     let target = value["params"]["threadId"].as_str().map(str::to_owned);
     let (approved, attached) = {
@@ -580,7 +683,7 @@ async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value>
                     "Codex thread is already loaded by another owner",
                 ));
             };
-            if !same_options(&original, &options) {
+            if !same_options(&original, &options.original) {
                 return Err(io::Error::other(
                     "Unload the Codex thread before changing launch options",
                 ));
@@ -646,7 +749,10 @@ async fn prepare_thread(shared: &Shared, value: &mut Value) -> io::Result<Value>
     )?;
     value["params"]["config"]["thread_unload_delay_secs"] = json!(0);
     value["params"]["cwd"] = json!(cwd);
-    Ok(original)
+    Ok(ThreadOptions {
+        original,
+        config: value["params"]["config"].clone(),
+    })
 }
 fn same_options(request: &Value, original: &Value) -> bool {
     request.as_object().is_some_and(|params| {
@@ -681,9 +787,8 @@ async fn bridge(
     let mut upstream = upstream.socket.peekable();
     let mut monitor = Monitor::default();
     let mut messages = BTreeMap::new();
-    let mut selections = BTreeMap::new();
     let mut requests = BTreeMap::new();
-    let mut native_requests = BTreeSet::new();
+    let mut native_requests = BTreeMap::<String, String>::new();
     let mut next_message = 0u64;
     let mut client_open = true;
     // A disconnected selected relay still receives native notifications until
@@ -761,7 +866,10 @@ async fn bridge(
                             return Err(io::Error::other("Reserved relay request ID"));
                         }
                         let method = value["method"].as_str().map(str::to_owned);
-                        if method.is_none() && !native_requests.remove(&key) {
+                        if method.is_none() && !native_requests
+                            .remove(&key)
+                            .is_some_and(|thread| shared.routes(connection, &thread))
+                        {
                             continue;
                         }
                         let _gate = shared.gate.read().await;
@@ -772,43 +880,8 @@ async fn bridge(
                             }
                             continue;
                         }
-                        let selected = shared
-                            .state
-                            .lock()
-                            .unwrap()
-                            .selected
-                            .as_ref()
-                            .map(|(_, id)| id.clone());
-                        let changes_cwd = value["params"]["cwd"].as_str().is_some_and(|cwd| {
-                            let state = shared.state.lock().unwrap();
-                            state.approved.as_ref()
-                                .filter(|(id, _)| Some(id) == selected.as_ref())
-                                .and_then(|(_, options)| options["cwd"].as_str())
-                                .is_some_and(|old| cwd != old)
-                        }) && !lifecycle(&value)
-                            && !method.as_deref().is_some_and(read_only);
-                        if changes_cwd {
-                            reject(
-                                &mut client,
-                                &id,
-                                "Restart the conversation to change its approved project \
-                                 environment",
-                            )
-                            .await?;
-                            continue;
-                        }
-                        if !mutation_allowed(&value, selected.as_deref()) {
-                            reject(
-                                &mut client,
-                                &id,
-                                "This operation is outside the managed conversation; use a \
-                                 normal terminal for standalone shell commands",
-                            )
-                            .await?;
-                            continue;
-                        }
                         let is_selection = lifecycle(&value);
-                        if is_selection {
+                        let request = if is_selection {
                             let busy = {
                                 let state = shared.state.lock().unwrap();
                                 state.selecting || state.uncertain
@@ -828,9 +901,7 @@ async fn bridge(
                             )
                             .await
                             {
-                                Ok(Ok(options)) => {
-                                    selections.insert(key.clone(), options);
-                                }
+                                Ok(Ok(options)) => Request::Select(options),
                                 _ => {
                                     reject(
                                         &mut client,
@@ -843,7 +914,16 @@ async fn bridge(
                                     continue;
                                 }
                             }
-                        }
+                        } else {
+                            let request = native_request(&mut value, &shared.state.lock().unwrap(), connection);
+                            match request {
+                                Ok(request) => request,
+                                Err(reason) => {
+                                    reject(&mut client, &id, reason).await?;
+                                    continue;
+                                }
+                            }
+                        };
                         if let Some(event) = monitor.observe(&value, false) {
                             publish(&events, &shared.state, connection, event).await?;
                         }
@@ -856,7 +936,7 @@ async fn bridge(
                                 ));
                             }
                             let tracked = !read_only(&method);
-                            requests.insert(key.clone(), tracked);
+                            requests.insert(key.clone(), request);
                             if tracked {
                                 let mut state = shared.state.lock().unwrap();
                                 state.pending.insert((connection, key));
@@ -876,8 +956,8 @@ async fn bridge(
                 if let Message::Text(text) = &frame
                     && let Some(thread) = text_delta_thread(text)
                 {
-                    if client_open && shared.selected_thread(thread)
-                        && send_delta(&mut client, &mut upstream, &shared, frame).await.is_err()
+                    if client_open && shared.routes(connection, thread)
+                        && send_delta(&mut client, &mut upstream, &shared, connection, frame).await.is_err()
                     {
                         client_open = false;
                     }
@@ -945,16 +1025,24 @@ async fn bridge(
                         let _ = message.result.send(result);
                         continue;
                     }
-                    requests.remove(&key);
-                    let selected_options = selections.remove(&key);
+                    let request = requests.remove(&key);
                     let event = monitor.observe(&value, true);
                     {
                         let mut state = shared.state.lock().unwrap();
-                        if let Some(options) = selected_options {
+                        if let Some(Request::SideFork(parent)) = request {
+                            state.side_forked(connection, &parent, &value);
+                        } else if let Some(Request::Unsubscribe(thread)) = request {
+                            if value.get("error").is_none() && value["result"].is_object() {
+                                state.side_threads.remove(&thread);
+                            }
+                        } else if let Some(Request::Select(options)) = request {
                             state.selecting = false;
                             if let Some(event) = &event
                                 && let Some(id) = &event.native_id
                             {
+                                if !state.owns_selection(connection, id) {
+                                    state.side_threads.clear();
+                                }
                                 state.selected = Some((connection, id.clone()));
                                 shared.selection.send_replace(());
                                 let mut options = options;
@@ -967,11 +1055,11 @@ async fn bridge(
                                     "reasoningEffort",
                                 ] {
                                     if !value["result"][field].is_null() {
-                                        options[field] = value["result"][field].clone();
+                                        options.original[field] = value["result"][field].clone();
                                     }
                                 }
                                 if !value["result"]["thread"]["cwd"].is_null() {
-                                    options["cwd"] = value["result"]["thread"]["cwd"].clone();
+                                    options.original["cwd"] = value["result"]["thread"]["cwd"].clone();
                                 }
                                 state.approved = Some((id.clone(), options));
                             } else if value.get("error").is_none() {
@@ -985,16 +1073,16 @@ async fn bridge(
                         publish(&events, &shared.state, connection, event).await?;
                     }
                 } else {
-                    let selected = shared
-                        .state
-                        .lock()
-                        .unwrap()
-                        .selected
-                        .as_ref()
-                        .map(|(_, id)| id.clone());
                     let native_thread = native_thread(&value);
-                    if !native_visible(&value, selected.as_deref()) {
+                    if !native_visible(&value, &shared.state.lock().unwrap(), connection) {
                         continue;
+                    }
+                    if let Some(thread) = native_thread
+                        && (value["method"] == "thread/closed"
+                            || (value["method"] == "thread/status/changed"
+                                && value["params"]["status"]["type"] == "notLoaded"))
+                    {
+                        shared.state.lock().unwrap().side_threads.remove(thread);
                     }
                     if value["method"] == "thread/settings/updated"
                         && let Some(thread) = native_thread
@@ -1005,15 +1093,16 @@ async fn bridge(
                             && let Some(settings) = value["params"]["threadSettings"].as_object()
                         {
                             for (key, value) in settings {
-                                options[key] = value.clone();
+                                options.original[key] = value.clone();
                             }
                         }
                     }
                     if !value["id"].is_null() {
-                        if native_thread.is_none() || native_requests.len() >= 128 {
+                        let Some(thread) = native_thread else { continue };
+                        if native_requests.len() >= 128 {
                             continue;
                         }
-                        native_requests.insert(key);
+                        native_requests.insert(key, thread.to_owned());
                     }
                     if let Some(event) = monitor.observe(&value, true) {
                         publish(&events, &shared.state, connection, event).await?;
@@ -1113,13 +1202,7 @@ impl Monitor {
         let key = value.get("id").map(Value::to_string);
         if !server {
             if let (Some(method), Some(key)) = (method, key.as_ref()) {
-                if matches!(method, "thread/start" | "thread/resume" | "thread/fork")
-                    && self.pending.len() < 64
-                    && !background(&value["params"])
-                    && !(method == "thread/fork"
-                        && value["params"]["ephemeral"] == true
-                        && value["params"]["threadId"].as_str() == self.thread.as_deref())
-                {
+                if lifecycle(value) && self.pending.len() < 64 {
                     self.pending.insert(
                         key.clone(),
                         Selection {
@@ -1355,23 +1438,42 @@ fn status(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn selected_state() -> State {
+        State {
+            selected: Some((0, "owned".into())),
+            approved: Some((
+                "owned".into(),
+                ThreadOptions {
+                    original: json!({"cwd":"/work"}),
+                    config: json!({"thread_unload_delay_secs":0,"features":{"shell_snapshot":false}}),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn lifecycle_broadcasts_cannot_select_or_describe_another_thread() {
+        let mut state = selected_state();
         let foreign = json!({"method":"thread/started","params":{"thread":{"id":"foreign"}}});
-        assert!(!native_visible(&foreign, Some("owned")));
-        assert!(!native_visible(&foreign, None));
-        assert!(native_visible(&foreign, Some("foreign")));
+        assert!(!native_visible(&foreign, &state, 0));
+        assert!(!native_visible(&foreign, &State::default(), 0));
+        state.selected = Some((0, "foreign".into()));
+        assert!(native_visible(&foreign, &state, 0));
         assert!(!native_visible(
             &json!({"method":"thread/unknown","params":{}}),
-            Some("owned")
+            &state,
+            0
         ));
         assert!(!native_visible(
             &json!({"method":"mcpServer/event/stream/notification","params":{}}),
-            Some("owned")
+            &state,
+            0
         ));
         assert!(native_visible(
             &json!({"method":"configWarning","params":{"message":"fixture"}}),
-            None
+            &State::default(),
+            0
         ));
     }
     fn prompt_turn(text: &str) -> Value {
@@ -1528,24 +1630,78 @@ mod tests {
     }
     #[test]
     fn native_controls_stay_bound_to_the_selected_thread() {
-        assert!(mutation_allowed(
-            &json!({"method":"thread/read","params":{"threadId":"other"}}),
-            Some("owned")
-        ));
-        assert!(mutation_allowed(
-            &json!({"method":"turn/interrupt","params":{"threadId":"owned"}}),
-            Some("owned")
-        ));
-        for value in [
+        let state = selected_state();
+        assert!(
+            native_request(
+                &mut json!({"method":"thread/read","params":{"threadId":"other"}}),
+                &state,
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            native_request(
+                &mut json!({"method":"turn/interrupt","params":{"threadId":"owned"}}),
+                &state,
+                0
+            )
+            .is_ok()
+        );
+        for mut value in [
             json!({"method":"turn/start","params":{"threadId":"other"}}),
             json!({"method":"command/exec","params":{"threadId":"owned"}}),
             json!({"method":"process/spawn"}),
             json!({"method":"config/value/write"}),
             json!({"method":"unknown/mutation"}),
         ] {
-            assert!(!mutation_allowed(&value, Some("owned")));
+            assert!(native_request(&mut value, &state, 0).is_err());
         }
     }
+    #[test]
+    fn side_forks_require_the_selected_parent_and_its_connection() {
+        let mut state = selected_state();
+        let mut fork =
+            json!({"method":"thread/fork","params":{"threadId":"owned","ephemeral":true}});
+        assert!(native_request(&mut fork, &state, 1).is_err());
+        fork["params"]["path"] = json!("/other");
+        assert!(native_request(&mut fork, &state, 0).is_err());
+        fork["params"]["path"] = Value::Null;
+        fork["params"]["threadId"] = json!("foreign");
+        assert!(native_request(&mut fork, &state, 0).is_err());
+
+        let reply =
+            json!({"result":{"thread":{"id":"side","ephemeral":true,"forkedFromId":"owned"}}});
+        state.side_forked(1, "owned", &reply);
+        state.side_forked(0, "previous", &reply);
+        for invalid in [
+            json!({"error":{"code":-32600}}),
+            json!({"result":{"thread":{"id":"side","ephemeral":false}}}),
+            json!({"result":{"thread":{"id":"side","ephemeral":true,"forkedFromId":"other"}}}),
+            json!({"result":{"thread":{"id":"side","ephemeral":true,"threadSource":"system"}}}),
+        ] {
+            state.side_forked(0, "owned", &invalid);
+        }
+        assert!(state.side_threads.is_empty());
+
+        state.side_forked(0, "owned", &reply);
+        let mut turn = json!({"method":"turn/start","params":{"threadId":"side"}});
+        assert!(native_request(&mut turn, &state, 0).is_ok());
+        assert!(native_request(&mut turn, &state, 1).is_err());
+        assert!(!state.routes(1, "side"));
+        turn["params"]["cwd"] = json!("/other");
+        assert!(native_request(&mut turn, &state, 0).is_err());
+        for method in [
+            "command/exec",
+            "config/value/write",
+            "thread/delete",
+            "thread/fork",
+        ] {
+            let mut request =
+                json!({"method":method,"params":{"threadId":"side","ephemeral":true}});
+            assert!(native_request(&mut request, &state, 0).is_err());
+        }
+    }
+
     #[test]
     fn reattaching_cannot_change_a_loaded_threads_options() {
         let original = json!({"model":"original","cwd":"/work","config":{"x":1}});
@@ -1722,11 +1878,7 @@ mod tests {
     }
     fn shared(config: Config) -> Arc<Shared> {
         Arc::new(Shared {
-            state: Mutex::new(State {
-                selected: Some((0, "owned".into())),
-                approved: Some(("owned".into(), json!({"cwd":"/work"}))),
-                ..Default::default()
-            }),
+            state: Mutex::new(selected_state()),
             selection: watch::channel(()).0,
             paused: AtomicBool::new(false),
             gate: RwLock::new(()),
@@ -1754,7 +1906,7 @@ mod tests {
         let peer = *shared.process.borrow();
         shared.lost(0);
         shared.admit(Some(peer), &mut workers).await.unwrap();
-        assert!(shared.selected_thread("owned"));
+        assert!(shared.state.lock().unwrap().owns_selection(0, "owned"));
         shared
             .state
             .lock()
@@ -1841,12 +1993,28 @@ mod tests {
     async fn cleanup_closes_owner_connections_before_confirming_unload() {
         let closed = Arc::new(AtomicBool::new(false));
         let native_closed = closed.clone();
-        let fixture=fake(move|request|match request["method"].as_str().unwrap(){
-            "thread/read"=>json!({"result":{"thread":{"id":"owned","status":{"type":if native_closed.load(Ordering::Acquire){"notLoaded"}else{"idle"}}}}}),
-            "thread/goal/get"=>json!({"result":{"goal":null}}),
-            "thread/turns/list"|"thread/backgroundTerminals/list"=>json!({"result":{"data":[],"nextCursor":null}}),
-            _=>panic!("unexpected cleanup method"),
-        }).await;
+        let fixture = fake(move |request| {
+            let thread = request["params"]["threadId"].as_str().unwrap();
+            match (thread, request["method"].as_str().unwrap()) {
+                ("owned" | "side", "thread/read") => {
+                    let status = if native_closed.load(Ordering::Acquire) {
+                        "notLoaded"
+                    } else if thread == "side" {
+                        "active"
+                    } else {
+                        "idle"
+                    };
+                    json!({"result":{"thread":{"id":thread,"status":{"type":status}}}})
+                }
+                ("side", "turn/interrupt") => json!({"result":{}}),
+                ("owned", "thread/goal/get") => json!({"result":{"goal":null}}),
+                ("owned", "thread/turns/list" | "thread/backgroundTerminals/list") => {
+                    json!({"result":{"data":[],"nextCursor":null}})
+                }
+                _ => panic!("unexpected cleanup request"),
+            }
+        })
+        .await;
         struct Closed(Arc<AtomicBool>);
         impl Drop for Closed {
             fn drop(&mut self) {
@@ -1859,6 +2027,12 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let shared = shared(fixture.config.clone());
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .side_threads
+            .insert("side".into());
         let (messages, _) = mpsc::channel(1);
         let mut server = Server {
             relay,
@@ -1867,14 +2041,14 @@ mod tests {
         };
         server.shutdown().await.unwrap();
         assert!(closed.load(Ordering::Acquire));
-        assert!(
-            fixture
-                .calls
-                .lock()
-                .unwrap()
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(
+            calls
                 .iter()
-                .all(|request| request["params"]["threadId"].is_null()
-                    || request["params"]["threadId"] == "owned")
+                .filter(|v| v["params"]["threadId"] == "side")
+                .map(|v| v["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["thread/read", "turn/interrupt", "thread/read"]
         );
     }
     #[tokio::test]
@@ -1947,26 +2121,17 @@ mod tests {
             assert_eq!(text_delta_thread(&other), None);
         }
     }
-    #[tokio::test]
-    async fn relay_never_forwards_or_answers_another_threads_approval() {
-        let fixture=fake(|request|match request["method"].as_str().unwrap(){
-            "thread/read"=>json!({"result":{"thread":{"status":{"type":"idle"}}}}),
-            "thread/resume"=>json!({"result":{"thread":{"id":"owned","path":"/durable/history","status":{"type":"idle"}}},"_notices":[
-                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"first"}},
-                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"second"}},
-                {"method":"item/agentMessage/delta","params":{"threadId":"foreign","turnId":"t","itemId":"i","delta":"hidden"}},
-                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"visible"}},
-                {"id":"foreign-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"foreign"}},
-                {"id":"owned-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"owned"}}
-            ]}),
-            "thread/turns/list"=>json!({"error":{"code":-32601,"message":"Unknown method"}}),
-            _=>panic!("unexpected fixture method"),
-        }).await;
+    async fn resumed_relay(
+        shared: Arc<Shared>,
+    ) -> (
+        codex_service::Socket,
+        mpsc::Receiver<AgentEvent>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
         let root = Directory::new();
         let path = root.0.join("relay.sock");
         let listener = tower_pal::IpcListener::bind(&path).await.unwrap();
-        let shared = shared(fixture.config.clone());
-        let (observations, mut observed) = mpsc::channel(16);
+        let (observations, observed) = mpsc::channel(16);
         let (_messages, submissions) = mpsc::channel(4);
         let worker = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1994,6 +2159,134 @@ mod tests {
         .unwrap();
         let response = client.next().await.unwrap().unwrap();
         assert!(matches!(response, Message::Text(_)));
+        (client, observed, worker)
+    }
+
+    async fn receive(client: &mut codex_service::Socket) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        serde_json::from_str(&frame).unwrap()
+    }
+
+    #[tokio::test]
+    async fn relay_side_conversation() {
+        let fixture = fake(|request| match request["method"].as_str().unwrap() {
+            "thread/read" => json!({"result":{"thread":{"status":{"type":"idle"}}}}),
+            "thread/resume" => json!({"result":{"thread":{"id":"owned","path":"/durable/history","status":{"type":"idle"}}}}),
+            "thread/turns/list" => json!({"result":{"data":[]}}),
+            "thread/fork" => {
+                assert_eq!(request["params"]["config"]["thread_unload_delay_secs"], 0);
+                assert_eq!(request["params"]["config"]["features"]["shell_snapshot"], false);
+                json!({"result":{"thread":{"id":"side","ephemeral":true,"forkedFromId":"owned"}}})
+            },
+            "thread/inject_items" => json!({"result":{}}),
+            "turn/start" => json!({"result":{"turn":{"id":"t"}},"_notices":[
+                {"method":"turn/started","params":{"threadId":"side"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"side","turnId":"t","itemId":"i","delta":"hello"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"foreign","turnId":"t","itemId":"i","delta":"hidden"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"side","turnId":"t","itemId":"i","delta":"world"}},
+                {"id":"side-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"side"}}
+            ]}),
+            "thread/unsubscribe" => json!({"result":{"status":"unsubscribed"}}),
+            _ => panic!("unexpected fixture method"),
+        }).await;
+        let shared = shared(fixture.config.clone());
+        let (mut client, mut observed, worker) = resumed_relay(shared.clone()).await;
+        assert_eq!(
+            observed.recv().await.unwrap().kind,
+            events::EventKind::Ready
+        );
+        for (id, method, params) in [
+            (
+                3,
+                "thread/fork",
+                json!({"threadId":"owned","ephemeral":true,"threadSource":"user","excludeTurns":true}),
+            ),
+            (
+                4,
+                "thread/inject_items",
+                json!({"threadId":"side","items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Side conversation"}]}]}),
+            ),
+            (
+                5,
+                "turn/start",
+                json!({"threadId":"side","input":[{"type":"text","text":"Hello"}]}),
+            ),
+        ] {
+            send(
+                &mut client,
+                &json!({"id":id,"method":method,"params":params}),
+            )
+            .await
+            .unwrap();
+            let reply = receive(&mut client).await;
+            assert_eq!(reply["id"], id);
+            assert!(
+                reply.get("result").is_some(),
+                "{method} failed during TUI side conversation setup: {reply}"
+            );
+        }
+        assert_eq!(receive(&mut client).await["method"], "turn/started");
+        for delta in ["hello", "world"] {
+            assert_eq!(receive(&mut client).await["params"]["delta"], delta);
+        }
+        assert_eq!(receive(&mut client).await["id"], "side-approval");
+        send(
+            &mut client,
+            &json!({"id":"side-approval","result":{"decision":"decline"}}),
+        )
+        .await
+        .unwrap();
+        send(
+            &mut client,
+            &json!({"id":6,"method":"thread/unsubscribe","params":{"threadId":"side"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            receive(&mut client).await["result"]["status"],
+            "unsubscribed"
+        );
+        for thread in ["side", "foreign"] {
+            send(&mut client, &json!({"id":7,"method":"thread/inject_items","params":{"threadId":thread,"items":[]}})).await.unwrap();
+            assert_eq!(receive(&mut client).await["error"]["code"], -32600);
+        }
+        assert!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"] == "side-approval")
+        );
+        assert!(shared.state.lock().unwrap().owns_selection(0, "owned"));
+        assert!(observed.try_recv().is_err());
+        worker.abort();
+        let _ = worker.await;
+    }
+
+    #[tokio::test]
+    async fn relay_never_forwards_or_answers_another_threads_approval() {
+        let fixture=fake(|request|match request["method"].as_str().unwrap(){
+            "thread/read"=>json!({"result":{"thread":{"status":{"type":"idle"}}}}),
+            "thread/resume"=>json!({"result":{"thread":{"id":"owned","path":"/durable/history","status":{"type":"idle"}}},"_notices":[
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"first"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"second"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"foreign","turnId":"t","itemId":"i","delta":"hidden"}},
+                {"method":"item/agentMessage/delta","params":{"threadId":"owned","turnId":"t","itemId":"i","delta":"visible"}},
+                {"id":"foreign-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"foreign"}},
+                {"id":"owned-approval","method":"item/commandExecution/requestApproval","params":{"threadId":"owned"}}
+            ]}),
+            "thread/turns/list"=>json!({"error":{"code":-32601,"message":"Unknown method"}}),
+            _=>panic!("unexpected fixture method"),
+        }).await;
+        let (mut client, mut observed, worker) =
+            resumed_relay(shared(fixture.config.clone())).await;
         for expected in ["first", "second", "visible"] {
             let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
             let delta: Value = serde_json::from_str(&frame).unwrap();
