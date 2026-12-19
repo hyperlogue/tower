@@ -575,6 +575,9 @@ pub(crate) async fn prepare(
             }
             let (commits, count) = outgoing(&actual, &oid, old.as_deref()).await?;
             review.commits = commits;
+            review
+                .warnings
+                .push("Tower uploads outgoing Git LFS objects before updating the branch.".into());
             review.commit_count = Some(count);
             review.target = Some(oid.clone());
             review.branch = Some(remote.reference.clone());
@@ -983,6 +986,99 @@ async fn revalidate(p: &Prepared, auth: &crate::Authentication) -> Result<()> {
     }
     Ok(())
 }
+async fn check_lfs_destination(b: &Binding) -> Result<()> {
+    // Only the Git remote was reviewed. Don't allow a separate LFS
+    // destination from the worktree, index, HEAD or host configuration.
+    if cwd(b)
+        .join(".lfsconfig")
+        .try_exists()
+        .map_err(|_| fail("path_unavailable"))?
+        || native::probe(b, &["cat-file", "-e", ":.lfsconfig"])
+            .await?
+            .0
+            == 0
+        || native::probe(b, &["cat-file", "-e", "HEAD:.lfsconfig"])
+            .await?
+            .0
+            == 0
+        || native::probe(
+            b,
+            &[
+                "config",
+                "--get-regexp",
+                r"^(lfs\.(url|pushurl|standalonetransferagent)|remote\..*\.lfs(push)?url)$",
+            ],
+        )
+        .await?
+        .0 != 1
+    {
+        return Err(fail("unsupported_lfs_configuration"));
+    }
+    Ok(())
+}
+
+async fn upload_lfs(
+    b: &Binding,
+    alias: &str,
+    env: &[(String, String)],
+    old: Option<&str>,
+    oid: &str,
+    auth: &crate::Authentication,
+) -> Result<()> {
+    if old == Some(oid) {
+        return Ok(());
+    }
+    let range = old.map_or_else(|| oid.to_owned(), |base| format!("{base}..{oid}"));
+    // Even read-only git-lfs commands can initialize .git/config, invalidating
+    // the tracking refresh for repositories which have never used LFS.
+    if config_value(b, "lfs.repositoryformatversion")
+        .await?
+        .is_none()
+    {
+        let pointers = native::git(
+            b,
+            &[
+                "log",
+                "--diff-merges=first-parent",
+                "-1",
+                "--format=%H",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-G^oid sha256:[0-9a-f]{64}$",
+                &range,
+                "--",
+            ],
+        )
+        .await?;
+        if pointers.is_empty() {
+            return Ok(());
+        }
+    }
+    check_lfs_destination(b).await?;
+    // The temporary remote has no tracking refs. Pass exactly one revision
+    // range to --all so it includes earlier versions but no unrelated refs.
+    let args = [
+        "-c".into(),
+        "lfs.allowincompletepush=false".into(),
+        "lfs".into(),
+        "push".into(),
+        "--all".into(),
+        alias.into(),
+        range,
+    ];
+    let (code, _) = native::run_with_auth(Some(b), cwd(b), &args, true, false, env, auth).await?;
+    if code != 0 {
+        if native::probe(b, &["lfs", "version"]).await?.0 != 0 {
+            return Err(fail("git_lfs_unavailable"));
+        }
+        return Err(Error {
+            detail: Some("Git LFS could not upload the reviewed objects. Check local LFS files and remote access. The branch was not pushed.".into()),
+            ..fail("lfs_upload_failed")
+        });
+    }
+    Ok(())
+}
+
 /// Whether `git push --porcelain` reported `reference` as not updated.
 fn push_rejected(stdout: &[u8], reference: &str) -> bool {
     String::from_utf8_lossy(stdout).lines().any(|line| {
@@ -1037,9 +1133,10 @@ pub(crate) async fn execute(
             url,
             reference,
             oid,
-            ..
+            remote_oid,
         } => {
             let (alias, e) = remote_environment(url);
+            upload_lfs(&p.binding, &alias, &e, remote_oid.as_deref(), oid, auth).await?;
             env = e;
             network = true;
             vec![

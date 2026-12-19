@@ -274,6 +274,11 @@ tower-cli vcs prepare CHECKOUT_ID push --auth ssh-agent
 tower-cli vcs execute PLAN_ID
 ```
 
+For Git LFS repositories, install `git-lfs` on the Tower host. Tower uploads
+outgoing LFS objects before updating the remote branch. Repository hooks stay
+disabled. Tower supports the default LFS endpoint for the reviewed Git remote
+and rejects separate LFS endpoints and repositories with `.lfsconfig`.
+
 ### 5. Remote Pairing with Allgather (Optional)
 
 ```sh

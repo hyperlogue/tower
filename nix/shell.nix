@@ -26,6 +26,7 @@ in
         sqlite
         jq
         nodejs
+        git-lfs
         bun
         alejandra
         actionlint

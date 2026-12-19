@@ -943,3 +943,93 @@ async fn rejected_push_reports_no_effect_and_why_and_releases_its_repository() {
     );
     assert!(!tower_vcs::may_still_apply(&p, &host).await.unwrap());
 }
+
+#[tokio::test]
+async fn push_uploads_reviewed_lfs_history_without_running_hooks() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let remote = f.root.path().join("remote.git");
+    git(
+        &f.repo,
+        &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    git(
+        &f.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let hook = f.repo.join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let b = f.binding().await;
+    let push = Operation::Push {
+        remote: Some("origin".into()),
+        reference: None,
+    };
+    let add = |data: &str| {
+        let hash: String = Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = PathBuf::from(format!(
+            "lfs/objects/{}/{}/{}",
+            &hash[..2],
+            &hash[2..4],
+            hash
+        ));
+        let object = f.repo.join(".git").join(&path);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, data).unwrap();
+        std::fs::write(
+            f.repo.join("asset"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize {}\n",
+                data.len()
+            ),
+        )
+        .unwrap();
+        git(&f.repo, &["add", "asset"]);
+        git(&f.repo, &["commit", "-m", "Update asset"]);
+        path
+    };
+    git(&f.repo, &["checkout", "-b", "other"]);
+    let other = add("unrelated");
+    git(&f.repo, &["checkout", "main"]);
+    let earlier = add("earlier");
+    let first = add("first");
+    let p = prepare(&f, &b, push.clone()).await;
+    tower_vcs::execute(&p, |_| Ok(())).await.unwrap();
+    assert_eq!(std::fs::read(remote.join(earlier)).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(remote.join(&first)).unwrap(), b"first");
+    let base = git(&remote, &["rev-parse", "main"]);
+    std::fs::remove_file(f.repo.join(".git").join(first)).unwrap();
+
+    let second = add("second");
+    let third = add("third");
+    let p = prepare(&f, &b, push).await;
+    let missing = f.repo.join(".git").join(&second);
+    std::fs::remove_file(&missing).unwrap();
+    let err = tower_vcs::execute(&p, |_| Ok(())).await.unwrap_err();
+    assert_eq!(err.code, "lfs_upload_failed");
+    assert!(!err.may_have_effect);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), base);
+
+    std::fs::write(missing, "second").unwrap();
+    let config = f.repo.join(".lfsconfig");
+    std::fs::write(&config, "[lfs]\nurl = https://example.invalid/lfs\n").unwrap();
+    let err = tower_vcs::execute(&p, |_| Ok(())).await.unwrap_err();
+    assert_eq!(err.code, "unsupported_lfs_configuration");
+    std::fs::remove_file(config).unwrap();
+    tower_vcs::execute(&p, |_| Ok(())).await.unwrap();
+    assert_eq!(std::fs::read(remote.join(second)).unwrap(), b"second");
+    assert_eq!(std::fs::read(remote.join(third)).unwrap(), b"third");
+    assert_eq!(
+        git(&remote, &["rev-parse", "main"]),
+        git(&f.repo, &["rev-parse", "HEAD"])
+    );
+    assert!(!remote.join(other).exists());
+    assert!(!f.repo.join("hook-ran").exists());
+}
